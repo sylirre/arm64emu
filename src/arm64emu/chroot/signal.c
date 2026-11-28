@@ -297,11 +297,11 @@ static int sig_gateable(int hostsig) {
     }
 }
 
-/* Shut the gate: block every signal that may be blocked, in the mask this
- * handler returns to, so the queue takes nothing more until a consumer has
- * made room. Async-signal-safe -- it is a few stores into the frame the
- * kernel built for us. */
-static void sigq_gate(void *uctx) {
+/* Block `want` (host numbers, the kernel's 64-bit set) in the mask this
+ * handler returns to, and remember what that added as the gate's to open
+ * again. Async-signal-safe -- it is a few stores into the frame the kernel
+ * built for us. */
+static void sigq_gate_bits(void *uctx, u64 want) {
     if (!uctx) return;
     ucontext_t *uc = uctx;
     /* The kernel's own sigset -- 64 bits on every Linux architecture -- sits
@@ -320,14 +320,51 @@ static void sigq_gate(void *uctx) {
         w = sizeof m;
     if (w > sizeof m) w = sizeof m;
     memcpy(&m, &uc->uc_sigmask, w);
-    u64 gate = 0;
-    for (int i = 1; i <= 64 && i <= (int)(w * 8); i++)
-        if (sig_gateable(i)) gate |= 1ULL << (i - 1);
+    u64 gate = want;
+    if (w < sizeof m) gate &= (1ULL << (w * 8)) - 1;
     gate &= ~m;                     /* what was already blocked is not ours */
     if (!gate) return;
     m |= gate;
     memcpy(&uc->uc_sigmask, &m, w);
     __atomic_fetch_or(&sigq_gated, gate, __ATOMIC_RELAXED);
+}
+
+/* Shut the gate: block every signal that may be blocked, so the queue takes
+ * nothing more until a consumer has made room. */
+static void sigq_gate(void *uctx) {
+    u64 gate = 0;
+    for (int i = 1; i <= 64; i++)
+        if (sig_gateable(i)) gate |= 1ULL << (i - 1);
+    sigq_gate_bits(uctx, gate);
+}
+
+/* A standard signal that arrives while one of its number is pending here is
+ * discarded, as a kernel discards it -- but a kernel's discarding costs the
+ * target nothing, while here every instance has already been delivered to
+ * this handler: a host signal frame and a sigreturn apiece, on the thread the
+ * signal is for. A thread sent one in a loop (fixtures/sigtramp.c's flood, a
+ * watchdog poking a busy worker) did hardly anything else, and where host
+ * delivery is dear it hardly ran at all: 20000 guest deliveries took 5 s
+ * here, 53 s on a CI runner's VM and over an hour in its 32-bit build. So
+ * the number is held in the mask the handler returns to, like the gate's own,
+ * and the next instances coalesce in the kernel's pending set, costing this
+ * thread nothing, while ours waits for the guest; the next consumer opens it
+ * again (sigq_ungate), and the one instance the kernel kept comes in then --
+ * the kernel's one-pending rule, with the guest's delivery as the moment that
+ * ends it. Not the job-control numbers, whose pending instances a kernel
+ * flushes against each other (prepare_signal: a held SIGTSTP would come in
+ * after the SIGCONT that flushed it), nor SIGCHLD, whose notices the watcher
+ * keeps account of; and never one the gate may not hold. Host and guest
+ * numbers agree below 32 (sig_set_to_host maps only the ones held out). */
+static u64 sig_set_to_host(u64 gset);
+static void sigq_hold(int sig, void *uctx) {
+    switch (sig) {
+    case SIGCHLD: case SIGCONT: case SIGTSTP: case SIGTTIN: case SIGTTOU:
+        return;
+    }
+    if (!sig_gateable(sig)) return;
+    u64 bit = sig_set_to_host(1ULL << (sig - 1));
+    if (bit == 1ULL << (sig - 1)) sigq_gate_bits(uctx, bit);
 }
 
 /* Unblock a set given as the kernel's own 64-bit mask. A libc's sigset_t may
@@ -446,7 +483,10 @@ void sig_fork_child(void) {
 static int sigq_push(const PendSig *p, void *uctx) {
     int sig = p->signo;
     if (sig < 1 || sig > 64 || !sigq) return 0;
-    if (sig < 32 && sigq_pend(sig)) return 0;   /* standard: one pending instance */
+    if (sig < 32 && sigq_pend(sig)) {   /* standard: one pending instance */
+        sigq_hold(sig, uctx);
+        return 0;
+    }
     int cap = sigq_cap, head = sigq_head, tail = sigq_tail;
     int used = head - tail;
     if (used < 0) used += cap;

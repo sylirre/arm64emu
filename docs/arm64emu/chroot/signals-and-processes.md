@@ -87,7 +87,20 @@ hold what a kernel's pending queue holds, by the kernel's own two rules:
   further ones are dropped with their siginfo — the kernel's `legacy_queue()`.
   Queuing them instead ran the guest's handler once per host delivery where a
   kernel runs it once: block `SIGUSR1`, take forty of them, unblock, and forty
-  handler entries followed one.
+  handler entries followed one. Dropping is not enough on its own, though: a
+  kernel's dropping costs the target nothing, while here each of those
+  instances has already been delivered to the capture handler — a host
+  signal frame and a sigreturn on the thread it is for. A thread sent one in a
+  loop did little else, and where host delivery is dear it hardly ran:
+  `fixtures/sigtramp.c`'s 20000 deliveries took 5 s here, 53 s on a CI
+  runner's VM and over an hour in its 32-bit build. So the arrival that finds
+  its number pending also holds that number in the mask the handler returns
+  to, as the gate below does (`sigq_hold`): the next instances coalesce in the
+  kernel's pending set at no cost to the thread, the next consumer opens it
+  again, and the one the kernel kept comes in then. Not the job-control
+  numbers, whose pending instances a kernel flushes against each other (a held
+  `SIGTSTP` would come in after the `SIGCONT` that flushed it), nor `SIGCHLD`,
+  whose notices the watcher keeps account of.
 - **A real-time signal queues, every instance**, in arrival order and with its
   payload, until `RLIMIT_SIGPENDING` refuses the *sender* with `EAGAIN`. The
   queue is sized for that now: 32 entries in thread-local storage, which an
