@@ -320,13 +320,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The guest compiler: on the AArch64 runner the system cc already is one.
-      - name: Install cross toolchain
-        if: matrix.arch == 'x86_64'
+      # strace for the script's host-call listing; the guest compiler, which
+      # on the AArch64 runner the system cc already is.
+      - name: Install strace and the cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y --no-install-recommends strace
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            sudo apt-get install -y --no-install-recommends \
+              gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          fi
 
       - name: Build
         run: make -j"$(nproc)" arm64emu
