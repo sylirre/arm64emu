@@ -7,34 +7,262 @@
  * from outside, and `/usr/bin/time -f %M` is not portable enough to rely on
  * (Termux ships no such binary), so this does the one wait4 that answers it.
  *
+ * When the number is not the whole story -- a growth that shows on one host
+ * and not on another -- two options say where it is
+ * (tests/arm64emu/chroot/vachurn_diag.sh runs them):
+ *
+ *   -s  at each stop of the command (a SIGSTOP it raises itself; vachurn.c
+ *       takes a stop interval) read its /proc/<pid>/status and smaps, and
+ *       let it go on; at the end print, after the number, a line per stop
+ *       and what changed from the first stop to the last, mapping by
+ *       mapping and grouped by kind. The same process at two points, so
+ *       every mapping that did not move compares with itself. Each stop's
+ *       line has the kernel's counters (status: VmRSS, VmHWM, ...) beside
+ *       the sums of smaps, which the kernel counts by walking the page
+ *       tables: the counters are per-CPU and folded in batches, so they
+ *       can be off by a batch per CPU where smaps is exact.
+ *   -T  run the command with transparent huge pages disabled
+ *       (PR_SET_THP_DISABLE, which its exec and its children inherit): what
+ *       a growth made of huge pages would not survive.
+ *
  * Built with the HOST compiler, like tests/arm64emu/chroot/seccomp_wrap.c and
  * tests/arm64emu/chroot/memfd_seal_probe.c -- nothing here is guest code. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef PR_SET_THP_DISABLE
+#define PR_SET_THP_DISABLE 41
+#endif
+
+/* One mapping as smaps describes it, sizes in kB. */
+struct map {
+    unsigned long start, end;
+    char perms[8];
+    char name[112];
+    long rss, anon, huge;
+    int thp;               /* THPeligible; -1 where the kernel has no such line */
+};
+
+/* One stop: the status lines that matter and every mapping. */
+struct snap {
+    long vmrss, vmhwm, rssanon, rssfile, rssshmem, vmpte;
+    int n;
+    struct map *m;
+};
+
+static long status_kb(const char *line, const char *key) {
+    size_t k = strlen(key);
+    return strncmp(line, key, k) == 0 ? atol(line + k) : -1;
+}
+
+static int take_snap(pid_t pid, struct snap *s) {
+    char path[64], line[512];
+    FILE *f;
+    long v;
+
+    memset(s, 0, sizeof *s);
+    s->vmrss = s->vmhwm = s->rssanon = s->rssfile = s->rssshmem = s->vmpte = -1;
+    snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
+    if (!(f = fopen(path, "r"))) return -1;
+    while (fgets(line, sizeof line, f)) {
+        if ((v = status_kb(line, "VmRSS:")) >= 0) s->vmrss = v;
+        else if ((v = status_kb(line, "VmHWM:")) >= 0) s->vmhwm = v;
+        else if ((v = status_kb(line, "RssAnon:")) >= 0) s->rssanon = v;
+        else if ((v = status_kb(line, "RssFile:")) >= 0) s->rssfile = v;
+        else if ((v = status_kb(line, "RssShmem:")) >= 0) s->rssshmem = v;
+        else if ((v = status_kb(line, "VmPTE:")) >= 0) s->vmpte = v;
+    }
+    fclose(f);
+
+    snprintf(path, sizeof path, "/proc/%d/smaps", (int)pid);
+    if (!(f = fopen(path, "r"))) return -1;
+    int cap = 0;
+    struct map *cur = NULL;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long a, b;
+        char perms[8];
+        int off = 0;
+        /* A header: "start-end perms offset dev inode [name]". Field lines
+         * start with a capitalised key and never parse as a hex range
+         * followed by a permission string. */
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &a, &b, perms, &off) == 3 && off > 0) {
+            if (s->n == cap) {
+                cap = cap ? cap * 2 : 256;
+                struct map *m = realloc(s->m, (size_t)cap * sizeof *m);
+                if (!m) { fclose(f); return -1; }
+                s->m = m;
+            }
+            cur = &s->m[s->n++];
+            memset(cur, 0, sizeof *cur);
+            cur->start = a;
+            cur->end = b;
+            cur->thp = -1;
+            snprintf(cur->perms, sizeof cur->perms, "%s", perms);
+            char *nm = line + off;
+            nm[strcspn(nm, "\n")] = 0;
+            snprintf(cur->name, sizeof cur->name, "%s", nm);
+            continue;
+        }
+        if (!cur) continue;
+        if ((v = status_kb(line, "Rss:")) >= 0) cur->rss = v;
+        else if ((v = status_kb(line, "Anonymous:")) >= 0) cur->anon = v;
+        else if ((v = status_kb(line, "AnonHugePages:")) >= 0) cur->huge = v;
+        else if ((v = status_kb(line, "THPeligible:")) >= 0) cur->thp = (int)v;
+    }
+    fclose(f);
+    return 0;
+}
+
+static long snap_sum(const struct snap *s, int field) {
+    long t = 0;
+    for (int i = 0; i < s->n; i++)
+        t += field == 0 ? s->m[i].rss : field == 1 ? s->m[i].anon : s->m[i].huge;
+    return t;
+}
+
+/* What a mapping is, for grouping: its name, or an anonymous one's size. */
+static void map_kind(const struct map *m, char *buf, size_t len) {
+    if (m->name[0]) snprintf(buf, len, "%s %s", m->perms, m->name);
+    else snprintf(buf, len, "%s anon %lu kB", m->perms, (m->end - m->start) >> 10);
+}
+
+static void print_map(const char *pfx, long d, const struct map *m) {
+    char kind[160];
+    map_kind(m, kind, sizeof kind);
+    printf("%s%+8ld  rss %7ld anon %7ld huge %6ld thp %2d  %012lx  %s\n", pfx, d,
+           m->rss, m->anon, m->huge, m->thp, m->start, kind);
+}
+
+struct delta { long d; const struct map *m; };
+struct group { char kind[160]; long d; int n; };
+
+static int by_delta(const void *a, const void *b) {
+    long x = ((const struct delta *)a)->d, y = ((const struct delta *)b)->d;
+    long ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+    return ax < ay ? 1 : ax > ay ? -1 : 0;
+}
+static int by_gdelta(const void *a, const void *b) {
+    long x = ((const struct group *)a)->d, y = ((const struct group *)b)->d;
+    long ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+    return ax < ay ? 1 : ax > ay ? -1 : 0;
+}
+
+static const struct map *find_map(const struct snap *s, unsigned long start) {
+    for (int i = 0; i < s->n; i++)
+        if (s->m[i].start == start) return &s->m[i];
+    return NULL;
+}
+
+/* The first stop in full, then what the last changed: every mapping whose
+ * resident set moved (one that is gone counts as all of it, lost), the 16
+ * largest moves, and the same moves summed by kind -- a growth spread across
+ * hundreds of small mappings is one line there. */
+static void report(const struct snap *s, int ns) {
+    for (int k = 0; k < ns; k++)
+        printf("  stop %2d: VmRSS %ld VmHWM %ld RssAnon %ld RssFile %ld RssShmem %ld"
+               " VmPTE %ld | smaps: Rss %ld Anon %ld AnonHuge %ld maps %d\n", k + 1,
+               s[k].vmrss, s[k].vmhwm, s[k].rssanon, s[k].rssfile, s[k].rssshmem,
+               s[k].vmpte, snap_sum(&s[k], 0), snap_sum(&s[k], 1), snap_sum(&s[k], 2),
+               s[k].n);
+    if (ns < 1) return;
+
+    const struct snap *a = &s[0], *b = &s[ns - 1];
+    struct delta *dl = calloc((size_t)(a->n + b->n) + 1, sizeof *dl);
+    struct group *gr = calloc((size_t)(a->n + b->n) + 1, sizeof *gr);
+    if (!dl || !gr) return;
+
+    printf("  stop 1, mappings over 64 kB resident (kB):\n");
+    int nd = 0;
+    for (int i = 0; i < a->n; i++)
+        if (a->m[i].rss >= 64) dl[nd++] = (struct delta){ a->m[i].rss, &a->m[i] };
+    qsort(dl, (size_t)nd, sizeof *dl, by_delta);
+    for (int i = 0; i < nd && i < 24; i++) print_map("    ", dl[i].d, dl[i].m);
+    if (ns < 2) { free(dl); free(gr); return; }
+
+    nd = 0;
+    for (int i = 0; i < b->n; i++) {
+        const struct map *o = find_map(a, b->m[i].start);
+        long d = b->m[i].rss - (o ? o->rss : 0);
+        if (d) dl[nd++] = (struct delta){ d, &b->m[i] };
+    }
+    for (int i = 0; i < a->n; i++)
+        if (a->m[i].rss && !find_map(b, a->m[i].start))
+            dl[nd++] = (struct delta){ -a->m[i].rss, &a->m[i] };
+    long total = 0;
+    for (int i = 0; i < nd; i++) total += dl[i].d;
+    printf("  stop 1 -> stop %d: %+ld kB resident over %d mappings that moved"
+           " (maps %d -> %d)\n", ns, total, nd, a->n, b->n);
+    qsort(dl, (size_t)nd, sizeof *dl, by_delta);
+    for (int i = 0; i < nd && i < 16; i++) print_map("    ", dl[i].d, dl[i].m);
+
+    int ng = 0;
+    for (int i = 0; i < nd; i++) {
+        char kind[160];
+        map_kind(dl[i].m, kind, sizeof kind);
+        int g = 0;
+        while (g < ng && strcmp(gr[g].kind, kind) != 0) g++;
+        if (g == ng) { snprintf(gr[g].kind, sizeof gr[g].kind, "%s", kind); ng++; }
+        gr[g].d += dl[i].d;
+        gr[g].n++;
+    }
+    qsort(gr, (size_t)ng, sizeof *gr, by_gdelta);
+    printf("  the same, by kind:\n");
+    for (int i = 0; i < ng && i < 16; i++)
+        printf("    %+8ld kB over %4d  %s\n", gr[i].d, gr[i].n, gr[i].kind);
+    free(dl);
+    free(gr);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: maxrss <cmd> [args...]\n"); return 2; }
+    int snaps = 0, nothp = 0, a = 1;
+    for (; a < argc && argv[a][0] == '-'; a++) {
+        if (strcmp(argv[a], "-s") == 0) snaps = 1;
+        else if (strcmp(argv[a], "-T") == 0) nothp = 1;
+        else break;
+    }
+    if (a >= argc) { fprintf(stderr, "usage: maxrss [-s] [-T] <cmd> [args...]\n"); return 2; }
     pid_t pid = fork();
     if (pid < 0) { perror("fork"); return 2; }
     if (pid == 0) {
+        if (nothp && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+            perror("maxrss: PR_SET_THP_DISABLE");
+            _exit(127);
+        }
         /* The measurement is of the child alone, so its own output must not
          * land in ours: the caller reads this program's stdout for a number. */
         if (!freopen("/dev/null", "w", stdout)) _exit(127);
-        execv(argv[1], &argv[1]);
+        execv(argv[a], &argv[a]);
         _exit(127);
     }
-    int status = 0;
+    int status = 0, ns = 0, cap = 0;
+    struct snap *s = NULL;
     struct rusage ru;
-    if (wait4(pid, &status, 0, &ru) < 0) { perror("wait4"); return 2; }
+    for (;;) {
+        if (wait4(pid, &status, snaps ? WUNTRACED : 0, &ru) < 0) { perror("wait4"); return 2; }
+        if (!WIFSTOPPED(status)) break;
+        if (ns == cap) {
+            cap = cap ? cap * 2 : 16;
+            struct snap *n = realloc(s, (size_t)cap * sizeof *n);
+            if (!n) { perror("realloc"); return 2; }
+            s = n;
+        }
+        if (take_snap(pid, &s[ns]) == 0) ns++;
+        else perror("maxrss: /proc/<pid>/smaps");
+        kill(pid, SIGCONT);
+    }
     /* ru_maxrss is in kilobytes on Linux (bytes on some other systems; this
      * helper is Linux-only, like everything else here). */
     printf("%ld\n", (long)ru.ru_maxrss);
+    if (snaps) report(s, ns);
     if (WIFEXITED(status) && WEXITSTATUS(status) != 0) return 1;
     if (WIFSIGNALED(status)) return 1;
     return 0;

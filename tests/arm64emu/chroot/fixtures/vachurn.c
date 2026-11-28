@@ -30,8 +30,15 @@
  * the measurement ended. The thread count is what a guest with more threads
  * than that table used to hold looks like; a host with no room for that many
  * thread stacks simply gets fewer, and both runs of the comparison get fewer
- * alike. */
+ * alike.
+ *
+ * An optional third argument stops the process (SIGSTOP) after every that many
+ * rounds, for tests/arm64emu/chroot/vachurn_diag.sh: maxrss -s reads the
+ * emulator's mappings at each stop and lets it go on, so the growth between
+ * two points of one run can be pinned to the mappings it is in. The suite
+ * never passes it. */
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +54,7 @@ static void *parked(void *a) { (void)a; for (;;) pause(); return NULL; }
 int main(int argc, char **argv) {
     long n = argc > 1 ? atol(argv[1]) : 100;
     long nthr = argc > 2 ? atol(argv[2]) : 0;
+    long every = argc > 3 ? atol(argv[3]) : 0;
     size_t chunk = nthr ? 32u * 4096u : CHUNK;
     size_t touch = nthr ? chunk : 4096;
 
@@ -72,6 +80,7 @@ int main(int argc, char **argv) {
         if (p == MAP_FAILED) { printf("mmap failed at %ld\n", i); return 1; }
         memset(p, 1, touch);
         if (munmap(p, chunk) != 0) { printf("munmap failed at %ld\n", i); return 1; }
+        if (every > 0 && (i + 1) % every == 0) raise(SIGSTOP);
     }
     printf("churned %ld\n", n);
     return 0;

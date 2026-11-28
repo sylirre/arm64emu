@@ -704,6 +704,12 @@ different mapping counts and compares the emulator's peak RSS
 cancels every constant — the emulator's own footprint, the JIT cache, whatever
 the host libc reserves — so one threshold holds on a phone and a server alike.
 The regression it guards against showed as 28 MB across 900 extra mappings.
+Where a host shows a growth and the cause is not plain,
+`tests/arm64emu/chroot/vachurn_diag.sh` breaks it down: the host's memory
+settings, the growth under variations (huge pages off, one CPU, a fixed malloc
+mmap threshold, each engine), and the mappings it is in — one run stopped
+every 100 rounds (the fixture's optional third argument), its smaps read at
+each stop (`maxrss -s`).
 
 An optional second argument parks that many guest threads first and touches 32
 pages of each mapping instead of one, which points the same measurement at the
