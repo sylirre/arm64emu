@@ -17,10 +17,14 @@
  *       and what changed from the first stop to the last, mapping by
  *       mapping and grouped by kind. The same process at two points, so
  *       every mapping that did not move compares with itself. Each stop's
- *       line has the kernel's counters (status: VmRSS, VmHWM, ...) beside
- *       the sums of smaps, which the kernel counts by walking the page
- *       tables: the counters are per-CPU and folded in batches, so they
- *       can be off by a batch per CPU where smaps is exact.
+ *       line has its time and the kernel's counters (status: VmRSS, VmHWM,
+ *       ...) beside the sums of smaps, which the kernel counts by walking
+ *       the page tables: the counters are per-CPU and folded in batches, so
+ *       they can be off by a batch per CPU where smaps is exact. For the
+ *       mapping that grew most, the pages that became resident are listed
+ *       too, as page offsets into it, stop by stop (/proc/<pid>/pagemap's
+ *       present bit, which needs no privilege): which part of a structure
+ *       was touched says what touched it.
  *   -T  run the command with transparent huge pages disabled
  *       (PR_SET_THP_DISABLE, which its exec and its children inherit): what
  *       a growth made of huge pages would not survive.
@@ -30,13 +34,16 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef PR_SET_THP_DISABLE
@@ -50,10 +57,16 @@ struct map {
     char name[112];
     long rss, anon, huge;
     int thp;               /* THPeligible; -1 where the kernel has no such line */
+    unsigned char *pres;   /* a bit per page, resident or swapped; NULL if not read */
 };
+
+/* Mappings past this are not read page by page: a reservation of address
+ * space can be terabytes, and its pagemap eight bytes a page. */
+#define PRES_MAX_PAGES (1UL << 16)   /* pages: 256 MB of 4 KB ones */
 
 /* One stop: the status lines that matter and every mapping. */
 struct snap {
+    long ms;   /* since the command started */
     long vmrss, vmhwm, rssanon, rssfile, rssshmem, vmpte;
     int n;
     struct map *m;
@@ -64,12 +77,46 @@ static long status_kb(const char *line, const char *key) {
     return strncmp(line, key, k) == 0 ? atol(line + k) : -1;
 }
 
+static long page_size;
+static struct timespec t0;
+
+static long ms_since(const struct timespec *a) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - a->tv_sec) * 1000 + (t.tv_nsec - a->tv_nsec) / 1000000;
+}
+
+/* Which pages of [m->start, m->end) are there: bit 63 of a pagemap entry
+ * (present) or bit 62 (swapped). */
+static void read_presence(int pm, struct map *m) {
+    unsigned long n = (m->end - m->start) / (unsigned long)page_size;
+    if (pm < 0 || !n || n > PRES_MAX_PAGES) return;
+    if (!(m->pres = calloc((n + 7) / 8, 1))) return;
+    uint64_t buf[512];
+    for (unsigned long i = 0; i < n;) {
+        unsigned long k = n - i < 512 ? n - i : 512;
+        off_t at = (off_t)((m->start / (unsigned long)page_size + i) * sizeof buf[0]);
+        ssize_t got = pread(pm, buf, k * sizeof buf[0], at);
+        if (got <= 0) { free(m->pres); m->pres = NULL; return; }
+        k = (unsigned long)got / sizeof buf[0];
+        for (unsigned long j = 0; j < k; j++)
+            if (buf[j] >> 62) m->pres[(i + j) / 8] |= (unsigned char)(1u << ((i + j) % 8));
+        i += k;
+    }
+}
+
+static int has_page(const struct map *m, unsigned long i) {
+    return m && m->pres && i < (m->end - m->start) / (unsigned long)page_size &&
+           (m->pres[i / 8] >> (i % 8)) & 1;
+}
+
 static int take_snap(pid_t pid, struct snap *s) {
     char path[64], line[512];
     FILE *f;
     long v;
 
     memset(s, 0, sizeof *s);
+    s->ms = ms_since(&t0);
     s->vmrss = s->vmhwm = s->rssanon = s->rssfile = s->rssshmem = s->vmpte = -1;
     snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
     if (!(f = fopen(path, "r"))) return -1;
@@ -119,7 +166,18 @@ static int take_snap(pid_t pid, struct snap *s) {
         else if ((v = status_kb(line, "THPeligible:")) >= 0) cur->thp = (int)v;
     }
     fclose(f);
+
+    snprintf(path, sizeof path, "/proc/%d/pagemap", (int)pid);
+    int pm = open(path, O_RDONLY);
+    for (int i = 0; i < s->n; i++) read_presence(pm, &s->m[i]);
+    if (pm >= 0) close(pm);
     return 0;
+}
+
+static const struct map *find_map(const struct snap *s, unsigned long start) {
+    for (int i = 0; i < s->n; i++)
+        if (s->m[i].start == start) return &s->m[i];
+    return NULL;
 }
 
 static long snap_sum(const struct snap *s, int field) {
@@ -156,10 +214,43 @@ static int by_gdelta(const void *a, const void *b) {
     return ax < ay ? 1 : ax > ay ? -1 : 0;
 }
 
-static const struct map *find_map(const struct snap *s, unsigned long start) {
-    for (int i = 0; i < s->n; i++)
-        if (s->m[i].start == start) return &s->m[i];
-    return NULL;
+
+/* The pages of the mapping at `start` that each stop found resident and the
+ * one before it had not: offsets into the mapping, in pages, as ranges. The
+ * first stop's own are counted only -- what was there before the growth. */
+static void report_pages(const struct snap *s, int ns, unsigned long start) {
+    const struct map *last = find_map(&s[ns - 1], start);
+    if (!last || !last->pres) {
+        printf("  (no page list: the mapping is too large or pagemap unreadable)\n");
+        return;
+    }
+    const struct map *prev = find_map(&s[0], start);   /* NULL: new since */
+    unsigned long c = 0;
+    if (prev)
+        for (unsigned long i = 0; i < (prev->end - prev->start) / (unsigned long)page_size; i++)
+            c += (unsigned long)has_page(prev, i);
+    printf("  pages of the mapping at %012lx (page %ld bytes): %lu resident at stop 1\n",
+           start, page_size, c);
+    for (int k = 1; k < ns; k++) {
+        const struct map *m = find_map(&s[k], start);
+        if (!m || !m->pres) { prev = m; continue; }
+        unsigned long n = (m->end - m->start) / (unsigned long)page_size, cnt = 0;
+        for (unsigned long i = 0; i < n; i++) cnt += has_page(m, i) && !has_page(prev, i);
+        if (!cnt) { prev = m; continue; }
+        printf("    stop %d (%ld ms): %lu new:", k + 1, s[k].ms, cnt);
+        int col = 0;
+        for (unsigned long i = 0; i < n;) {
+            if (!(has_page(m, i) && !has_page(prev, i))) { i++; continue; }
+            unsigned long j = i;
+            while (j + 1 < n && has_page(m, j + 1) && !has_page(prev, j + 1)) j++;
+            if (col % 12 == 0) printf("\n     ");
+            if (j > i) printf(" %lu-%lu", i, j); else printf(" %lu", i);
+            col++;
+            i = j + 1;
+        }
+        printf("\n");
+        prev = m;
+    }
 }
 
 /* The first stop in full, then what the last changed: every mapping whose
@@ -168,9 +259,9 @@ static const struct map *find_map(const struct snap *s, unsigned long start) {
  * hundreds of small mappings is one line there. */
 static void report(const struct snap *s, int ns) {
     for (int k = 0; k < ns; k++)
-        printf("  stop %2d: VmRSS %ld VmHWM %ld RssAnon %ld RssFile %ld RssShmem %ld"
+        printf("  stop %2d: %6ld ms  VmRSS %ld VmHWM %ld RssAnon %ld RssFile %ld RssShmem %ld"
                " VmPTE %ld | smaps: Rss %ld Anon %ld AnonHuge %ld maps %d\n", k + 1,
-               s[k].vmrss, s[k].vmhwm, s[k].rssanon, s[k].rssfile, s[k].rssshmem,
+               s[k].ms, s[k].vmrss, s[k].vmhwm, s[k].rssanon, s[k].rssfile, s[k].rssshmem,
                s[k].vmpte, snap_sum(&s[k], 0), snap_sum(&s[k], 1), snap_sum(&s[k], 2),
                s[k].n);
     if (ns < 1) return;
@@ -203,6 +294,7 @@ static void report(const struct snap *s, int ns) {
            " (maps %d -> %d)\n", ns, total, nd, a->n, b->n);
     qsort(dl, (size_t)nd, sizeof *dl, by_delta);
     for (int i = 0; i < nd && i < 16; i++) print_map("    ", dl[i].d, dl[i].m);
+    if (nd && dl[0].d > 0) report_pages(s, ns, dl[0].m->start);
 
     int ng = 0;
     for (int i = 0; i < nd; i++) {
@@ -230,6 +322,9 @@ int main(int argc, char **argv) {
         else break;
     }
     if (a >= argc) { fprintf(stderr, "usage: maxrss [-s] [-T] <cmd> [args...]\n"); return 2; }
+    page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) page_size = 4096;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     pid_t pid = fork();
     if (pid < 0) { perror("fork"); return 2; }
     if (pid == 0) {

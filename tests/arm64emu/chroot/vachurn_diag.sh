@@ -23,9 +23,15 @@
 #            third argument), its mappings read at each stop (maxrss -s):
 #            the growth from round 100 to round 1000 mapping by mapping, and
 #            the kernel's resident-set counters beside the exact smaps sums
-#            (the counters are per-CPU, folded in batches). A peak (the
-#            wait4 figure) above every stop's VmHWM was reached between the
-#            stops, after the last, or in a process the emulator forked.
+#            (the counters are per-CPU, folded in batches), each stop's time,
+#            and the pages of the mapping that grew most that became resident
+#            at each stop, as page offsets into it. A peak (the wait4 figure)
+#            above every stop's VmHWM was reached between the stops, after
+#            the last, or in a process the emulator forked;
+#   calls    where strace is installed, the host system calls of one run
+#            other than the churn's own mmap/munmap pairs, from its first
+#            16 MB mapping on: on a machine where the run stays flat there
+#            are none until the exit.
 #
 # The emulator defaults to build/arm64emu; the guest compiler is
 # $ARM64EMU_CC, else aarch64-linux-gnu-gcc (-13), else on an AArch64 host cc.
@@ -124,4 +130,21 @@ section "where: one run of 1000 rounds, stopped after every 100 (kB)"
 "$MX" -s "$EMU" chroot / "$VB" 1000 0 100 | sed '1s/^/  peak /'
 section "where, transparent huge pages off"
 "$MX" -s -T "$EMU" chroot / "$VB" 1000 0 100 | sed '1s/^/  peak /'
+
+section "calls: the host system calls of one run besides the churn"
+if command -v strace > /dev/null 2>&1; then
+    strace -f -tt -o "$OUT/vachurn.strace" "$EMU" chroot / "$VB" 1000 > /dev/null 2>&1
+    # From the first of the guest's 16 MB mappings on: every line that is not
+    # one of the churn's mmap or munmap calls, and how many of those there
+    # were in between.
+    awk '!on && /mmap\(NULL, 16777216/ { on = 1; print "  churn begins " $2 }
+         !on { next }
+         { c = $3; sub(/\(.*/, "", c) }
+         c == "mmap" || c == "munmap" { n++; next }
+         { if (n) print "    (" n " mmap/munmap)"; n = 0; print "  " substr($0, 1, 200)
+           if (++shown >= 300) { print "  ..."; exit } }
+         END { if (n) print "    (" n " mmap/munmap)" }' "$OUT/vachurn.strace"
+else
+    echo "  (strace is not installed)"
+fi
 exit 0
