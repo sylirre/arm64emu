@@ -301,8 +301,10 @@ jobs:
   # a developer machine (and an Ubuntu 26.04 container on one) stays flat:
   # under the row's 8 MB threshold, but not by much, and of no known cause.
   # tests/arm64emu/chroot/vachurn_diag.sh prints the host's memory settings,
-  # the growth under variations that each rule an explanation in or out, and
-  # which of the emulator's mappings it is in. It judges nothing, and the job
+  # the growth under variations that each rule an explanation in or out,
+  # which of the emulator's mappings it is in, and whether a process that
+  # touches nothing grows alike, tracing (with the runner's password-less
+  # sudo) which task faults its pages in. It judges nothing, and the job
   # cannot fail the run; it goes once the growth is explained.
   vachurn-diag:
     name: vachurn diagnostic (${{ matrix.arch }} host)

@@ -709,7 +709,12 @@ Where a host shows a growth and the cause is not plain,
 settings, the growth under variations (huge pages off, one CPU, a fixed malloc
 mmap threshold, each engine), and the mappings it is in — one run stopped
 every 100 rounds (the fixture's optional third argument), its smaps read at
-each stop (`maxrss -s`).
+each stop (`maxrss -s`), with the pages that became resident at each — and
+whether the growth is the emulator's at all: `untouched.c`, a host process
+that maps the process table's shape and then touches nothing, is watched the
+same way, and where root needs no password every `shmem_fault` on the host is
+traced through it and through one emulator run, task and kernel stack, for
+which process faults those pages in.
 
 An optional second argument parks that many guest threads first and touches 32
 pages of each mapping instead of one, which points the same measurement at the

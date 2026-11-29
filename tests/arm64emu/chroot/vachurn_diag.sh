@@ -31,7 +31,17 @@
 #   calls    where strace is installed, the host system calls of one run
 #            other than the churn's own mmap/munmap pairs, from its first
 #            16 MB mapping on: on a machine where the run stays flat there
-#            are none until the exit.
+#            are none until the exit;
+#   reader   untouched.c, a host process with no emulator in it that maps the
+#            process table's shape and then touches nothing, watched for the
+#            pages that become resident anyway: alone, and after a churn of
+#            host mappings. On GitHub's runners the emulator's growth was the
+#            table's first 8 MB, page by page in address order, with libc's
+#            and libm's text whole -- a reading from outside the process, by
+#            its look. Where sudo needs no password, every shmem_fault on the
+#            host is traced through one run of it and one of the emulator's,
+#            each with its task and its kernel stack: which process faults
+#            those pages in, and through which call.
 #
 # The emulator defaults to build/arm64emu; the guest compiler is
 # $ARM64EMU_CC, else aarch64-linux-gnu-gcc (-13), else on an AArch64 host cc.
@@ -89,6 +99,7 @@ tun=$(env | grep -E '^(GLIBC_TUNABLES|MALLOC_[A-Z_]*|LD_PRELOAD)=')
 echo "${tun:-(no malloc tunables in the environment)}" | sed 's/^/  /'
 echo "  cgroup: $(tr '\n' ' ' < /proc/self/cgroup)"
 echo "  emulator: $("$EMU" --version 2>&1 | head -1)"
+echo "  processes: $(ps -eo comm= 2>/dev/null | sort -u | tr '\n' ' ')"
 
 # measure <rounds> <command...>: the smallest of three peaks, the row's way;
 # the rounds go last, after the fixture the command names.
@@ -146,5 +157,71 @@ if command -v strace > /dev/null 2>&1; then
          END { if (n) print "    (" n " mmap/munmap)" }' "$OUT/vachurn.strace"
 else
     echo "  (strace is not installed)"
+fi
+
+section "reader: memory a process never touches, read in from outside it?"
+UT=$OUT/untouched.bin
+TR=/sys/kernel/tracing
+# trace_faults: every shmem_fault on the host, with its kernel stack, through
+# one run of untouched and one of the emulator's 1000 rounds (whose host
+# command is the guest's, vachurn.bin); then the faults per task, each
+# distinct stack with its count, and what each task that is still running is.
+# The tracer is left as it was found.
+trace_faults() {
+    local t=$OUT/shmem_fault.trace upid epid buf on
+    buf=$(sudo -n cat "$TR/buffer_size_kb") on=$(sudo -n cat "$TR/tracing_on")
+    sudo -n sh -c "cd $TR && echo 0 > tracing_on && echo nop > current_tracer &&
+        echo 16384 > buffer_size_kb && echo shmem_fault > set_ftrace_filter &&
+        echo function > current_tracer && echo 1 > options/func_stack_trace &&
+        echo > trace && echo 1 > tracing_on" || return
+    "$UT" 300 > "$OUT/untouched.out" 2>&1 &
+    upid=$!
+    wait "$upid"
+    "$EMU" chroot / "$VB" 1000 > /dev/null 2>&1 &
+    epid=$!
+    wait "$epid"
+    sudo -n sh -c "cd $TR && echo 0 > tracing_on && cat trace" > "$t"
+    sudo -n sh -c "cd $TR && echo 0 > options/func_stack_trace && echo nop > current_tracer &&
+        echo > set_ftrace_filter && echo > trace && echo ${buf%% *} > buffer_size_kb &&
+        echo ${on:-1} > tracing_on"
+    echo "  traced: untouched (pid $upid), then the emulator (pid $epid):"
+    sed 's/^/  /' "$OUT/untouched.out"
+    # A stack belongs to the task its "<stack trace>" line names, which the
+    # function line before it on that CPU does too.
+    awk 'function flush() { if (cur != "") ns[cur "\t" fr]++; cur = "" }
+         /^ *#/ { next }
+         / => / { if (cur != "" && nf++ < 24) { f = $0; sub(/^ *=> */, "", f); fr = fr (nf > 1 ? " < " : "") f } next }
+         { flush() }
+         /: shmem_fault <-/ { n[$1]++; next }
+         /<stack trace>/ { cur = $1; sub(/-[0-9]+$/, "", cur); fr = ""; nf = 0 }
+         END { flush()
+               print "  shmem_fault by task (command-thread):"
+               for (k in n) printf "    %6d  %s\n", n[k], k | "sort -rn | head -20"
+               close("sort -rn | head -20")
+               print "  their kernel stacks, each distinct one with its count (innermost first):"
+               for (k in ns) { split(k, p, "\t"); printf "    %6d  %s: %s\n", ns[k], p[1], p[2] | "sort -rn | head -16" } }' "$t"
+    awk '/: shmem_fault <-/ { tid = $1; sub(/.*-/, "", tid); print tid }' "$t" |
+        sort -un | while read -r g; do
+            [ -r "/proc/$g/status" ] || continue
+            echo "  thread $g, still running:" \
+                 "$(awk '/^(Name|Tgid|PPid|Uid):/ { printf "%s %s  ", $1, $2 }' "/proc/$g/status")"
+            echo "    exe $(sudo -n readlink "/proc/$g/exe" 2>/dev/null)," \
+                 "args $(tr '\0' ' ' < "/proc/$g/cmdline" 2>/dev/null | cut -c1-200)"
+        done
+}
+if "$HCC" -O2 -o "$UT" tests/arm64emu/chroot/untouched.c; then
+    echo "  a host process mapping the table's shape, then 300 ms of only watching:"
+    "$UT" 300
+    echo "  the same, churning 1000 host mappings of 16 MB first:"
+    "$UT" -c 1000 300
+    if sudo -n true 2>/dev/null; then
+        sudo -n test -e "$TR/trace" || sudo -n mount -t tracefs nodev "$TR" 2>/dev/null
+    fi
+    if sudo -n test -w "$TR/set_ftrace_filter" 2>/dev/null &&
+       sudo -n grep -qE '^shmem_fault( |$)' "$TR/available_filter_functions"; then
+        trace_faults
+    else
+        echo "  (no password-less root or no function tracer here: the faults are not traced)"
+    fi
 fi
 exit 0
