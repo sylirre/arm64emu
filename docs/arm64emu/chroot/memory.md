@@ -699,11 +699,23 @@ or at `as_destroy`.
 `tests/arm64emu/chroot/fixtures/vachurn.c` is the regression test, and it has to be measured
 from outside: the guest's own view of its memory is correct throughout, so
 nothing the guest can print would show this. The harness runs it twice with
-different mapping counts and compares the emulator's peak RSS
-(`tests/arm64emu/chroot/maxrss.c`, one `wait4`), which measures growth *per mapping* and
-cancels every constant — the emulator's own footprint, the JIT cache, whatever
-the host libc reserves — so one threshold holds on a phone and a server alike.
-The regression it guards against showed as 28 MB across 900 extra mappings.
+different mapping counts and compares what the emulator has written and still
+holds after the last round (`tests/arm64emu/chroot/maxrss.c -w`: the fixture
+stops itself there, and the dirty pages of its smaps are read at the stop),
+which measures growth *per mapping* and cancels every constant — the
+emulator's own footprint, the JIT cache, whatever the host libc reserves — so
+one threshold holds on a phone and a server alike. The regression it guards
+against showed as 28 MB across 900 extra mappings.
+
+It compared peak RSS until GitHub's runners showed why that was not enough. A
+resident set also counts pages that were only read in, and not always by the
+process itself: a root daemon on those runners (`provjobd`) reads processes'
+memory through `/proc/<pid>/mem` some 30 ms into their lives, up to 8 MB of
+each mapping, and the shared and file pages it reads stay resident in the
+process read. The 1000-round runs lived long enough to be read and the
+100-round ones did not, so the process table (a shared mapping) showed 6-8 MB
+of growth that no regression made. Pages only read are clean; page-table
+levels kept and a quarantine never drained are memory the emulator wrote.
 Where a host shows a growth and the cause is not plain,
 `tests/arm64emu/chroot/vachurn_diag.sh` breaks it down: the host's memory
 settings, the growth under variations (huge pages off, one CPU, a fixed malloc
@@ -714,7 +726,9 @@ whether the growth is the emulator's at all: `untouched.c`, a host process
 that maps the process table's shape and then touches nothing, is watched the
 same way, and where root needs no password every `shmem_fault` on the host is
 traced through it and through one emulator run, task and kernel stack, for
-which process faults those pages in.
+which process faults those pages in (this is how `provjobd` was found). The
+growth section shows the row's written memory beside the peak RSS: a gap
+between the two is memory only read in.
 
 An optional second argument parks that many guest threads first and touches 32
 pages of each mapping instead of one, which points the same measurement at the

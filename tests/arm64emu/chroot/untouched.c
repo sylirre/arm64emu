@@ -8,7 +8,11 @@
  * and libm's text became resident whole: no code of the emulator's reads them
  * so. Reading a process's memory from outside it (/proc/<pid>/mem,
  * process_vm_readv) would: a shared or a file page read in is resident and
- * counted, where a private anonymous one read in is only the zero page.
+ * counted, where a private anonymous one read in is only the zero page. And
+ * so it was: the trace this goes with (vachurn_diag.sh) found a root daemon
+ * of the runners', provjobd, faulting the table's pages in through pread64
+ * on /proc/<pid>/mem -- the emulator's, though never this control's, so it
+ * picks the processes it reads by something this one lacks.
  *
  * So this maps the table's shape (and reads one byte of each entry, as
  * entry_of() does, for the same 16 MB to start from), a 2 MB shared and a

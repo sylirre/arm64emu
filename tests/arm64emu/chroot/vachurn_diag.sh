@@ -2,20 +2,25 @@
 # vachurn_diag.sh [emulator]: where the vachurn row's growth comes from, on a
 # host that shows one.
 #
-# The row (run_tests.sh, "address-space residue") compares the emulator's peak
-# RSS after 100 and after 1000 guest mappings of 16 MB each. On a developer
-# machine the two peaks agree to within a few dozen kB; on GitHub's runners,
-# x86_64 and AArch64 alike, the 64-bit build's grow by 6-8 MB (the 32-bit
-# build's do not) -- under the row's 8 MB threshold, but not by much, and the
-# cause is not known. This prints what is needed to find it, and judges
+# The row (run_tests.sh, "address-space residue") compares what the emulator
+# has written and still holds after 100 and after 1000 guest mappings of 16 MB
+# each (maxrss -w, at the stop the fixture makes after its last round). It
+# compared peak RSS until GitHub's runners showed why that was not enough:
+# there the 64-bit build's peaks grew by 6-8 MB, x86_64 and AArch64 alike,
+# where a developer machine's agree to within a few dozen kB, and this script
+# found the pages read in from outside -- a root daemon of the runners'
+# (provjobd) reads processes' memory through /proc/<pid>/mem (2026-11). It
+# prints what is needed to find the cause of such a growth, and judges
 # nothing (it always exits 0):
 #
 #   host     the kernel, the CPU, transparent huge pages (every size the
 #            kernel offers), the VM knobs and C library a resident set
 #            depends on;
-#   growth   the row's own measure (the smallest of three peaks at 100 and at
-#            1000 rounds) as the suite takes it, and under variations that
-#            each rule one explanation in or out -- huge pages off, one CPU,
+#   growth   the row's own measure (the smallest of three at 100 and at 1000
+#            rounds) as the suite takes it, beside the peak RSS taken the same
+#            way (a gap between them is memory only read in), and under
+#            variations that each rule one explanation in or out -- huge
+#            pages off, one CPU,
 #            the C library's malloc on a fixed mmap threshold (a page-table
 #            second level is 128 KiB and 8 bytes, just over the default),
 #            the other engines, and 3000 rounds for whether it is linear;
@@ -38,7 +43,8 @@
 #            host mappings. On GitHub's runners the emulator's growth was the
 #            table's first 8 MB, page by page in address order, with libc's
 #            and libm's text whole -- a reading from outside the process, by
-#            its look. Where sudo needs no password, every shmem_fault on the
+#            its look, and so it was (provjobd, which left this control
+#            alone). Where sudo needs no password, every shmem_fault on the
 #            host is traced through one run of it and one of the emulator's,
 #            each with its task and its kernel stack: which process faults
 #            those pages in, and through which call.
@@ -101,31 +107,42 @@ echo "  cgroup: $(tr '\n' ' ' < /proc/self/cgroup)"
 echo "  emulator: $("$EMU" --version 2>&1 | head -1)"
 echo "  processes: $(ps -eo comm= 2>/dev/null | sort -u | tr '\n' ' ')"
 
-# measure <rounds> <command...>: the smallest of three peaks, the row's way;
-# the rounds go last, after the fixture the command names.
+# measure <how> <rounds> <command...>: the smallest of three, the row's way;
+# how is written (maxrss -w, at the fixture's stop after its last round, as
+# the row takes it) or peak (maxrss's wait4 figure). The fixture's arguments
+# go last, after the fixture the command names.
 measure() {
-    local n=$1 best="" v i
-    shift
+    local how=$1 n=$2 best="" v i a
+    shift 2
+    local cmd=()
+    for a; do
+        cmd+=("$a")
+        if [ "$how" = written ] && [ "$a" = "$MX" ]; then cmd+=(-w); fi
+    done
+    if [ "$how" = written ]; then set -- "$n" 0 "$n"; else set -- "$n"; fi
     for i in 1 2 3; do
-        v=$("$@" "$n" 2>/dev/null | head -1)
+        v=$("${cmd[@]}" "$@" 2>/dev/null | head -1)
         case $v in ''|*[!0-9]*) continue ;; esac
         if [ -z "$best" ] || [ "$v" -lt "$best" ]; then best=$v; fi
     done
     echo "$best"
 }
 pair() {   # pair <label> <command...>
-    local label=$1 lo hi
+    local label=$1 how lo hi out=""
     shift
-    lo=$(measure 100 "$@")
-    hi=$(measure 1000 "$@")
-    if [ -n "$lo" ] && [ -n "$hi" ]; then
-        printf '  %-46s %6s -> %6s  grew %6s kB\n' "$label" "$lo" "$hi" $((hi - lo))
-    else
-        printf '  %-46s (no measurement)\n' "$label"
-    fi
+    for how in written peak; do
+        lo=$(measure "$how" 100 "$@")
+        hi=$(measure "$how" 1000 "$@")
+        if [ -n "$lo" ] && [ -n "$hi" ]; then
+            out+=$(printf '  %-7s %6s -> %6s %+6d' "$how" "$lo" "$hi" $((hi - lo)))
+        else
+            out+=$(printf '  %-7s %22s' "$how" "(no measurement)")
+        fi
+    done
+    printf '  %-40s%s\n' "$label" "$out"
 }
 
-section "growth: peak RSS (kB) at 100 -> 1000 rounds, smallest of three"
+section "growth (kB) at 100 -> 1000 rounds, smallest of three: written memory (the row's) and peak RSS"
 pair "as the suite runs it" "$MX" "$EMU" chroot / "$VB"
 pair "transparent huge pages off" "$MX" -T "$EMU" chroot / "$VB"
 if command -v taskset > /dev/null 2>&1; then
@@ -135,7 +152,8 @@ pair "malloc's mmap threshold fixed at 128 KiB" \
     env GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072 "$MX" "$EMU" chroot / "$VB"
 pair "--jit" "$MX" "$EMU" chroot --jit / "$VB"
 pair "--no-predecode" "$MX" "$EMU" chroot --no-predecode / "$VB"
-printf '  %-46s %6s kB\n' "as the suite runs it, 3000 rounds" "$(measure 3000 "$MX" "$EMU" chroot / "$VB")"
+printf '  %-40s  written %6s kB, peak %6s kB\n' "as the suite runs it, 3000 rounds" \
+    "$(measure written 3000 "$MX" "$EMU" chroot / "$VB")" "$(measure peak 3000 "$MX" "$EMU" chroot / "$VB")"
 
 section "where: one run of 1000 rounds, stopped after every 100 (kB)"
 "$MX" -s "$EMU" chroot / "$VB" 1000 0 100 | sed '1s/^/  peak /'

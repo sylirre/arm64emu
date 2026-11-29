@@ -1,14 +1,15 @@
 /* Guest side of the address-space residue check (run_tests.sh measures the
- * emulator's peak RSS around it; see tests/arm64emu/chroot/maxrss.c).
+ * emulator's written memory at its end; see tests/arm64emu/chroot/maxrss.c).
  *
  * Maps and unmaps `n` times, each at a fresh address, so the emulator's VA
  * allocator walks forward instead of reusing. What that used to cost was one
  * 128 KB second-level page table per 64 MB of address space passed, kept until
  * the process exited -- invisible from in here, since the guest's own view of
  * its memory is exactly right the whole time. The harness runs this twice with
- * different counts and compares the two peaks, which measures the growth *per
- * mapping* and needs no absolute threshold: the cost of the emulator itself,
- * of the JIT code cache, of whatever the host libc reserves, all cancel.
+ * different counts and compares what the emulator has written and still holds
+ * after the last round, which measures the growth *per mapping* and needs no
+ * absolute threshold: the cost of the emulator itself, of the JIT code cache,
+ * of whatever the host libc reserves, all cancel.
  *
  * Deliberately large mappings: the residue is proportional to address space
  * consumed, not to the number of calls, so 16 MB a time makes a few hundred
@@ -22,7 +23,7 @@
  * but quarantined until every thread has published that it flushed its cached
  * translations -- and a thread the emulator cannot account for (no room left
  * in its epoch table, say) has to hold the quarantine shut, which is correct
- * and reclaims nothing. Touched pages are what peak RSS can see, so 32 of them
+ * and reclaims nothing. Touched pages are what the measure can see, so 32 of them
  * per mapping turns "nothing came back" into ~115 MB across the harness's 900
  * extra rounds, and healthy behaviour stays flat. The mappings shrink to those
  * 32 pages in that mode, because it is touched pages that carry the signal and
@@ -33,10 +34,12 @@
  * alike.
  *
  * An optional third argument stops the process (SIGSTOP) after every that many
- * rounds, for tests/arm64emu/chroot/vachurn_diag.sh: maxrss -s reads the
- * emulator's mappings at each stop and lets it go on, so the growth between
- * two points of one run can be pinned to the mappings it is in. The suite
- * never passes it. */
+ * rounds, and maxrss reads the emulator there and lets it go on. The suite
+ * passes the round count -- one stop, after the last round, where maxrss -w
+ * reads the written memory; tests/arm64emu/chroot/vachurn_diag.sh passes 100
+ * as well, and maxrss -s reads the emulator's mappings at each stop, so the
+ * growth between two points of one run can be pinned to the mappings it is
+ * in. */
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>

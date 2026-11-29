@@ -1,4 +1,5 @@
-/* Host-side helper: run a command and print its peak RSS in kB.
+/* Host-side helper: run a command and print its peak RSS in kB -- or, with
+ * -w, the memory it has written and still holds when it stops itself.
  *
  * Some things the emulator must not do are invisible from inside the guest,
  * because they are the *emulator's* memory rather than the guest's: a page
@@ -6,6 +7,19 @@
  * the guest's own /proc/self/status stays flat. Measuring that needs a view
  * from outside, and `/usr/bin/time -f %M` is not portable enough to rely on
  * (Termux ships no such binary), so this does the one wait4 that answers it.
+ *
+ *   -w  print, instead of the peak, the command's written memory at its last
+ *       stop (a SIGSTOP it raises itself; vachurn.c takes a stop interval):
+ *       the Private_Dirty and Shared_Dirty of /proc/<pid>/smaps_rollup, or
+ *       summed over smaps where the kernel has no rollup (before 4.14), read
+ *       at each stop before it is let go on. Nothing, and exit status 2, if
+ *       it never stopped. A resident set also counts what was only read in,
+ *       and on GitHub's runners a root daemon (provjobd) reads processes'
+ *       memory through /proc/<pid>/mem, tens of milliseconds into their
+ *       lives: up to 8 MB a mapping, the file and shared pages of which stay
+ *       resident in the process read -- clean, as a page only read is. What
+ *       the emulator keeps and should not, its page tables' levels or a
+ *       quarantine's backing, it has written.
  *
  * When the number is not the whole story -- a growth that shows on one host
  * and not on another -- two options say where it is
@@ -174,6 +188,26 @@ static int take_snap(pid_t pid, struct snap *s) {
     return 0;
 }
 
+/* The written memory of `pid` in kB: Private_Dirty + Shared_Dirty, from
+ * smaps_rollup or, where there is none, summed over smaps. -1 if neither
+ * can be read. */
+static long written_kb(pid_t pid) {
+    char path[64], line[512];
+    long t = 0, v;
+    snprintf(path, sizeof path, "/proc/%d/smaps_rollup", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        snprintf(path, sizeof path, "/proc/%d/smaps", (int)pid);
+        if (!(f = fopen(path, "r"))) return -1;
+    }
+    while (fgets(line, sizeof line, f))
+        if ((v = status_kb(line, "Private_Dirty:")) >= 0 ||
+            (v = status_kb(line, "Shared_Dirty:")) >= 0)
+            t += v;
+    fclose(f);
+    return t;
+}
+
 static const struct map *find_map(const struct snap *s, unsigned long start) {
     for (int i = 0; i < s->n; i++)
         if (s->m[i].start == start) return &s->m[i];
@@ -315,13 +349,14 @@ static void report(const struct snap *s, int ns) {
 }
 
 int main(int argc, char **argv) {
-    int snaps = 0, nothp = 0, a = 1;
+    int snaps = 0, nothp = 0, written = 0, a = 1;
     for (; a < argc && argv[a][0] == '-'; a++) {
         if (strcmp(argv[a], "-s") == 0) snaps = 1;
         else if (strcmp(argv[a], "-T") == 0) nothp = 1;
+        else if (strcmp(argv[a], "-w") == 0) written = 1;
         else break;
     }
-    if (a >= argc) { fprintf(stderr, "usage: maxrss [-s] [-T] <cmd> [args...]\n"); return 2; }
+    if (a >= argc) { fprintf(stderr, "usage: maxrss [-w] [-s] [-T] <cmd> [args...]\n"); return 2; }
     page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) page_size = 4096;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -339,11 +374,21 @@ int main(int argc, char **argv) {
         _exit(127);
     }
     int status = 0, ns = 0, cap = 0;
+    long wkb = -1;
     struct snap *s = NULL;
     struct rusage ru;
     for (;;) {
-        if (wait4(pid, &status, snaps ? WUNTRACED : 0, &ru) < 0) { perror("wait4"); return 2; }
+        if (wait4(pid, &status, snaps || written ? WUNTRACED : 0, &ru) < 0) {
+            perror("wait4");
+            return 2;
+        }
         if (!WIFSTOPPED(status)) break;
+        if (written) {
+            long w = written_kb(pid);
+            if (w >= 0) wkb = w;
+            else perror("maxrss: /proc/<pid>/smaps");
+        }
+        if (!snaps) { kill(pid, SIGCONT); continue; }
         if (ns == cap) {
             cap = cap ? cap * 2 : 16;
             struct snap *n = realloc(s, (size_t)cap * sizeof *n);
@@ -356,7 +401,12 @@ int main(int argc, char **argv) {
     }
     /* ru_maxrss is in kilobytes on Linux (bytes on some other systems; this
      * helper is Linux-only, like everything else here). */
-    printf("%ld\n", (long)ru.ru_maxrss);
+    if (!written) printf("%ld\n", (long)ru.ru_maxrss);
+    else if (wkb >= 0) printf("%ld\n", wkb);
+    else {
+        fprintf(stderr, "maxrss: the command never stopped, so its written memory was not read\n");
+        return 2;
+    }
     if (snaps) report(s, ns);
     if (WIFEXITED(status) && WEXITSTATUS(status) != 0) return 1;
     if (WIFSIGNALED(status)) return 1;

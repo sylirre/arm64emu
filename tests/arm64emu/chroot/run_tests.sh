@@ -1423,24 +1423,35 @@ fi
 
 # ---- address-space residue: what a guest costs the EMULATOR per mapping.
 # Nothing inside the guest can see this — its own view of its memory is right
-# the whole time — so the check is the emulator's peak RSS across two runs that
+# the whole time — so the check is the emulator's memory across two runs that
 # differ only in how many mappings they make. Comparing the two measures growth
 # per mapping and cancels every constant (the emulator, the JIT cache, the host
 # libc's reservations), which is what makes one threshold work on a phone and a
 # server alike. Before the L2 tables were freed on emptying, 900 extra 16 MB
 # mappings cost ~28 MB here; now it is flat. tests/arm64emu/chroot/maxrss.c does the wait4,
-# since /usr/bin/time is not portable enough to lean on. ----
-# One sample of a peak is not a measurement: on the armv7 device the SAME run
-# lands on either ~19.4 MB or ~27.6 MB whatever the mapping count, so a single
+# since /usr/bin/time is not portable enough to lean on.
+# The memory is what the emulator has WRITTEN and still holds after the last
+# round (the fixture stops itself there, its third argument, and maxrss -w
+# reads smaps' dirty pages at the stop), not its peak RSS: a resident set also
+# counts pages that were only read in, and not always by the process itself.
+# GitHub's runners run a root daemon (provjobd) that reads processes' memory
+# through /proc/<pid>/mem some 30 ms into their lives, 8 MB of every mapping:
+# the 1000-round runs live long enough to be read and the 100-round ones do
+# not, and the emulator's process table, a shared mapping, kept the 6-8 MB
+# read in -- a growth of no regression, under the threshold by less than 1 MB.
+# Read pages are clean; what this exists to catch (page-table levels kept,
+# a quarantine never drained) is memory the emulator wrote. ----
+# One sample is not a measurement: on the armv7 device the SAME run's peak
+# landed on either ~19.4 MB or ~27.6 MB whatever the mapping count, so a single
 # pair could differ by the whole threshold with nothing wrong. Upward noise is
-# all a peak-RSS sample can add, so the smallest of a few runs is the figure
-# actually attributable to the run -- and the minimum still moves by ~28 MB
-# under the regression this exists to catch.
-rss_min() {   # rss_min <runs> <args...>
+# all a sample can add, so the smallest of a few runs is the figure actually
+# attributable to the run -- and the minimum still moves by ~28 MB under the
+# regression this exists to catch.
+written_min() {   # written_min <runs> <args...>
     local n="$1"; shift
     local best="" v i=0
     while [ "$i" -lt "$n" ]; do
-        v=$(./build/tests/arm64emu/chroot/maxrss.bin "$EMU" chroot / "$@" 2>/dev/null)
+        v=$(./build/tests/arm64emu/chroot/maxrss.bin -w "$EMU" chroot / "$@" 2>/dev/null)
         if [ -n "$v" ] && { [ -z "$best" ] || [ "$v" -lt "$best" ]; }; then
             best="$v"
         fi
@@ -1448,18 +1459,18 @@ rss_min() {   # rss_min <runs> <args...>
     done
     echo "$best"
 }
-# The pair, measured cheaply and re-measured before it is believed: a peak-RSS
-# sample can only come out too HIGH, so a growth that looks real is the one
-# case worth spending more samples on, and a run that is going to pass pays
-# three apiece. 15 samples make the armv7 device's ~0.7 chance of landing high
-# a ~0.5% chance of doing it every time.
-vachurn_pair() {   # vachurn_pair [extra fixture args...] -> "<lo> <hi>"
-    local lo hi lo2 hi2
-    lo=$(rss_min 3 build/tests/arm64emu/chroot/fixtures/vachurn.bin 100 "$@")
-    hi=$(rss_min 3 build/tests/arm64emu/chroot/fixtures/vachurn.bin 1000 "$@")
+# The pair, measured cheaply and re-measured before it is believed: a sample
+# can only come out too HIGH, so a growth that looks real is the one case worth
+# spending more samples on, and a run that is going to pass pays three apiece.
+# 15 samples make the armv7 device's ~0.7 chance of landing high a ~0.5% chance
+# of doing it every time. Each run stops itself after its last round.
+vachurn_pair() {   # vachurn_pair [threads] -> "<lo> <hi>"
+    local lo hi lo2 hi2 t="${1:-0}" v=build/tests/arm64emu/chroot/fixtures/vachurn.bin
+    lo=$(written_min 3 "$v" 100 "$t" 100)
+    hi=$(written_min 3 "$v" 1000 "$t" 1000)
     if [ -n "$lo" ] && [ -n "$hi" ] && [ $((hi - lo)) -ge 8192 ]; then
-        lo2=$(rss_min 12 build/tests/arm64emu/chroot/fixtures/vachurn.bin 100 "$@")
-        hi2=$(rss_min 12 build/tests/arm64emu/chroot/fixtures/vachurn.bin 1000 "$@")
+        lo2=$(written_min 12 "$v" 100 "$t" 100)
+        hi2=$(written_min 12 "$v" 1000 "$t" 1000)
         [ -n "$lo2" ] && [ "$lo2" -lt "$lo" ] && lo=$lo2
         [ -n "$hi2" ] && [ "$hi2" -lt "$hi" ] && hi=$hi2
     fi
@@ -1481,10 +1492,10 @@ EOF
                 pass=$((pass+1)); echo "PASS fixture: vachurn (${grew} kB over 900 mappings)"
             else
                 fail=$((fail+1))
-                echo "FAIL fixture: vachurn (peak RSS grew ${grew} kB over 900 mappings: ${lo} -> ${hi})"
+                echo "FAIL fixture: vachurn (written memory grew ${grew} kB over 900 mappings: ${lo} -> ${hi})"
             fi
         else
-            skip=$((skip+1)); echo "SKIP fixture: vachurn (no rusage from the host)"
+            skip=$((skip+1)); echo "SKIP fixture: vachurn (no smaps reading from the host)"
         fi
         # The same measurement behind 300 parked guest threads. With more than
         # one thread in the address space the backing is quarantined until every
@@ -1504,10 +1515,10 @@ EOF
                 echo "PASS fixture: vachurn threaded (${grew} kB over 900 mappings)"
             else
                 fail=$((fail+1))
-                echo "FAIL fixture: vachurn threaded (peak RSS grew ${grew} kB over 900 mappings: ${lo} -> ${hi})"
+                echo "FAIL fixture: vachurn threaded (written memory grew ${grew} kB over 900 mappings: ${lo} -> ${hi})"
             fi
         else
-            skip=$((skip+1)); echo "SKIP fixture: vachurn threaded (no rusage from the host)"
+            skip=$((skip+1)); echo "SKIP fixture: vachurn threaded (no smaps reading from the host)"
         fi
         # And the fallback itself, forced with ARM64EMU_TLBPUB_MAX. A thread the
         # epoch table has no room for is exactly the thread the drain would not
@@ -1519,10 +1530,10 @@ EOF
         # Eight threads, not three hundred: the cap is what forces the
         # fallback, and three hundred host thread stacks plus a code cache
         # apiece is more address space than a 32-bit host has to spare.
-        lo=$(ARM64EMU_TLBPUB_MAX=2 ./build/tests/arm64emu/chroot/maxrss.bin "$EMU" chroot / \
-                build/tests/arm64emu/chroot/fixtures/vachurn.bin 100 8 2>/dev/null); rcl=$?
-        hi=$(ARM64EMU_TLBPUB_MAX=2 ./build/tests/arm64emu/chroot/maxrss.bin "$EMU" chroot / \
-                build/tests/arm64emu/chroot/fixtures/vachurn.bin 1000 8 2>/dev/null); rch=$?
+        lo=$(ARM64EMU_TLBPUB_MAX=2 ./build/tests/arm64emu/chroot/maxrss.bin -w "$EMU" chroot / \
+                build/tests/arm64emu/chroot/fixtures/vachurn.bin 100 8 100 2>/dev/null); rcl=$?
+        hi=$(ARM64EMU_TLBPUB_MAX=2 ./build/tests/arm64emu/chroot/maxrss.bin -w "$EMU" chroot / \
+                build/tests/arm64emu/chroot/fixtures/vachurn.bin 1000 8 1000 2>/dev/null); rch=$?
         if [ -n "$lo" ] && [ -n "$hi" ] && [ "$rcl" = 0 ] && [ "$rch" = 0 ]; then
             grew=$((hi - lo))
             # 900 extra mappings x 32 touched pages = ~115 MB held; releasing
@@ -1535,7 +1546,7 @@ EOF
                 echo "FAIL fixture: vachurn unaccounted (backing released for a thread with no epoch slot: ${lo} -> ${hi})"
             fi
         else
-            skip=$((skip+1)); echo "SKIP fixture: vachurn unaccounted (no rusage from the host)"
+            skip=$((skip+1)); echo "SKIP fixture: vachurn unaccounted (no smaps reading from the host)"
         fi
         rm -f build/tests/arm64emu/chroot/maxrss.bin
         fx_rm build/tests/arm64emu/chroot/fixtures/vachurn.bin
