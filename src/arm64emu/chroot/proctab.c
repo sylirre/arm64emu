@@ -274,9 +274,10 @@ struct ProcGrave {
     u32 head;                          /* entries ever written */
     struct { s32 pid; u32 ruid; } e[PROCTAB_GRAVE];
     u32 hw;                            /* slots below this were ever used:
-                                        * free ones are taken first-fit, so a
-                                        * scan that needs no stale-slot care
-                                        * stops here (slots_used) */
+                                        * free ones are taken first-fit, so
+                                        * every search for a pid stops here
+                                        * (slots_used); only the searches for
+                                        * a free slot go past it */
 };
 static struct ProcGrave *g_grave;
 
@@ -317,7 +318,16 @@ static void tab_adopt(void *p) {
     g_sigblk = (struct SigBlk *)(void *)(g_grave + 1);
 }
 
-/* How many slots a scan has to look at: all ever used. */
+/* How many slots a search for a pid has to look at: all ever used. A slot
+ * is counted (slot_used) before a pid is published in it -- by
+ * proctab_reserve before it returns the slot, by proctab_register_at before
+ * it builds the entry -- so a pid a reader can know of is always below the
+ * mark it reads. Stopping there is what keeps the table cheap: each slot's
+ * pid is on a page of its own (an entry is some 19 KB), and a read of a
+ * page of the shared table brings the page in, so a walk of all
+ * PROCTAB_MAX of them -- every search that did not find its pid made one --
+ * was 16 MB of memory brought in, in each process, the first time, and a
+ * TLB miss a slot every time after (tests/arm64emu/chroot/fixtures/pidmiss.c). */
 static int slots_used(void) {
     if (!g_grave) return g_tab_n;
     u32 h = __atomic_load_n(&g_grave->hw, __ATOMIC_ACQUIRE);
@@ -623,9 +633,15 @@ static int broker_recv(int sock, void *data, size_t len, int *fd_out) {
  * as -pid is mid-registration and counts for its process just the same: a
  * session must not be declared over on the strength of a window a few
  * instructions wide. PT_RESERVED names no process and says nothing either way
- * -- whoever reserved it has a live entry of its own. */
+ * -- whoever reserved it has a live entry of its own. Only the slots ever
+ * used can name anyone, a -pid included (slots_used, and the claim in
+ * proctab_register_at), and they are all the broker reads: a walk of the
+ * rest would bring 16 MB of the table into its memfd for nothing. */
 static int broker_table_live(struct ProcEnt *tab) {
-    for (int i = 0; i < PROCTAB_MAX; i++) {
+    u32 n = __atomic_load_n(&((struct ProcGrave *)(void *)(tab + PROCTAB_MAX))->hw,
+                            __ATOMIC_ACQUIRE);
+    if (n > PROCTAB_MAX) n = PROCTAB_MAX;
+    for (u32 i = 0; i < n; i++) {
         s32 pid = __atomic_load_n(&tab[i].pid, __ATOMIC_ACQUIRE);
         if (pid == PT_RESERVED) continue;
         if (pid < 0) pid = -pid;
@@ -2777,9 +2793,9 @@ static __thread int g_own_slot = -1;
 
 /* The address-space publisher's own entry, cached. That publisher is the one
  * writer here which runs often enough to care what own_entry() costs -- a
- * getpid(2), and from a guest thread that never registered a scan of the whole
- * table, on every guest mmap. Invalidated wherever this process's slot or
- * identity can change: the two places that set g_own_slot, the one that clears
+ * getpid(2), and from a guest thread that never registered a scan of the
+ * slots in use, on every guest mmap. Invalidated wherever this process's slot
+ * or identity can change: the two places that set g_own_slot, the one that clears
  * it, and fork, whose child would otherwise inherit a pointer into its
  * PARENT's slot and publish its own sizes there. */
 static struct ProcEnt *g_mem_ent;
@@ -2906,17 +2922,23 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
         else if (cur == PT_RESERVED) { slot = g_own_slot; reserved = 1; }
     }
     if (slot < 0)
-        for (int i = 0; i < g_tab_n; i++)
+        for (int i = 0, n = slots_used(); i < n; i++)
             if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) { slot = i; break; }
     /* A searched-out slot is claimed as -pid, not pid: negative matches no scan
      * (they all want a positive pid, and the free-slot CAS wants 0), so the
      * entry stays invisible until it is built. Published straight away, it
      * would be visible for the few instructions up to the clear below -- long
      * enough for the process it is FOR to find it, record a namespace in it,
-     * and have that clear wipe it out again. */
+     * and have that clear wipe it out again. A free slot is counted as used
+     * before it is claimed, so that the claim is never above the mark: the
+     * broker's liveness check (broker_table_live) reads no further, and a
+     * -pid counts there. Counting one a racing claim then takes first costs
+     * nothing -- that claim counts it too. */
     if (slot < 0)
         for (int i = 0; i < g_tab_n; i++) {
             s32 expect = 0;
+            if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_RELAXED) != 0) continue;
+            slot_used(i);
             if (__atomic_compare_exchange_n(&g_tab[i].pid, &expect, -pid, false,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 slot = i; claimed = 1; break;
@@ -3051,7 +3073,7 @@ void proctab_set_cwd(s32 pid, const char *cwd) {
     if (!g_tab || pid <= 0) return;
     u32 cwd_len = cwd ? (u32)strlen(cwd) : 0;
     if (cwd_len > PROCTAB_PATH) cwd_len = PROCTAB_PATH;
-    for (int i = 0; i < g_tab_n; i++) {
+    for (int i = 0, n = slots_used(); i < n; i++) {
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) != pid) continue;
         struct ProcEnt *e = &g_tab[i];
         __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* odd: write begins */
@@ -3076,7 +3098,7 @@ void proctab_set_cwd(s32 pid, const char *cwd) {
 void proctab_unregister(s32 pid) {
     if (!g_tab || pid <= 0) return;
     if (pid == (s32)getpid()) { g_own_slot = -1; g_mem_ent = NULL; }
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
             __atomic_store_n(&g_tab[i].exited, 1, __ATOMIC_RELEASE);
             return;
@@ -3091,7 +3113,7 @@ void proctab_unregister(s32 pid) {
  * pids out cyclically. Memory alone: the capture handler reaps too. */
 void proctab_reaped(s32 pid) {
     if (!g_tab || pid <= 0) return;
-    for (int i = 0; i < g_tab_n; i++) {
+    for (int i = 0, n = slots_used(); i < n; i++) {
         s32 p = pid;
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) != pid) continue;
         u32 was = __atomic_load_n(&g_tab[i].ruid, __ATOMIC_ACQUIRE);
@@ -3160,7 +3182,7 @@ static char task_state(s32 pid) {
 
 int proctab_zombie(s32 pid) {
     if (!g_tab || pid <= 0) return 0;
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
             if (!slot_current(&g_tab[i], pid)) return 0;
             if (__atomic_load_n(&g_tab[i].exited, __ATOMIC_ACQUIRE)) return 1;
@@ -3212,7 +3234,7 @@ static int slot_current(struct ProcEnt *e, s32 pid) {
  * the starttime's (slot_current). */
 int proctab_has(s32 pid) {
     if (!g_tab || pid <= 0) return 0;
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid)
             return slot_current(&g_tab[i], pid);
     return 0;
@@ -3221,9 +3243,10 @@ int proctab_has(s32 pid) {
 /* Registry walk for the callers that need every guest PID rather than one:
  * the signal fan-outs (a process group, or "every process"), which the kernel
  * would answer by walking its own task list. Slot by slot, so nobody needs a
- * PROCTAB_MAX-entry buffer on the stack. A slot claimed for a not-yet-forked
+ * PROCTAB_MAX-entry buffer on the stack, and only over the slots ever used
+ * (slots_used): no pid is above them. A slot claimed for a not-yet-forked
  * child (PT_RESERVED) is negative, so the > 0 test skips it. */
-int proctab_slots(void) { return g_tab ? g_tab_n : 0; }
+int proctab_slots(void) { return g_tab ? slots_used() : 0; }
 
 s32 proctab_pid_at(int slot) {
     if (!g_tab || slot < 0 || slot >= g_tab_n) return 0;
@@ -3348,7 +3371,7 @@ int proctab_pgrp_visible(s32 pgid) {
 int proctab_get(s32 pid, struct ProcSnap *out) {
     if (!g_tab || pid <= 0) return 0;
     int slot = -1;
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) { slot = i; break; }
     if (slot < 0) return 0;
     struct ProcEnt *e = &g_tab[slot];
@@ -3407,7 +3430,7 @@ int proctab_cmdline(s32 pid, char *out, u32 *len) {
 
 static struct ProcEnt *entry_of(s32 pid) {
     if (!g_tab || pid <= 0) return NULL;
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) return &g_tab[i];
     return NULL;
 }

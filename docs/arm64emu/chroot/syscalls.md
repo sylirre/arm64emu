@@ -2000,7 +2000,14 @@ then make the consequences the caller depends on true:
   running guest process stale. A fork child's slot is reserved
   by its parent *before* the fork, so both know it without searching (see
   `CLONE_NEWUSER` above), and a slot stays invisible — a pid sentinel no scan
-  matches — until its entry is built. Two things sit outside the owner-only
+  matches — until its entry is built. Free slots are taken first-fit and
+  the table keeps a high-water mark of the ones ever used, counted before a
+  pid is published in one, and every search for a pid stops there: an entry
+  is some 19 KB, so each slot's pid is on a page of its own, and a search
+  that walked all 4096 slots to answer "not a guest process" (`getpgid(1)`,
+  a group `kill`, a `/proc` listing's every host pid) brought 16 MB of the
+  table into each process that made one, and took a TLB miss a slot every
+  time after (`tests/arm64emu/chroot/fixtures/pidmiss.c`). Two things sit outside the owner-only
   seqlock: the id maps of a faked user namespace, because another process is
   what writes them, and the owner's seccomp mode plus filter count, because
   unlike everything else in the entry those keep changing — a filter can be

@@ -3281,6 +3281,13 @@ check_fixture sockoptlen $'plain=0\nhi32=0\nhi32_zero=-22\nneg=-22\nneg_min=-22\
 # where a kernel answers EINVAL, and dies outright on the past-INT_MAX rows.
 check_fixture cmsgvalid $'short15 snd=-1 err=22 peer=-1 perr=11\nzerolen snd=-1 err=22 peer=-1 perr=11\nonelen  snd=-1 err=22 peer=-1 perr=11\nover17  snd=-1 err=22 peer=-1 perr=11\nover25  snd=-1 err=22 peer=-1 perr=11\nempty16 snd=1 err=0 peer=1 perr=0\nfd20/24 snd=1 err=0 peer=1 perr=0\nfd20/23 snd=1 err=0 peer=1 perr=0\nlvl16   snd=1 err=0 peer=1 perr=0\nnohdr8  snd=1 err=0 peer=1 perr=0\n2nd_bad snd=-1 err=22 peer=-1 perr=11\n2nd_ok  snd=1 err=0 peer=1 perr=0\nnullsnd=-1 err=14\nnullbig=-1 err=105\nnullrcv=1 err=0 ctrunc=1 ctl=0\nhugesnd=-1 err=105\nhugercv=1 err=0 ctl=0\npassfd snd=1 rcv=1 fd=1 ok=1\ndone'
 check_fixture mlock2 $'mlock2 rc=0\nmlock2_onfault rc=0\nmlock2_bad rc=-1 err=22'
+# The PID registry's searches for a pid stop at the slots ever used
+# (proctab.c, slots_used): a child whose lookups miss -- getpgid(1), a group
+# kill's walk -- takes no more page faults than a sibling whose lookups hit,
+# where a walk of all 4096 slots took over a thousand. Self-checking: the
+# host's kernel has no registry. Counted in faults, which nothing outside the
+# process can add to, where a resident-set figure can be (the vachurn rows).
+check_fixture pidmiss 'faults=ok'
 # Locked memory (mem.c, "locked memory"; sys_mm.c): the mlock family,
 # MAP_LOCKED and mlockall(MCL_FUTURE) against RLIMIT_MEMLOCK, what a lock
 # refuses, what unmap, mremap, fork and exec do to VmLck, and SHM_LOCK.
