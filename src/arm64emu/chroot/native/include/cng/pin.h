@@ -80,6 +80,20 @@ int cng_pin_spell(const struct cng_pin *p, char *out, size_t sz);
 
 void cng_unpin(struct cng_pin *p);
 
+/* The directory the resolver's optimistic route opened (dispatch.c), kept
+ * for the pin of the same call: one per thread, in its scratch slot
+ * (sigsys.c, which has the whole story). cng_stash_put takes `fd` over, and
+ * closes it where it cannot be kept; cng_stash_take hands it back when `dir`
+ * (`len` bytes) is the directory it is on, and answers -1 otherwise;
+ * cng_stash_drop closes this thread's at the end of every dispatch, and
+ * cng_stash_drop_all every thread's, for an exec. A directory name longer
+ * than CNG_STASH_DIR - 1 is not kept. */
+#define CNG_STASH_DIR 1024
+void cng_stash_put(int fd, const char *dir, size_t len);
+int cng_stash_take(const char *dir, size_t len);
+void cng_stash_drop(void);
+void cng_stash_drop_all(void);
+
 /* A descriptor a call made for the guest while descriptors of ours were open
  * (a pin's directory and leaf, a lock, a lent inode), moved to the number its
  * kernel would have given it. Each of ours took the lowest number free when

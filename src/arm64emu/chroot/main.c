@@ -182,12 +182,14 @@ static void help(void) {
                         "/proc/sys/kernel/overflow{u,g}id fallback."},
         {"ARM64EMU_PATHFAST_OFF", "Resolve every guest path by walking it one "
                         "component at a time (a readlink each) instead of "
-                        "folding it and letting the pin certify that it held "
-                        "no symlink. Same answers, more syscalls."},
+                        "folding it and letting one open of its directory "
+                        "certify that it held no symlink (the pin's; under "
+                        "--native, the resolver's, which the pin then "
+                        "takes). Same answers, more syscalls. Both tiers."},
         {"ARM64EMU_PATHFAST_VERIFY", "Resolve every guest path BOTH ways and abort "
                         "on any disagreement. For a quiescent tree: a guest "
                         "racing its own mounts or renames makes the two walks "
-                        "differ for a reason that is not a bug."},
+                        "differ for a reason that is not a bug. Both tiers."},
         {"ARM64EMU_PINWALK_FORCE_LOOP", "Pin a resolved path's parent directory one "
                         "component at a time instead of in a single openat2 "
                         "(the tier a host kernel older than 5.6 is served by). "

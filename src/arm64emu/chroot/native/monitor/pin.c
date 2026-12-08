@@ -186,12 +186,18 @@ long cng_pin_at(int dirfd, const char *path, struct cng_pin *p) {
     memcpy(dir, path, dl);
     dir[dl] = '\0';
 
+    /* The directory the resolver's optimistic route opened for this call,
+     * reached without a link and held since (dispatch.c): the one this would
+     * open and verify, already verified. */
+    long fd = cng_stash_take(dir, dl);
+    if (fd >= 0)
+        goto pinned;
     /* The directory, and the kernel's own name for what was opened. A
      * spelling that agrees is the directory at that path, reached without a
      * link (the prefixes are stored as the kernel spells them, and below them
      * the walk's form is symlink-free); one that does not is asked of the
      * descriptor walk, which decides by inodes and not by names. */
-    long fd = sys_openat(CNG_AT_FDCWD, dir, PIN_DIR_FLAGS, 0);
+    fd = sys_openat(CNG_AT_FDCWD, dir, PIN_DIR_FLAGS, 0);
     if (fd < 0)
         return fd; /* ENOENT, ENOTDIR, EACCES, ELOOP: the directory's own */
     char lk[32], real[CNG_PATH_MAX];

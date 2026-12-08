@@ -608,6 +608,11 @@ extern const int cng_setid_deny_n;
  * issues it on its own behalf and a guest's openat2 is emulated (dispatch.c).
  * Our own filter traps the number already: it is a path syscall. */
 extern int cng_g_openat2_deny;
+/* ARM64EMU_PATHFAST_OFF / ARM64EMU_PATHFAST_VERIFY: the resolver's optimistic
+ * route never taken, or taken and checked against the walk (dispatch.c, "the
+ * optimistic route"). The emulator tier's knobs, of the same names. */
+extern int cng_g_pathfast_off;
+extern int cng_g_pathfast_verify;
 
 /* Is a signal pending that the guest would take delivery of, judged against the
  * mask of the frame `uc` will restore (NULL from guest context, which has no

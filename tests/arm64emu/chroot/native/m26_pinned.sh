@@ -21,36 +21,47 @@ else
     # directory the guest cannot name, the other loops over the families and
     # counts what each answered. A single answer from the host's files is
     # the escape. The mutating families aim at names only the host side
-    # has, and leave their mark there if they ever get through.
+    # has, and leave their mark there if they ever get through. Over both
+    # of the resolver's routes: the optimistic one (one open of the path's
+    # directory, which the pin then takes; dispatch.c) and the component
+    # walk (ARM64EMU_PATHFAST_OFF).
     if guest_cc "$M26D/pathrace" tests/arm64emu/chroot/native/guests/pathrace.c -pthread; then
-        R=$(mktemp -d); H=$(mktemp -d)
-        # The host side must be a place the guest has no name for: where a bind
-        # contains the scratch space (Termux's $TMPDIR is inside the bound
-        # $PREFIX) it would be reachable by right, and every leg below would
-        # be measuring the bind.
-        H=$(cng_outside_binds "$H")
-        mkdir -p "$R/bin" "$R/w/d" "$H/hostdir" "$H/sub"
-        cp "$M26D/pathrace" "$R/bin/pathrace"
-        printf 'guest\n' > "$R/w/d/x"; chmod 755 "$R/w/d/x"
-        ln -s GUEST "$R/w/d/lnk"
-        printf 'host\n' > "$H/x"; chmod 644 "$H/x"
-        ln -s HOST "$H/lnk"
-        : > "$H/victim"
-        head -c 100 /dev/zero > "$H/big"
-        out=$(m26run "$R" /bin/pathrace "$H" 4 2>/dev/null)
-        check_contains "m26 the race never reaches the host: no family answers for it" \
-            " host=0 " "$out"
-        check_absent "m26 ...and the run exercised the families at all" \
-            "iters=0 " "$out"
-        check "m26 the host's file survived the unlinks" 0 \
-            "$([ -e "$H/victim" ]; echo $?)"
-        check "m26 the host's directory survived the rmdirs" 0 \
-            "$([ -d "$H/hostdir" ]; echo $?)"
-        check "m26 nothing was made in the host's directory" 1 \
-            "$([ -e "$H/hostdir/made" ]; echo $?)"
-        check "m26 the host's file kept its size" 100 \
-            "$(wc -c < "$H/big" | tr -d ' ')"
-        rm -rf "$R" "$H"
+        for _pf in fast walk; do
+            if [ "$_pf" = walk ]; then
+                export ARM64EMU_PATHFAST_OFF=1
+            else
+                unset ARM64EMU_PATHFAST_OFF
+            fi
+            R=$(mktemp -d); H=$(mktemp -d)
+            # The host side must be a place the guest has no name for: where a bind
+            # contains the scratch space (Termux's $TMPDIR is inside the bound
+            # $PREFIX) it would be reachable by right, and every leg below would
+            # be measuring the bind.
+            H=$(cng_outside_binds "$H")
+            mkdir -p "$R/bin" "$R/w/d" "$H/hostdir" "$H/sub"
+            cp "$M26D/pathrace" "$R/bin/pathrace"
+            printf 'guest\n' > "$R/w/d/x"; chmod 755 "$R/w/d/x"
+            ln -s GUEST "$R/w/d/lnk"
+            printf 'host\n' > "$H/x"; chmod 644 "$H/x"
+            ln -s HOST "$H/lnk"
+            : > "$H/victim"
+            head -c 100 /dev/zero > "$H/big"
+            out=$(m26run "$R" /bin/pathrace "$H" 4 2>/dev/null)
+            check_contains "m26 ($_pf) the race never reaches the host: no family answers for it" \
+                " host=0 " "$out"
+            check_absent "m26 ($_pf) ...and the run exercised the families at all" \
+                "iters=0 " "$out"
+            check "m26 ($_pf) the host's file survived the unlinks" 0 \
+                "$([ -e "$H/victim" ]; echo $?)"
+            check "m26 ($_pf) the host's directory survived the rmdirs" 0 \
+                "$([ -d "$H/hostdir" ]; echo $?)"
+            check "m26 ($_pf) nothing was made in the host's directory" 1 \
+                "$([ -e "$H/hostdir/made" ]; echo $?)"
+            check "m26 ($_pf) the host's file kept its size" 100 \
+                "$(wc -c < "$H/big" | tr -d ' ')"
+            rm -rf "$R" "$H"
+        done
+        unset ARM64EMU_PATHFAST_OFF
     else
         skip "pinned-resolution race leg: could not build tests/arm64emu/chroot/native/guests/pathrace.c with -pthread"
     fi
@@ -95,12 +106,17 @@ else
     # O_NOFOLLOW, the leaf a trailing slash takes, a create, O_PATH, a
     # guest's dirfd, openat2.
     if guest_cc "$M26D/pinfdnum" tests/arm64emu/chroot/native/guests/pinfdnum.c; then
-        R=$(mktemp -d); mkdir -p "$R/bin" "$R/w/d"
-        cp "$M26D/pinfdnum" "$R/bin/pinfdnum"
-        printf 'f\n' > "$R/w/f"
-        out=$(m26run "$R" /bin/pinfdnum /w 2>&1)
-        check "m26 an open gets the lowest free number, on every route the pin takes" \
-            "stdin_reopen=ok
+        for _pf in fast walk; do
+            R=$(mktemp -d); mkdir -p "$R/bin" "$R/w/d"
+            cp "$M26D/pinfdnum" "$R/bin/pinfdnum"
+            printf 'f\n' > "$R/w/f"
+            if [ "$_pf" = walk ]; then
+                out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/pinfdnum /w 2>&1)
+            else
+                out=$(m26run "$R" /bin/pinfdnum /w 2>&1)
+            fi
+            check "m26 ($_pf) an open gets the lowest free number, on every route the pin takes" \
+                "stdin_reopen=ok
 hole_cloexec=ok
 walked=ok
 nofollow=ok
@@ -110,9 +126,39 @@ opath=ok
 at_dirfd=ok
 at_dirfd_slash=ok
 openat2=ok" "$out"
-        rm -rf "$R"
+            rm -rf "$R"
+        done
     else
         skip "pinned open numbering leg: could not build tests/arm64emu/chroot/native/guests/pinfdnum.c"
+    fi
+
+    # The resolver's optimistic route answers a path with no link and nothing
+    # of ours in it by one open of its directory, and leaves every other to
+    # the walk (dispatch.c). Names of both kinds, each stat-ed, lstat-ed,
+    # opened, opened O_NOFOLLOW and readlink-ed, absolute, against a dirfd and
+    # against the cwd: the same answers by the route, by the walk alone, and
+    # with ARM64EMU_PATHFAST_VERIFY resolving each both ways and dying where
+    # they differ.
+    if guest_cc "$M26D/pathfast" tests/arm64emu/chroot/native/guests/pathfast.c; then
+        for _pf in fast walk verify; do
+            R=$(mktemp -d); mkdir -p "$R/bin" "$R/w"
+            cp "$M26D/pathfast" "$R/bin/pathfast"
+            case $_pf in
+            fast) m26run "$R" /bin/pathfast /w >"$M26D/pf.$_pf" 2>&1 ;;
+            walk) ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/pathfast /w >"$M26D/pf.$_pf" 2>&1 ;;
+            verify) ARM64EMU_PATHFAST_VERIFY=1 m26run "$R" /bin/pathfast /w >"$M26D/pf.$_pf" 2>&1 ;;
+            esac
+            echo "rc=$?" >>"$M26D/pf.$_pf"
+            rm -rf "$R"
+        done
+        check_contains "m26 the optimistic route's names resolve at all" \
+            "/w/pf/chain/sub/file: stat=file lstat=file read=data" "$(cat "$M26D/pf.fast")"
+        check "m26 ...as the walk alone resolves them" \
+            "$(cat "$M26D/pf.walk")" "$(cat "$M26D/pf.fast")"
+        check "m26 ...and as the two do side by side (ARM64EMU_PATHFAST_VERIFY)" \
+            "$(cat "$M26D/pf.walk")" "$(cat "$M26D/pf.verify")"
+    else
+        skip "optimistic-route leg: could not build tests/arm64emu/chroot/native/guests/pathfast.c"
     fi
 fi
 rm -rf "$M26D"

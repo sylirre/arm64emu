@@ -193,6 +193,26 @@ is ESRCH to `process_vm_readv`/`writev`, `pidfd_open` (M46) and the signal
 family, and `kill`'s group and broadcast forms reach only the guest processes
 in them (M85).
 
+The walk asks the host about every component, each as a whole host path:
+a guest path of n components is n readlinks, each walking the rootfs's own
+host path again before anything the guest named (a GETATTR per component in a
+FUSE container, an SELinux check per component on Android). Most paths hold
+no link and nothing of ours, and for those one question settles it -- the
+resolver's optimistic route (`monitor/dispatch.c`): the directory the last
+component is in, opened `O_PATH` in a way that fails at any link on the way
+(`openat2` with `RESOLVE_NO_SYMLINKS`, or, where the host has none or refuses
+it, a plain open whose fd link reads back as it was spelled -- the rootfs and
+bind prefixes being stored in the kernel's spelling). The folded path is then
+the answer, the last component's own link aside, which one `readlinkat` from
+that directory asks. Taken only where nothing else could change the answer:
+no `..` (the walk resolves it physically), nothing in the `/proc` or `/dev`
+zones, nothing under a bind, no scoped `openat2`. And the directory is the
+one the call's pin (below) needs: kept for it, per thread in its scratch slot
+(`cng_stash_put`, `monitor/sigsys.c`), it spares the pin a walk of its own,
+and what no pin took is closed when the dispatch ends. `ARM64EMU_PATHFAST_OFF`
+takes the walk always and `ARM64EMU_PATHFAST_VERIFY` both, dying where they
+differ, as in the emulator tier.
+
 The walk produces a host path; the syscall is not made on it. A string handed
 to the kernel is resolved again from scratch, following whatever is there by
 then, and between the walk and the call the tree is the guest's to change: a

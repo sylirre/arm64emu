@@ -285,6 +285,12 @@ static void read_knobs(char **envp) {
          * cmdline/environ come from guest memory. */
         if (env_switch_on(*e, "ARM64EMU_MM_MAP_FORCE_DENY"))
             cng_g_mm_map_deny = 1;
+        /* The resolver's optimistic route never taken, or checked against
+         * the walk on every path (dispatch.c): the emulator tier's knobs. */
+        if (env_switch_on(*e, "ARM64EMU_PATHFAST_OFF"))
+            cng_g_pathfast_off = 1;
+        if (env_switch_on(*e, "ARM64EMU_PATHFAST_VERIFY"))
+            cng_g_pathfast_verify = 1;
     }
 }
 

@@ -588,7 +588,7 @@ JIT debugging environment variables:
 
 Behavior fallbacks:
 
-* `ARM64EMU_PATHFAST_OFF`: resolves every guest path by walking it component by component (a readlink each) instead of folding it lexically and letting the pin certify that no component was a symlink. Same answers, more syscalls — the suite runs the path-race test over both routes. (The fold declines any path whose `..` cancels a component: the pin certifies only what the fold left, and `link/..` climbs from the link's target — `tests/arm64emu/chroot/c/pathdotdot.c`.)
+* `ARM64EMU_PATHFAST_OFF`: resolves every guest path by walking it component by component (a readlink each) instead of folding it lexically and letting the pin certify that no component was a symlink. Same answers, more syscalls — the suite runs the path-race test over both routes. Under `--native` the fold is the resolver's (`monitor/dispatch.c`, "the optimistic route"): one open of the path's directory that fails at any link, kept for the call's pin; the native suite's `pathrace` and `pinfdnum` legs run over both routes. (The fold declines any path whose `..` cancels a component: the pin certifies only what the fold left, and `link/..` climbs from the link's target — `tests/arm64emu/chroot/c/pathdotdot.c`.)
 * `ARM64EMU_PATHFAST_VERIFY`: resolves every guest path BOTH ways and aborts on any disagreement. Development knob, and only for a quiescent tree: the two walks run at different instants, so a guest racing its own mounts/renames (tests/arm64emu/chroot/fixtures/bindrace.c) makes them differ for a reason that is not a bug.
 * `ARM64EMU_PINWALK_FORCE_LOOP`: pins a resolved path's parent one component at a time (openat/O_NOFOLLOW) instead of in a single `openat2(RESOLVE_NO_SYMLINKS)` — the tier a host kernel older than 5.6 is served by, and the one a seccomp filter over openat2 puts a modern host on. Same containment, one syscall per component instead of one per path — and two descriptors open at once instead of one, which is why the guest's `RLIMIT_NOFILE` is judged from the walk's first allocation and not its last (`tests/arm64emu/chroot/c/fdlimit.c`, whose `(loop-tier)` row runs over this).
 * `ARM64EMU_ROOTFD_OFF`: names every host path under the rootfs whole, from the host's root, instead of as the rest below a descriptor of the rootfs held for the session — the tier a host with no descriptor to spare is served by. Same answers; every lookup walks the rootfs's own host path again (a GETATTR per component in a FUSE container, an SELinux check per component on Android), and a rootfs whose host path stops being searchable stops working, which the held descriptor survives as a `chroot(2)`'d process does. The suite's `pathrace (absolute-tier)` row runs over it, and `rootgate (absolute-tier)` is the control that tells the two apart.
@@ -627,7 +627,8 @@ Chroot mode's native tier (`--native`): a knob both tiers have is one name
 (`ARM64EMU_PROCSTAT_FORCE_SYNTH`, `ARM64EMU_OVERFLOWID_FORCE_SYNTH`,
 `ARM64EMU_PROCSYNTH_FORCE_STAT_DENY`, `ARM64EMU_NETLINK_FORCE_BLOCK`,
 `ARM64EMU_PROCTAB_FORCE_FILE`, `ARM64EMU_SHM_FORCE_FILE`,
-`ARM64EMU_TERMIOS2_FORCE_DENY`, `ARM64EMU_TIOCGSID_FORCE_DENY` above); its
+`ARM64EMU_TERMIOS2_FORCE_DENY`, `ARM64EMU_TIOCGSID_FORCE_DENY`,
+`ARM64EMU_PATHFAST_OFF`, `ARM64EMU_PATHFAST_VERIFY` above); its
 own are in `arm64emu chroot --help` and native-testing.md, chroot-ng's
 `CHROOTNG_*` renamed (`_DENY` to `_FORCE_DENY`, and the like). Two of them
 are what a session is debugged with:

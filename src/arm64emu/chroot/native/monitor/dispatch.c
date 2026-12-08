@@ -1387,6 +1387,131 @@ static int splice_rest(char *rest, size_t sz, const char *tgt,
     return cng_strlcpy(rest, tmp, sz) < sz ? 0 : -1;
 }
 
+/* ---- the optimistic route ----------------------------------------------
+ *
+ * The walk below asks the host about every component, each as a whole host
+ * path from the host's root: a guest path of n components made n readlinks,
+ * each walking the rootfs's own prefix again before anything the guest named
+ * -- a GETATTR per component in a FUSE container, an SELinux check per
+ * component on Android -- and the pin one walk more (pin.c). Most paths hold
+ * no link and nothing of ours, and for those one question settles it: the
+ * directory the last component is in, opened O_PATH in a way that fails at
+ * any link on the way (open_linkless). The canonical path is then the answer
+ * as it stands, the last component's own link aside, which one readlinkat
+ * from that directory asks where the walk would have. And the directory is
+ * the one the call's pin needs open: kept for it (cng_stash_put), it spares
+ * the pin its own walk as well.
+ *
+ * Taken only where nothing else could change the answer: no "..", which the
+ * walk resolves physically; nothing in the /proc or /dev zones, whose magic
+ * links and nodes are ours to answer; nothing at or under a bind
+ * (cng_fs_mount_of: a path under none crosses none); and no scoped lookup.
+ * Anything else, and any refusal or disagreement on the way, is the walk's.
+ * The answer is the same either way; only the number of questions differs.
+ * ARM64EMU_PATHFAST_OFF takes the walk always, ARM64EMU_PATHFAST_VERIFY both,
+ * aborting where they differ (on a tree nothing else is changing): the
+ * emulator tier's knobs, whose own fold is the same idea. */
+int cng_g_pathfast_off = 0;
+int cng_g_pathfast_verify = 0;
+
+static int under_zone(const char *canon, const char *z, size_t zl) {
+    return strncmp(canon, z, zl) == 0 && (canon[zl] == '/' || canon[zl] == '\0');
+}
+
+/* The directory `dir` (`dl` bytes of it) opened O_PATH, reached without a
+ * link: openat2's RESOLVE_NO_SYMLINKS where the host has it, which says so
+ * itself; otherwise opened plainly and its /proc/self/fd link read back,
+ * which spells it as the kernel does only if nothing on the way was a link
+ * (the prefixes being stored in the kernel's spelling, canon_host_root).
+ * The descriptor, or -1 for the walk to answer. */
+static long open_linkless(const char *dir, size_t dl) {
+    if (!g_no_openat2 && !cng_blocked[__NR_openat2]) {
+        struct cng_open_how h = {CNG_O_PATH | CNG_O_DIRECTORY | CNG_O_CLOEXEC,
+                                 0, CNG_RESOLVE_NO_SYMLINKS};
+        long fd = CNG_SYS(__NR_openat2, CNG_AT_FDCWD, (long)dir, (long)&h,
+                          sizeof h, 0, 0);
+        if (fd != -ENOSYS)
+            return fd >= 0 ? fd : -1;
+        g_no_openat2 = 1;
+    }
+    long fd = sys_openat(CNG_AT_FDCWD, dir,
+                         CNG_O_PATH | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    char lk[40], real[CNG_PATH_MAX];
+    cng_snprintf(lk, sizeof lk, "/proc/self/fd/%d", (int)fd);
+    long rn = sys_readlinkat(CNG_AT_FDCWD, lk, real, sizeof real - 1);
+    if (rn > 0 && (size_t)rn == dl && memcmp(real, dir, dl) == 0)
+        return fd;
+    sys_close((int)fd);
+    return -1;
+}
+
+/* 1 with `out` filled, 0 for the walk to answer. `stash` keeps the
+ * directory opened for the pin of the same call (cng_stash_put). */
+static int resolve_fast(const char *path, int deref_final, char *out,
+                        size_t outsz, int stash) {
+    char canon[CNG_PATH_MAX], host[CNG_PATH_MAX];
+    if (path[0] == '/')
+        cng_strlcpy(canon, "/", sizeof canon);
+    else if (cng_fs_cwd(canon, sizeof canon) >= sizeof canon)
+        return 0;
+    for (const char *p = path; *p;) {
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+        const char *e = p;
+        while (*e && *e != '/')
+            e++;
+        size_t n = (size_t)(e - p);
+        if (n == 2 && p[0] == '.' && p[1] == '.')
+            return 0;
+        if (!(n == 1 && p[0] == '.') && canon_push(canon, sizeof canon, p, n) < 0)
+            return 0;
+        p = e;
+    }
+    if (!canon[1] || under_zone(canon, "/proc", 5) || under_zone(canon, "/dev", 4))
+        return 0;
+    int mnt;
+    if (cng_fs_translate_mnt(cng_g_fs, canon, host, sizeof host, &mnt) != 0 ||
+        mnt != CNG_MOUNT_ROOTFS)
+        return 0;
+    char *slash = strrchr(host, '/');
+    if (!slash || !slash[1])
+        return 0;
+    char dir[CNG_PATH_MAX];
+    size_t dl = slash == host ? 1 : (size_t)(slash - host);
+    memcpy(dir, host, dl);
+    dir[dl] = '\0';
+    long fd = open_linkless(dir, dl);
+    if (fd < 0)
+        return 0;
+    /* The last component's own link, where the walk would follow it: asked
+     * of the directory now held, so it is that directory's entry. */
+    int want_dir = cng_path_wants_dir(path);
+    char lb[8];
+    if ((deref_final || want_dir) &&
+        sys_readlinkat((int)fd, slash + 1, lb, sizeof lb) >= 0) {
+        sys_close((int)fd);
+        return 0;
+    }
+    size_t hl = cng_strlcpy(out, host, outsz);
+    if (hl >= outsz || (want_dir && hl + 2 > outsz)) {
+        sys_close((int)fd);
+        return 0;
+    }
+    if (want_dir) {
+        out[hl] = '/';
+        out[hl + 1] = '\0';
+    }
+    if (stash)
+        cng_stash_put((int)fd, dir, dl);
+    else
+        sys_close((int)fd);
+    return 1;
+}
+
 /* Resolve a guest path to a host path, following symlinks *within the guest*:
  * an absolute symlink target is re-rooted into the rootfs rather than resolved
  * against the host root (which is what breaks Alpine's busybox symlinks).
@@ -1402,10 +1527,6 @@ static int splice_rest(char *rest, size_t sz, const char *tgt,
  * deref_final controls whether the last component's own symlink is followed;
  * "last" is judged against the path as it stands, so a symlink expanded earlier
  * moves it, exactly as O_NOFOLLOW behaves. Returns 0/-errno. */
-int cng_resolve(const char *path, int deref_final, char *out, size_t outsz) {
-    return cng_resolve_lim(path, deref_final, out, outsz, 0);
-}
-
 int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
                     struct cng_res_limit *lim) {
     char canon[CNG_PATH_MAX], rest[CNG_PATH_MAX];
@@ -1708,6 +1829,44 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
                                                               : -ENAMETOOLONG;
 }
 
+/* The walk's answer, by the optimistic route where that can give it ("the
+ * optimistic route", above): `stash` keeps the directory it opened for the
+ * pin of the call being dispatched. A constraint the route has no answer of
+ * its own for is the walk's: a scope, a mount not to be left, the "..",
+ * which the route never takes anyway, checked. NO_SYMLINKS and
+ * NO_MAGICLINKS are no such constraint: the route answers only for a path
+ * with no link of either kind in it. */
+static int resolve_1(const char *path, int deref_final, char *out,
+                     size_t outsz, struct cng_res_limit *lim, int stash) {
+    int plain = !lim || !(lim->beneath || lim->in_root || lim->scope ||
+                          lim->no_xdev || lim->check_dotdot);
+    if (plain && !cng_g_pathfast_off && path && path[0]) {
+        if (cng_g_pathfast_verify) {
+            char slow[CNG_PATH_MAX];
+            if (!resolve_fast(path, deref_final, out, outsz, 0))
+                return cng_resolve_lim(path, deref_final, out, outsz, lim);
+            long r = cng_resolve_lim(path, deref_final, slow, sizeof slow, lim);
+            if (r != 0 || strcmp(slow, out) != 0) {
+                /* The emulator tier's report (path.c), word for word. */
+                cng_dprintf(2,
+                            "arm64emu: PATHFAST divergence for '%s'\n"
+                            "  fast: host='%s'\n"
+                            "  walk: rc=%ld host='%s'\n",
+                            path, out, r, r ? "" : slow);
+                cng_die("PATHFAST divergence", 0);
+            }
+            return 0;
+        }
+        if (resolve_fast(path, deref_final, out, outsz, stash))
+            return 0;
+    }
+    return cng_resolve_lim(path, deref_final, out, outsz, lim);
+}
+
+int cng_resolve(const char *path, int deref_final, char *out, size_t outsz) {
+    return resolve_1(path, deref_final, out, outsz, 0, 0);
+}
+
 /* "/proc/self/fd/<fd>" into out[40]. fd args are 32-bit: glibc passes ints in
  * w-registers and may leave the x-register's top half dirty, so truncate.
  *
@@ -1955,7 +2114,7 @@ static int xlate_at_lim(int dfd, const char *path, char *out, size_t sz,
      * absolute form built above begins at. */
     if (lim)
         lim->xdev_base = gdir;
-    long r = cng_resolve_lim(gp, deref, out, sz, lim);
+    long r = resolve_1(gp, deref, out, sz, lim, 1);
     if (lim)
         lim->xdev_base = 0; /* gdir dies with this frame */
     if (r == 0)
@@ -2096,7 +2255,7 @@ int cng_resolve_at(long dirfd, const char *path, int deref, char *out,
     if (!path || !path[0])
         return -1;
     if (path[0] == '/' || dfd == CNG_AT_FDCWD) {
-        long r = cng_resolve(path, deref, out, sz);
+        long r = resolve_1(path, deref, out, sz, 0, 1);
         if (r == 0)
             return 0;
         if (r == -EACCES)
@@ -2542,7 +2701,7 @@ static const char *xlate_lim(long dirfd, const char *gp, char *buf,
     }
     int dfd = (int)dirfd; /* int arg: the x-register's top half may be dirty */
     if (gp[0] == '/' || dfd == CNG_AT_FDCWD) {
-        long r = cng_resolve_lim(gp, deref_final, buf, bufsz, lim);
+        long r = resolve_1(gp, deref_final, buf, bufsz, lim, 1);
         if (r == 0)
             return buf;
         if (lim && lim->err)
@@ -7447,6 +7606,9 @@ long cng_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
     long r = dispatch_1(nr, a0, a1, a2, a3, a4, a5, trapped);
     if (r == -EACCES && cng_fake_root())
         r = dac_bypass(nr, a0, a1, a2, a3, a4, a5, trapped);
+    /* A directory the resolver kept for a pin that never asked for it: open
+     * past the call, it is a descriptor the guest's next one lands above. */
+    cng_stash_drop();
     return r;
 }
 

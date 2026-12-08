@@ -10,6 +10,7 @@
 #include "cng/broker.h" /* cng_broker_env: the monitor calls no getenv */
 #include "cng/loader.h"
 #include "cng/monitor.h"
+#include "cng/pin.h"
 #include "cng/procreg.h"
 #include "cng/ptrace.h"
 #include "cng/rt.h"
@@ -508,14 +509,19 @@ static int sigsys_syscall(struct cng_ucontext *uc, long nr) {
     }
 
     /* execve/execveat are emulated in-process (they'd otherwise wipe us). */
+    /* Made outside cng_dispatch, so what the resolver kept for a pin (a
+     * failed exec's, the image never opened) is dropped here as it is there:
+     * the next descriptor the guest makes would land above it. */
     if (nr == __NR_execve) {
         cng_emulate_execve(uc, CNG_AT_FDCWD, (const char *)r[0], (char **)r[1],
                            (char **)r[2], 0);
+        cng_stash_drop();
         return cng_is_err((long)r[0]); /* success redirected the context */
     }
     if (nr == __NR_execveat) {
         cng_emulate_execve(uc, (int)r[0], (const char *)r[1], (char **)r[2],
                            (char **)r[3], (int)r[4]);
+        cng_stash_drop();
         return cng_is_err((long)r[0]);
     }
 
@@ -733,7 +739,20 @@ static struct {
     /* The thread pointer the innermost handler of ours on this thread found
      * and gives back (cng_handler_run). */
     struct cng_tps *tps;
+    /* The directory the resolver's optimistic route opened for this thread's
+     * call, kept for its pin (cng_stash_put): the descriptor plus one (0 for
+     * none: the table is zero-filled, and 0 is a descriptor), the directory
+     * it was opened on, and a count of the puts, which tells a take that a
+     * put came in between its look and its exchange. */
+    int stfd1;
+    unsigned stgen;
+    unsigned stlen;
+    char stdir[CNG_STASH_DIR];
 } cng_scr[CNG_SCR_N];
+
+/* Stashes kept anywhere in the process: while there is none, which is
+ * nearly always between calls, a take or a drop asks nothing of the kernel. */
+static int g_stash_out;
 
 /* Claim `*p` from `want` to `tid` (inline LL/SC so we need no libgcc atomics
  * helper; works on any ARMv8). Returns 1 if this call performed the store. */
@@ -840,6 +859,15 @@ static int scr_tid_live(long tid) {
     return CNG_SYS(__NR_tgkill, sys_getpid(), tid, 0, 0, 0, 0) == 0;
 }
 
+/* What slot `i` keeps, closed: it is ours. */
+static void stash_close(int i) {
+    int f = __atomic_exchange_n(&cng_scr[i].stfd1, 0, __ATOMIC_ACQ_REL);
+    if (f) {
+        __atomic_sub_fetch(&g_stash_out, 1, __ATOMIC_RELAXED);
+        sys_close(f - 1);
+    }
+}
+
 /* ARM64EMU_SCRATCH_FORCE_NONE=1: answer as a process whose table has no slot to give —
  * 256 live threads already holding one, or an mmap the host refused. A working
  * host does not reach that on its own, and what happens when it does is the
@@ -888,6 +916,7 @@ static int cng_scratch_slot(long tid) {
             continue;
         if (!cng_claim_slot(&cng_scr[i].tid, t, tid))
             continue; /* another thread reclaimed it first */
+        stash_close((int)i); /* its thread's, and ours: nothing else closes it */
         cng_scr[i].busy = 0;
         cng_scr[i].uc = 0;
         cng_scr[i].sigfull = 0;
@@ -1465,6 +1494,94 @@ void cng_run_bounced(void (*fn)(void *), void *arg, struct cng_gframe *f) {
         cng_scr[i].gf = f->prev;
 }
 
+/* ---- the resolver's directory, kept for the pin ---------------------------
+ *
+ * The resolver's optimistic route (dispatch.c) opens the directory a path's
+ * last component is in, to learn whether the path holds a link; the pin of
+ * the same call (pin.c) needs exactly that directory open, and used to open
+ * it again by its whole host path. The two are far apart -- the host path is
+ * a string by then, in the call's arguments -- so the descriptor is kept for
+ * the thread in its scratch slot, with the directory it is on, and the pin
+ * takes it when it asks for that directory. One per thread: a call that
+ * resolves two paths keeps the second's, and the first is pinned the old way.
+ *
+ * It is a descriptor of ours at the lowest number free while it is kept, and
+ * one the guest's next allocation would land above, so it never outlives
+ * the dispatch it was opened in: cng_dispatch drops what no pin took, a put
+ * closes what it replaces, and a fork's child, an exec, a thread's slot
+ * given back or taken over close what was kept there. The slot is found by
+ * the thread's id -- the monitor has no thread pointer of its own -- and a
+ * dispatch run on top of another on the same thread (a guest handler's call)
+ * replaces or drops the outer one's stash; the outer pin then finds nothing,
+ * or a later put, which `stgen` tells it of, and opens the directory itself. */
+static int scr_find(long tid) {
+    unsigned h = (unsigned)((unsigned long)tid * 2654435761u) % CNG_SCR_N;
+    for (unsigned k = 0; k < CNG_SCR_N; k++) {
+        unsigned i = (h + k) % CNG_SCR_N;
+        long t = __atomic_load_n(&cng_scr[i].tid, __ATOMIC_ACQUIRE);
+        if (t == tid)
+            return (int)i;
+        if (t == 0)
+            return -1;
+    }
+    return -1;
+}
+
+void cng_stash_put(int fd, const char *dir, size_t len) {
+    int i = len < CNG_STASH_DIR ? scr_find(sys_gettid()) : -1;
+    if (i < 0) {
+        sys_close(fd);
+        return;
+    }
+    /* Emptied before the directory is written, so a take that runs on top of
+     * this (a handler's call) finds nothing rather than a name half made. */
+    stash_close(i);
+    memcpy(cng_scr[i].stdir, dir, len);
+    cng_scr[i].stdir[len] = '\0';
+    cng_scr[i].stlen = (unsigned)len;
+    __atomic_add_fetch(&cng_scr[i].stgen, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_stash_out, 1, __ATOMIC_RELAXED);
+    int old = __atomic_exchange_n(&cng_scr[i].stfd1, fd + 1, __ATOMIC_ACQ_REL);
+    if (old) { /* one put on top of this one, between its close and here */
+        __atomic_sub_fetch(&g_stash_out, 1, __ATOMIC_RELAXED);
+        sys_close(old - 1);
+    }
+}
+
+int cng_stash_take(const char *dir, size_t len) {
+    if (!__atomic_load_n(&g_stash_out, __ATOMIC_RELAXED))
+        return -1;
+    int i = scr_find(sys_gettid());
+    if (i < 0)
+        return -1;
+    unsigned g = __atomic_load_n(&cng_scr[i].stgen, __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&cng_scr[i].stfd1, __ATOMIC_ACQUIRE) ||
+        cng_scr[i].stlen != len || memcmp(cng_scr[i].stdir, dir, len) != 0)
+        return -1;
+    int f = __atomic_exchange_n(&cng_scr[i].stfd1, 0, __ATOMIC_ACQ_REL);
+    if (!f)
+        return -1;
+    __atomic_sub_fetch(&g_stash_out, 1, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&cng_scr[i].stgen, __ATOMIC_ACQUIRE) != g) {
+        sys_close(f - 1); /* another directory's, put after the look */
+        return -1;
+    }
+    return f - 1;
+}
+
+void cng_stash_drop(void) {
+    if (!__atomic_load_n(&g_stash_out, __ATOMIC_RELAXED))
+        return;
+    int i = scr_find(sys_gettid());
+    if (i >= 0)
+        stash_close(i);
+}
+
+void cng_stash_drop_all(void) {
+    for (int i = 0; i < CNG_SCR_N; i++)
+        stash_close(i);
+}
+
 struct cng_gframe *cng_gframe_cur(void) {
     long tid = sys_gettid();
     unsigned h = (unsigned)((unsigned long)tid * 2654435761u) % CNG_SCR_N;
@@ -1500,6 +1617,7 @@ void cng_scratch_release(long tid) {
             return;
         if (t != tid)
             continue;
+        stash_close((int)i);
         unsigned long lo = cng_scr[i].lo;
         __atomic_store_n(&cng_scr[i].hi, 0, __ATOMIC_RELEASE);
         if (lo)
@@ -1566,6 +1684,9 @@ void cng_sig_fork_child(long ptid) {
         unsigned long lo = cng_scr[i].lo;
         if (lo && !(sp >= lo - g && sp < lo + CNG_SCR_SZ + g))
             scr_unmap(lo);
+        /* Another thread's stash came over with the descriptor table, and
+         * no call of the child's will take it. */
+        stash_close(i);
         memset(&cng_scr[i], 0, sizeof cng_scr[i]);
     }
     if (keep >= 0) {
