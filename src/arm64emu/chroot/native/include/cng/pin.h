@@ -80,6 +80,23 @@ int cng_pin_spell(const struct cng_pin *p, char *out, size_t sz);
 
 void cng_unpin(struct cng_pin *p);
 
+/* A descriptor a call made for the guest while descriptors of ours were open
+ * (a pin's directory and leaf, a lock, a lent inode), moved to the number its
+ * kernel would have given it. Each of ours took the lowest number free when
+ * it was opened, so the guest's landed above them: one or two higher than the
+ * lowest free number the kernel hands out, and a program that closes its
+ * standard input and opens a file to stand in for it read from a descriptor
+ * nothing had opened. The lowest of ours below `fd` is the number it would
+ * have had, nothing else being able to take it meanwhile, and dup3 puts the
+ * guest's file there in one step no thread of the guest can see half done.
+ * `ours` are the candidates (null or -1 for none); the one replaced is set to
+ * -1, or with `keep` to where it was moved first (F_DUPFD_CLOEXEC above
+ * `fd`) for a caller that still needs it. `cloexec` is the guest's own
+ * O_CLOEXEC. Returns the number the guest's descriptor ends up at: `fd`
+ * itself where none of ours is below it, or where the move could not be
+ * made -- a number off, never a file lost. */
+long cng_fd_lower(long fd, int *const *ours, int n, int cloexec, int keep);
+
 /* The dirfd-free conveniences: one syscall on a host path, race-free. Each
  * answers what the syscall answers. The atflags of the stat forms and the
  * flags of the open and the rename are the caller's; the NOFOLLOW is added

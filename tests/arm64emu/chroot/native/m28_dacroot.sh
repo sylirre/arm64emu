@@ -33,6 +33,7 @@ unlink_fifo_in_ro=0
 tmpfile_in_ro=0
 create_at_dirfd=0
 unlink_at_dirfd=0
+fdnum_in_ro=lowest
 mkdir_rw=0
 read_0000=zero
 append_0400=0

@@ -139,6 +139,18 @@ int main(int argc, char **argv) {
         close(d);
     }
 
+    /* The descriptor a lent open makes is the lowest number free, as root's
+     * is: the lock and the lent inode are open while it is made. */
+    {
+        int want = dup(2);
+        if (want >= 0)
+            close(want);
+        int fd = open(at("ro/n"), O_CREAT | O_EXCL | O_WRONLY, 0600);
+        printf("fdnum_in_ro=%s\n", fd < 0 ? "err" : fd == want ? "lowest" : "off");
+        if (fd >= 0)
+            close(fd);
+    }
+
     /* Files opened for what their mode refuses. */
     E("mkdir_rw", mkdir(at("rw"), 0700));
     put("rw/z", "zero", 0000);

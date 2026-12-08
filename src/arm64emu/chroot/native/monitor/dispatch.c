@@ -780,6 +780,18 @@ static long reissue(long a0, long a1, long a2, long a3, long a4, long a5,
             cng_unpin(&y);
             return reissue(a0, a1, a2, a3, a4, a5, nr);
         }
+        /* The pin's descriptors were open under the guest's open, which
+         * landed above them (cng_fd_lower). The close-on-exec bit is the
+         * guest's own: the how the pin made is a copy of its, and an openat
+         * may have become one. */
+        if (r >= 0 && x.pinned && (nr == __NR_openat || nr == __NR_openat2)) {
+            int *ours[2] = {x.own ? &x.dfd : 0, &x.leaf};
+            r = cng_fd_lower(r, ours, 2,
+                             nr == __NR_openat
+                                 ? (a2 & CNG_O_CLOEXEC) != 0
+                                 : (how.flags & CNG_O_CLOEXEC) != 0,
+                             0);
+        }
     }
     cng_unpin(&x);
     cng_unpin(&y);
@@ -7396,6 +7408,24 @@ __attribute__((noinline)) static long dac_bypass(long nr, long a0, long a1,
         r = dispatch_1(nr, a[0], a[1], a[2], a[3], a[4], a[5], trapped);
         if (r != -EACCES)
             break;
+    }
+    /* The lock and the lent inodes were open under the guest's open, which
+     * landed above them (cng_fd_lower); they are moved out of its way, not
+     * dropped, since the modes and the lock are still to be given back. */
+    if (r >= 0 && (nr == __NR_openat || nr == __NR_openat2)) {
+        int lkfd = (int)lk;
+        int *ours[1 + DAC_LENDS];
+        ours[0] = &lkfd;
+        for (int i = 0; i < DAC_LENDS; i++)
+            ours[1 + i] = i < nl ? &led[i].fd : 0;
+        long fl = a[2];
+        struct cng_open_how h;
+        if (nr == __NR_openat2)
+            fl = cng_user_copyin(&h, (const void *)a[2], sizeof h) == 0
+                     ? (long)h.flags
+                     : 0;
+        r = cng_fd_lower(r, ours, 1 + DAC_LENDS, (fl & CNG_O_CLOEXEC) != 0, 1);
+        lk = lkfd;
     }
     while (nl > 0) {
         nl--;

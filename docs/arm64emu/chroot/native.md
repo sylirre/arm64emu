@@ -220,6 +220,15 @@ pinned: a relative name against the guest's own dirfd (already a descriptor;
 the NOFOLLOW is all it needs), the host's `/proc`, and a `/dev` whitelist
 node named as itself.
 
+The pin's descriptors are open while the guest's call is made, and each took
+the lowest number free: a file a pinned open makes for the guest lands above
+them, one or two higher than the kernel's lowest free number, which a program
+that closes its standard input and opens a file in its place depends on. So
+it is moved down onto the lowest of ours below it with `dup3`, which replaces
+ours in one step no thread of the guest can see half done (`cng_fd_lower`,
+`monitor/pin.c`); fake root's lent opens are moved past the lock and the
+lent inodes the same way (`dac_bypass`).
+
 Directory descriptors are part of the same containment: a name relative to a
 dirfd is resolved by the kernel with no rootfs in the way, so every directory
 the guest can hold a descriptor on must have a guest name — inside the view,

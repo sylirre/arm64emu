@@ -86,5 +86,33 @@ else
     else
         skip "pinned bind readback leg: could not build tests/arm64emu/chroot/native/guests/uxreply.c"
     fi
+
+    # The pin's descriptors are open while the guest's open is made, and
+    # each took the lowest number free: the guest's file landed one or two
+    # above the number a kernel gives, and `close(0); open(f)` -- the
+    # redirection idiom -- read from a descriptor nothing had opened. Every
+    # route the pin takes: the plain pair, the walk, the guest's own
+    # O_NOFOLLOW, the leaf a trailing slash takes, a create, O_PATH, a
+    # guest's dirfd, openat2.
+    if guest_cc "$M26D/pinfdnum" tests/arm64emu/chroot/native/guests/pinfdnum.c; then
+        R=$(mktemp -d); mkdir -p "$R/bin" "$R/w/d"
+        cp "$M26D/pinfdnum" "$R/bin/pinfdnum"
+        printf 'f\n' > "$R/w/f"
+        out=$(m26run "$R" /bin/pinfdnum /w 2>&1)
+        check "m26 an open gets the lowest free number, on every route the pin takes" \
+            "stdin_reopen=ok
+hole_cloexec=ok
+walked=ok
+nofollow=ok
+trailing_slash=ok
+created=ok
+opath=ok
+at_dirfd=ok
+at_dirfd_slash=ok
+openat2=ok" "$out"
+        rm -rf "$R"
+    else
+        skip "pinned open numbering leg: could not build tests/arm64emu/chroot/native/guests/pinfdnum.c"
+    fi
 fi
 rm -rf "$M26D"

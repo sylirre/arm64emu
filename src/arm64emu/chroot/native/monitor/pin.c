@@ -263,6 +263,31 @@ void cng_unpin(struct cng_pin *p) {
     p->dfd = -1;
 }
 
+long cng_fd_lower(long fd, int *const *ours, int n, int cloexec, int keep) {
+    int k = -1;
+    for (int i = 0; i < n; i++)
+        if (ours[i] && *ours[i] >= 0 && *ours[i] < fd &&
+            (k < 0 || *ours[i] < *ours[k]))
+            k = i;
+    if (fd < 0 || k < 0)
+        return fd;
+    int to = *ours[k];
+    long moved = -1;
+    if (keep) {
+        moved = sys_fcntl(to, CNG_F_DUPFD_CLOEXEC, fd + 1);
+        if (moved < 0)
+            return fd;
+    }
+    if (CNG_SYS(__NR_dup3, fd, to, cloexec ? CNG_O_CLOEXEC : 0, 0, 0, 0) < 0) {
+        if (moved >= 0)
+            sys_close((int)moved);
+        return fd;
+    }
+    sys_close((int)fd);
+    *ours[k] = (int)moved;
+    return to;
+}
+
 /* ---- the whole-path conveniences ---------------------------------------- */
 
 long cng_pin_open(const char *host, long flags, long mode) {
@@ -282,6 +307,8 @@ long cng_pin_open(const char *host, long flags, long mode) {
                                mode);
         } else
             r = sys_openat(p.dfd, p.name, flags | CNG_O_NOFOLLOW, mode);
+        int *ours[2] = {p.own ? &p.dfd : 0, &p.leaf};
+        r = cng_fd_lower(r, ours, 2, (flags & CNG_O_CLOEXEC) != 0, 0);
     }
     cng_unpin(&p);
     return r;
