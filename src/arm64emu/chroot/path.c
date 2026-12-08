@@ -1465,6 +1465,27 @@ static int path_wants_dir(const char *s) {
     return !strcmp(base, ".") || !strcmp(base, "..");
 }
 
+/* Is the final component of this path -- trailing slashes aside -- "." or
+ * ".."? Then it is no name: the kernel looks up the directory before it as
+ * the parent, which must be there (ENOENT) and be a directory (ENOTDIR)
+ * whatever the call -- mkdir("nope/.") makes nothing -- and the rules for a
+ * name written with a trailing slash do not apply. The root itself ("/",
+ * "//") is no name either, and is no "." (path_root_last). */
+static int path_last_dot(const char *s) {
+    size_t n = strlen(s);
+    while (n && s[n - 1] == '/') n--;
+    if (!n) return 0;
+    size_t b = n;
+    while (b && s[b - 1] != '/') b--;
+    return (n - b == 1 && s[b] == '.') || (n - b == 2 && s[b] == '.' && s[b + 1] == '.');
+}
+
+static int path_root_last(const char *s) {
+    if (!*s) return 0;
+    while (*s == '/') s++;
+    return !*s;
+}
+
 /* The host-owned prefix of the host path a canonical guest path maps to, for
  * bind_add's hroot (machine.h): how much of a new mount's source may be opened
  * by name when something under it is pinned. */
@@ -2306,6 +2327,11 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
      * with EISDIR before it looks the name up at all (open_last_lookups),
      * whatever is or is not there; a final "." or ".." is looked up first. */
     int slash_last = rest[0] && rest[strlen(rest) - 1] == '/';
+    /* Neither applies to a final component that is no name: "x/." and "x/./"
+     * are looked up as x, which must be there, and "/" is the root, which
+     * O_CREAT|O_EXCL finds as EEXIST like any directory (do_open). */
+    int dot_last = path_last_dot(rest);
+    if (dot_last || path_root_last(rest)) slash_last = 0;
     int nlinks = 0;
     /* Components below `trusted` came from the starting directory (the cwd,
      * or the dirfd) and are a directory that exists by construction -- the
@@ -2469,6 +2495,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         strcat(newrest, p);
         strcpy(rest, newrest);
         want_dir = path_wants_dir(rest);   /* the link may end in a slash too */
+        dot_last = path_last_dot(rest);    /* ...or in a "." */
         p = rest;
         canon_pop(canon);                 /* the link itself is replaced */
         if (--depth < trusted) trusted = depth;
@@ -2498,6 +2525,8 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         if ((flags & PATH_CREATING) && slash_last) return -EISDIR;
         if (host_stat(m, host_out, &st) == 0) {
             if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+        } else if (dot_last) {
+            return -errno;   /* the directory a final "." or ".." is looked up in */
         } else if (flags & PATH_CREATING) {
             /* Nothing there and the caller would create it: a trailing slash
              * names a directory, and creating one is not open(2)'s job. */

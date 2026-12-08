@@ -506,6 +506,19 @@ containment.) `path_resolve` walks the guest path
   missing path stays missing so `mkdir("d/")` still works, except that a caller
   about to create the file gets `EISDIR`. A trailing slash also forces a final
   symlink to be followed even for callers that asked not to.
+- a final `.` or `..`, or the root itself, is **no name**, and the walk folds
+  it into the directory it names — which the kernel never hands a call: its
+  parent lookup reports the kind (`LAST_DOT`, `LAST_DOTDOT`, `LAST_ROOT`) and
+  the call decides on that. So the directory a `.` is looked up in has to be
+  there whatever the call (`mkdir("nope/.")` is `ENOENT`, where the fold used
+  to make `nope`), and the slash rules above are for names only (`open("/",
+  O_CREAT|O_EXCL)` is `EEXIST`); `rmdir` answers `EINVAL` for `.`,
+  `ENOTEMPTY` for `..` and `EBUSY` for the root, `unlink` `EISDIR`, and
+  `rename` `EBUSY` at either end (`EEXIST` for the target under
+  `RENAME_NOREPLACE`) — all before the mount's `EROFS`. `rename("d/.", "x")`
+  used to move `d` (`tests/arm64emu/chroot/c/dotlast.c`; the root's `O_CREAT`
+  open is `fixtures/rootcreat.c`'s, as qemu-user under a sysroot prefix opens
+  `"/"` as the prefix's path and cannot be asked).
 
 ### The descriptors the guest starts with
 

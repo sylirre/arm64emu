@@ -4161,12 +4161,28 @@ static void l2s_rename_post(struct Machine *m, const char *srch, const char *dst
 }
 #endif
 
+/* do_renameat2's verdict on an end that is no name (last_kind): EBUSY, or
+ * EEXIST for the target under RENAME_NOREPLACE -- once both parents are
+ * found, before the mount is asked about. The resolver has folded "dir/."
+ * into dir itself, which the host was then asked to move: the directory
+ * went, where the kernel moves nothing (c/dotlast). 0 for two names. */
+static int rename_last_err(CPU *c, u64 oldp, u64 newp, unsigned flags) {
+    if (last_kind(c, oldp) != LAST_NAME) return -EBUSY;
+    if (last_kind(c, newp) != LAST_NAME)
+        return (flags & 1 /* RENAME_NOREPLACE */) ? -EEXIST : -EBUSY;
+    return 0;
+}
+
 SYSDEF(renameat) {
     PathPin p1, p2;
     int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
     if (r < 0) return (u64)(s64)r;
     r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
+    if ((r = rename_last_err(c, a1, a3, 0)) < 0) {
+        path_unpin(&p1); path_unpin(&p2);
+        return (u64)(s64)r;
+    }
     const char *h1 = p1.host, *h2 = p2.host;
     if (host_ro(c->m, h1) || host_ro(c->m, h2)) {
         path_unpin(&p1); path_unpin(&p2);
@@ -4193,11 +4209,19 @@ SYSDEF(renameat) {
 
 SYSDEF(renameat2) {
     if (a4 == 0) return sys_renameat(c, a0, a1, a2, a3, 0, 0);
+    /* The flags are judged before either name is looked up (do_renameat2):
+     * NOREPLACE, EXCHANGE, WHITEOUT, and EXCHANGE with neither of the others. */
+    unsigned fl = (unsigned)a4;
+    if ((fl & ~7u) || ((fl & 5u) && (fl & 2u))) return (u64)(s64)-EINVAL;
     PathPin p1, p2;
     int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
     if (r < 0) return (u64)(s64)r;
     r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
+    if ((r = rename_last_err(c, a1, a3, fl)) < 0) {
+        path_unpin(&p1); path_unpin(&p2);
+        return (u64)(s64)r;
+    }
     const char *h1 = p1.host, *h2 = p2.host;
     if (host_ro(c->m, h1) || host_ro(c->m, h2)) {
         path_unpin(&p1); path_unpin(&p2);

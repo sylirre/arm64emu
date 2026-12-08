@@ -3342,6 +3342,9 @@ if [ -n "$AGCC" ] && [ "$(id -u)" != 0 ]; then
     fi
 fi
 
+# The root is no name: no trailing-slash rule for its O_CREAT (c/dotlast has
+# the rest of the family; qemu-user under a prefix cannot be asked this one).
+check_fixture rootcreat $'excl=17\nexcl2=17\ncreat=21\ncreat_write=21'
 check_fixture robust $'get0 rc=0 len=24\nset_badlen rc=-1 err=22\nkept rc=0 same=1\nset rc=0\nget rc=0 head=0x12340 len=24\nget_nopid rc=-1 err=3'
 # SO_GET_FILTER answers in instructions what it was asked in bytes, so the
 # caller's optlen bounds nothing the kernel writes: a 600-instruction filter
