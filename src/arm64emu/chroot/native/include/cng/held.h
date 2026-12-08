@@ -2,7 +2,8 @@
 /* Copyright 2026 Sylirre */
 /* The rootfs, held: a descriptor of the rootfs's directory kept open for the
  * session, at one fixed number, that host paths under the rootfs are named
- * against.
+ * against -- and beside it, the directories of the process's bound pathname
+ * sockets.
  *
  * The native tier hands the host whole paths: a guest's "/usr/lib/libc.so"
  * is "<rootfs>/usr/lib/libc.so" to the kernel, and each lookup the resolver
@@ -23,53 +24,110 @@
  * answer EBADF, as does a path call that names it as the directory of a
  * relative name, and fchdir; /proc/<pid>/fd and fdinfo neither list it nor
  * resolve it, for this process or another (the registry carries each
- * process's number, procreg.h); the emulated exec keeps it. What else a
+ * process's numbers, procreg.h); the emulated exec keeps it. What else a
  * descriptor is asked, an O_PATH one answers EBADF to by itself (read, write,
  * mmap, getdents) -- all but fstat, an SCM_RIGHTS record and another
  * process's pidfd_getfd, which the filter lets through and which would find
  * the rootfs's directory; a guest has no way to learn the number to ask them
- * with. A guest that asks
- * for the number itself -- a dup3 onto it -- gets it: the rootfs is given up
- * for the process (and the children it forks after), which names whole paths
- * from then on. A guest with that many descriptors open meets the one cost
- * the number has: the next one it gets is one higher than the kernel would
- * have given.
+ * with. A guest that asks for the number itself -- a dup3 onto it -- gets
+ * it: the rootfs is given up for the process (and the children it forks
+ * after), which names whole paths from then on. A guest with that many
+ * descriptors open meets the one cost the number has: the next one it gets
+ * is one higher than the kernel would have given.
  *
- * ARM64EMU_ROOTFD_OFF names every path whole, as before; the emulator tier's
- * knob of the same name. */
+ * The bindings' directories (unixsock.c: a binding's address names its
+ * directory by descriptor, "/proc/<pid>/fd/<n>/<name>", which is kept open
+ * for the binding's life so that another process can read the address back)
+ * are held in the band of HELD_BAND numbers just below the rootfs's, which
+ * the filter traps with it: the same descriptor the guest does not have,
+ * past an exec too (an fstat, which the filter lets through, finds the
+ * directory the guest bound in, one it has a name for; the number, unlike
+ * the rootfs's, can be learnt from an address), but for one thing -- its
+ * /proc/<pid>/fd link resolves,
+ * to the directory's guest name, for the binder and every other process.
+ * The address is a name the kernel hands out (getsockname, getpeername, a
+ * datagram's source) and reaches the guest as it stands where the guest's
+ * own name will not fit sun_path, or where the reader has no record of the
+ * bind and no way to read it back; the link is what gives it a meaning. It
+ * is not listed, and its fdinfo entry, which no name hands out, is not
+ * there. The number is in the address the kernel stores, so it never moves:
+ * one the guest takes (a dup3 onto it) is given up instead, its record told,
+ * and a process without the record then leaves the address as the kernel
+ * spelled it rather than read whatever the guest put there. A full band
+ * leaves a binding's directory where it was opened, an ordinary descriptor
+ * of the guest's, as before.
+ *
+ * The range is there whatever the rootfs: for the identity root, for one
+ * whose number was taken already, and under ARM64EMU_ROOTFD_OFF, which names
+ * every path whole as before (the emulator tier's knob of the same name),
+ * the rootfs is not held and the bindings are. Only a soft limit too low to
+ * leave three numbers below it has no range. */
 #ifndef CNG_HELD_H
 #define CNG_HELD_H
 
 #include "cng/rt.h"
 
-/* The number the rootfs is held at for the session -- the one the filter
- * traps -- or -1 for none (the knob, an identity rootfs, no room, the number
- * open already). Fixed once cng_held_init has run, before the filter is
- * built; a process that gives the rootfs up keeps the number (its filter
- * does) and stops holding it. */
+/* The top of the range the filter traps, the rootfs's number -- held there
+ * or not -- or -1 for no range. Fixed once cng_held_init has run, before the
+ * filter is built. */
 extern int cng_g_held_num;
+
+/* The bottom of the range: the band's lowest number, cng_g_held_num where
+ * there is no room for a band below it. */
+extern int cng_g_held_lo;
+
+#define HELD_BAND 16
 
 /* ARM64EMU_ROOTFD_OFF. */
 extern int cng_g_rootfd_off;
 
-/* Open the rootfs `root` (its canonical host path, "" for the identity root)
- * at its number. Called once, before the filter is built and before the
- * first program's identity is published in the registry. */
+/* Settle the range and open the rootfs `root` (its canonical host path, ""
+ * for the identity root) at its top. Called once, before the filter is built
+ * and before the first program's identity is published in the registry. */
 void cng_held_init(const char *root);
 
-/* A fork's child: the uses the parent's other threads were in the middle of
- * did not come over with it. */
+/* A fork: the band's lock is taken across it, so that the child's copy of
+ * the band is whole (prep, then parent or child after it); and in the child
+ * the rootfs's uses the parent's other threads were in the middle of did not
+ * come over with it. */
+void cng_held_fork_prep(void);
+void cng_held_fork_parent(void);
 void cng_held_fork_child(void);
 
-/* Is `fd` the held rootfs of this process, now? */
+/* Does this process hold `fd`, now -- the rootfs, or a binding's directory? */
 int cng_held_is(long fd);
 
-/* The number process `pid` holds the rootfs at (this one's own, another's as
- * the registry has it), or -1. */
-int cng_held_of(int pid);
+/* The numbers process `pid` holds (this one's own, another's as the registry
+ * has it): up to HELD_BAND + 1 of them into `out`, ascending; their count. */
+int cng_held_list(int pid, int *out);
 
-/* What the registry is to carry for this process: the number + 1, or 0. */
+/* Is `fd` an entry process `pid`'s fd directory (`link`) or fdinfo directory
+ * has not got, for the guest: a number it holds -- of the fd directory, the
+ * rootfs's alone, a binding's link naming its directory? */
+int cng_held_hidden(int pid, long fd, int link);
+
+/* Does process `pid` hold `fd` as a binding's directory: 1; 0 for a band
+ * number it does not hold (one let go or given up, which an address spelled
+ * through it no longer names); -1 where that cannot be told (a process the
+ * registry does not have, or a number outside its band). */
+int cng_held_bound(int pid, long fd);
+
+/* What the registry is to carry for this process (procreg.h): the top of
+ * the range + 1 in bits 0-12, 0 for none; bit 13 while the rootfs is held;
+ * the band's numbers held in bits 16-31, the lowest first. */
 unsigned cng_held_published(void);
+
+/* A binding's directory (unixsock.c), moved into the band and held there
+ * for `*slot`, its record's: the number it is held at, the descriptor `fd`
+ * having been closed. Or `fd` itself, where the band is full or there is
+ * none. Either way *slot is set to it, and a give-up (a dup3 onto the
+ * number) writes -1 into it. */
+long cng_held_keep(long fd, int *slot);
+
+/* ...and let go: the number held for `slot` closed, and *slot set to -1. A
+ * number the slot does not hold -- one kept outside the band, which the
+ * caller closes as before, or -1 -- is left alone. */
+void cng_held_let_go(int *slot);
 
 /* `host`, named against the held rootfs: the descriptor, with *rel the rest
  * of the name ("." for the rootfs itself), and a use of it taken that
@@ -79,11 +137,15 @@ int cng_held_at(const char *host, const char **rel);
 void cng_held_put(int h);
 
 /* close, dup, dup3, fcntl and close_range, which the filter traps on the
- * held number (and a tracee's filter on every number): 1 with *ret the
- * answer, the held descriptor being one the guest does not have (and a dup3
- * onto it giving it up); 0 for a call on the number that this process no
- * longer holds, which is the guest's to make; -1 for one that does not touch
- * the number at all. */
+ * range (and a tracee's filter on every number): 1 with *ret the answer, a
+ * held descriptor being one the guest does not have (and a dup3 onto one
+ * giving it up); 0 for a call on numbers of the range that this process does
+ * not hold, which is the guest's to make as it stands; 2 for the same, to be
+ * made with the band's lock held, which cng_held_made then gives back -- a
+ * number in the band is not taken for a binding while the guest's call on
+ * it is in flight, nor the other way round; -1 for a call that does not touch
+ * the range at all. */
 int cng_held_call(long nr, long a0, long a1, long a2, long *ret);
+void cng_held_made(void);
 
 #endif

@@ -28,6 +28,7 @@ struct cng_sun_xlate {
     int dirfd;
     int applied; /* 0: pass the guest's own address through unchanged */
     int bind_fd; /* the socket a bind is for; -1 for the other calls */
+    void *rec;   /* ...and its readback record, taken ahead of it, or 0 */
     unsigned glen;
     char guest[108];
 };

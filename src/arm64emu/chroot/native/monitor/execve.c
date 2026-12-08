@@ -137,9 +137,10 @@ static void cloexec_scan(void) {
 void cng_close_cloexec(void) {
     /* What the resolver kept for a pin is ours and close-on-exec, and goes
      * with the rest: emptied first, so no slot is left naming a number the
-     * new program's first descriptor will have. The held rootfs (held.h) is
-     * ours and close-on-exec as well, and stays: the program after the exec
-     * is the same session's, the number the same in its filter. */
+     * new program's first descriptor will have. The held rootfs and the
+     * bindings' directories (held.h) are ours and close-on-exec as well, and
+     * stay: the program after the exec is the same session's, the numbers
+     * the same in its filter, and its bindings still bound. */
     cng_stash_drop_all();
     long dfd = sys_openat(CNG_AT_FDCWD, "/proc/self/fd",
                           CNG_O_RDONLY | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);

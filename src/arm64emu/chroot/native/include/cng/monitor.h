@@ -768,7 +768,7 @@ int cng_build_seccomp_tracer(struct sock_filter *f, int cap);
 
 /* Upper bound on the filter's instruction count: prologue + the designed-ENOSYS
  * block + gate + the clone/prctl/ioctl/mmap/mprotect/mremap/wait/read blocks +
- * the held rootfs's descriptor block (held.h) + one check per trapped syscall
+ * the held range's descriptor block (held.h) + one check per trapped syscall
  * + the two tail RETs. Raised from 128 for the
  * AF_UNIX and credential additions and from 256 for the :ro-by-descriptor ones
  * (M45), which put one check per mutating ioctl request into the ioctl block;

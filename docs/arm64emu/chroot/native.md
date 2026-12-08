@@ -234,6 +234,24 @@ the next one a number higher than the kernel would have given -- the one cost
 of the fixed number. `ARM64EMU_ROOTFD_OFF` names every path whole, as the
 emulator tier's knob of that name does there.
 
+The 16 numbers below it are a band the filter traps with it, where the
+directories of the process's bound pathname sockets are held (below): hidden
+the same way, kept across the emulated exec, and the band's state published
+in the registry beside the rootfs's -- but for one thing: a binding's
+`/proc/<pid>/fd/<n>` link resolves, to the directory's guest name, for the
+binder and any other process, since the socket's address names it and that
+address reaches the guest as it stands wherever the guest's own name will not
+fit `sun_path`. The address names the number for good, so it never moves: a
+guest `dup3` onto one gives it up (its record is told, and a process without
+the record leaves the address as the kernel spelled it rather than read
+whatever the guest put there). A guest call on a number of the band that is
+not held is made under a lock the band's changes take too, so that a number
+is never taken for a binding while the guest's call on it is in flight. A
+full band leaves a binding's directory where it was opened, an ordinary
+descriptor of the guest's, as before. The band is there whatever the rootfs
+-- the identity root, a rootfs not held, `ARM64EMU_ROOTFD_OFF` -- and only a
+limit too low to leave three numbers below it has none.
+
 The walk produces a host path; the syscall is not made on it. A string handed
 to the kernel is resolved again from scratch, following whatever is there by
 then, and between the walk and the call the tree is the guest's to change: a
@@ -254,8 +272,9 @@ in the race. Families with no NOFOLLOW to give, and names with a trailing
 slash (which the kernel follows regardless), go through the last component's
 own `O_PATH` descriptor, checked not to be a symlink, by its fd link. A
 pathname `bind` carries the pinned directory's link in `sun_path`, and the
-binder keeps that descriptor open for as long as the socket is, so the stored
-spelling reads back to the guest's name from any process (`unixsock.c`). The
+binder keeps that descriptor open, in the band above, for as long as the
+socket is, so the stored spelling reads back to the guest's name from any
+process (`unixsock.c`). The
 loader's opens and `-l`'s own bookkeeping take the same route. What is not
 pinned: a relative name against the guest's own dirfd (already a descriptor;
 the NOFOLLOW is all it needs), the host's `/proc`, and a `/dev` whitelist

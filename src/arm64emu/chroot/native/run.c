@@ -595,9 +595,9 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
     /* /proc emulation: bring up the PID registry and reserve the synthesized fd
      * range (both must be settled before the seccomp filter is built, which
      * bakes the range in), then publish this process's guest identity from the
-     * stack we just built. Between the two, the held rootfs (held.h): its
-     * number is below that range and baked in as well, and it is part of
-     * the identity published. */
+     * stack we just built. Between the two, the held range (held.h): its
+     * numbers are below that range and baked in as well, and they are part
+     * of the identity published. */
     if (!cng_g_no_proc)
         cng_procfs_init();
     cng_held_init(cng_g_fs->rootfs);

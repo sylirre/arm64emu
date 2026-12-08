@@ -997,18 +997,20 @@ static int proc_pid_visible(const char *canon) {
 }
 
 /* Is `canon` "/proc/<pid|self|thread-self>/fd/<n>" or ".../fdinfo/<n>" (a
- * task's too), with <n> a descriptor held for that process (held.h)? Then it
- * is an entry that is not there, and so is anything below it: the walk names
- * it under /proc/0, which never exists (the hidden-process view's spelling,
- * path.c). The fd and fdinfo directories are the process's table, which its
- * threads share. */
+ * task's too), with <n> a descriptor held for that process (held.h) -- of
+ * the fd directory, the rootfs's alone, a binding's link naming its
+ * directory? Then it is an entry that is not there, and so is anything below
+ * it: the walk names it under /proc/0, which never exists (the
+ * hidden-process view's spelling, path.c). The fd and fdinfo directories are
+ * the process's table, which its threads share. */
 static int proc_fd_held(const char *canon) {
     size_t pl = proc_pid_prefix(canon, 0);
     if (!pl)
         return 0;
     const char *q = canon + pl;
+    int link = 0;
     if (strncmp(q, "fd/", 3) == 0)
-        q += 3;
+        q += 3, link = 1;
     else if (strncmp(q, "fdinfo/", 7) == 0)
         q += 7;
     else
@@ -1018,7 +1020,7 @@ static int proc_fd_held(const char *canon) {
         return 0;
     const char *pp = canon + 6;
     long pid = *pp >= '0' && *pp <= '9' ? parse_int_run(&pp) : sys_getpid();
-    return pid > 0 && cng_held_of((int)pid) == fd;
+    return pid > 0 && cng_held_hidden((int)pid, fd, link);
 }
 
 /* Is `canon` exactly "/proc/<pid|self|thread-self>/fd" — the directory the fd
@@ -3069,31 +3071,38 @@ static int dents_have_pid(const char *buf, long n) {
     return 0;
 }
 
-/* The descriptor a listing of the host directory `h` leaves out: the one held
- * for the process (held.h) when `h` is that process's fd or fdinfo directory,
- * a task's included, as the kernel spells them -- "/proc/<pid>/fd"; -1 for
- * none. */
-static long fd_dir_held(const char *h) {
+/* The descriptors a listing of the host directory `h` leaves out: the ones
+ * held for the process (held.h) when `h` is that process's fd or fdinfo
+ * directory, a task's included, as the kernel spells them --
+ * "/proc/<pid>/fd" -- into `out` (HELD_BAND + 1 of them at most); their
+ * count. */
+static int fd_dir_held(const char *h, int *out) {
     if (strncmp(h, "/proc/", 6) != 0)
-        return -1;
+        return 0;
     const char *q = h + 6;
     long pid = parse_int_run(&q);
     if (pid <= 0 || *q++ != '/')
-        return -1;
+        return 0;
     if (strncmp(q, "task/", 5) == 0) {
         q += 5;
         if (parse_int_run(&q) < 0 || *q++ != '/')
-            return -1;
+            return 0;
     }
     if (strcmp(q, "fd") != 0 && strcmp(q, "fdinfo") != 0)
-        return -1;
-    return cng_held_of((int)pid);
+        return 0;
+    return cng_held_list((int)pid, out);
 }
 
-/* Is `nm` the decimal spelling of `fd`? */
-static int name_is_fd(const char *nm, long fd) {
+/* Is `nm` the decimal spelling of one of the `n` numbers in `fds`? */
+static int name_is_fd(const char *nm, const int *fds, int n) {
     const char *p = nm;
-    return parse_int_run(&p) == fd && !*p;
+    long v = parse_int_run(&p);
+    if (v < 0 || *p)
+        return 0;
+    for (int i = 0; i < n; i++)
+        if (v == fds[i])
+            return 1;
+    return 0;
 }
 
 /* A /proc entry the guest may see: anything not all-digits (self, sys, net,
@@ -3127,7 +3136,7 @@ static int fd_is_rootfs_root(long fd) {
 
 /* getdents64: hide the l2s machinery from directory listings — backing
  * data/marker names anywhere, and the ".l2s" store dir in the rootfs root —
- * and a process's held rootfs from its /proc/<pid>/fd and fdinfo (held.h), and
+ * and a process's held numbers from its /proc/<pid>/fd and fdinfo (held.h), and
  * make the links themselves read as what stat() says they are: the kernel's
  * record for an emulated hardlink is the symlink's (DT_LNK, its own inode),
  * and a guest taking d_type/d_ino on trust — GNU ls -F and --color, find -type
@@ -3217,18 +3226,19 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
                   (first ? named && strcmp(hdir, "/proc") == 0
                          : fd_is_host_proc(a0));
     /* A process's descriptor table, /proc/<pid>/fd or fdinfo, leaves out
-     * the one held for it (held.h). Asked in a session that holds one: on a
-     * later read of a stream it costs the readlink the first one made. */
-    long fdhide = -1;
+     * the ones held for it (held.h). Asked in a session with a held range:
+     * on a later read of a stream it costs the readlink the first one
+     * made. */
+    int fdhide[HELD_BAND + 1], nhide = 0;
     if (a1 && cng_g_held_num >= 0) {
         char fh[CNG_PATH_MAX];
         const char *dh = first ? (named ? hdir : 0)
                          : dirfd_host((int)a0, fh, sizeof fh) == 0 ? fh
                                                                    : 0;
         if (dh)
-            fdhide = fd_dir_held(dh);
+            nhide = fd_dir_held(dh, fdhide);
     }
-    int bounce = a1 && (inject || cng_g_l2s || at_proc || fdhide >= 0);
+    int bounce = a1 && (inject || cng_g_l2s || at_proc || nhide > 0);
     char bnc[DENTS_BOUNCE];
     /* The count as the kernel takes it, an unsigned int: the register's top
      * half is not part of it, and with the kernel writing into a buffer of
@@ -3296,7 +3306,7 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
      * above). A batch of it with no numeric name has nothing to drop. */
     if (at_proc && !dents_have_pid(kb, n))
         at_proc = 0;
-    if (!cng_g_l2s && !at_proc && fdhide < 0)
+    if (!cng_g_l2s && !at_proc && !nhide)
         return dents_out(a0, a1, bnc, pre + n, pos);
     int at_root = cng_g_l2s && fd_is_rootfs_root(a0);
     for (;;) {
@@ -3313,7 +3323,7 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
             int hide = (cng_g_l2s && (l2s_hidden(nm) ||
                                       (at_root && !strcmp(nm, ".l2s")))) ||
                        (at_proc && !proc_name_visible(nm)) ||
-                       (fdhide >= 0 && name_is_fd(nm, fdhide));
+                       (nhide && name_is_fd(nm, fdhide, nhide));
             if (!hide) {
                 /* An emulated hardlink's record is rewritten to the data
                  * file's inode and type. Asked only of a record that can be a
@@ -4686,12 +4696,15 @@ void cng_clone_convert(struct cng_uregs *ur) {
     /* And the tid the scratch slot this handler stands on is under, which
      * the child takes over (sigsys.c, cng_sig_fork_child). */
     long ftid = sys_gettid();
+    cng_held_fork_prep(); /* the child's copy of the band, whole */
     long ret = plain ? cng_host_fork()
                      : cng_syscall6(flags, 0, (long)ur->x[2], (long)ur->x[3],
                                     (long)ur->x[4], (long)ur->x[5], __NR_clone);
     if (ret == 0) {
         cng_sig_fork_child(ftid); /* before anything looks a slot up */
         cng_held_fork_child();
+    } else {
+        cng_held_fork_parent();
     }
     if (plain) {
         u32 id;
@@ -4715,6 +4728,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
         cng_thread_fork_child(); /* first: whose host context this is */
         cng_sig_in_handler(1);
         cng_procreg_fork_child(forker); /* registered before any guest code */
+        cng_procreg_set_held(cng_held_published()); /* its own copy's */
         cng_nnp_fork_child(nnp); /* one task, holding what we held */
         cng_rseq_fork_child(rseq_keep);
         cng_exec_fork_child(); /* an exec another thread had in flight is not ours */
@@ -4810,7 +4824,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         (pa.p2 && !pa.p2[0]))
         return -ENOENT;
 
-    /* The held rootfs (held.h) as the directory of a relative name, or the
+    /* A held number (held.h) as the directory of a relative name, or the
      * subject of an empty one, is a descriptor the guest does not have: the
      * call goes on with -1 there, which every check below and the kernel
      * answer EBADF for, each in its own order. (Its dirfd is the argument
@@ -5663,12 +5677,14 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     case __NR_getdents64:
         return do_getdents64(a0, a1, a2, a3, a4, a5);
 
-    /* The held rootfs's number (held.h), which the filter traps these on: a
-     * descriptor the guest does not have, until it takes the number. A call
-     * on the number that this process no longer holds is the guest's own
-     * and goes as it stands; one that does not touch it came from a tracee's
-     * trap-everything filter, or was refused by the host's (the default
-     * case's two readings). */
+    /* The held range (held.h), which the filter traps these on: a held
+     * number is a descriptor the guest does not have, until it takes the
+     * number. A call on numbers of the range that this process does not hold
+     * is the guest's own and goes as it stands -- made with the band's lock
+     * held where cng_held_call says so, and from guest context where it is a
+     * lock that waits; one that does not touch the range came from a
+     * tracee's trap-everything filter, or was refused by the host's (the
+     * default case's two readings). */
     case __NR_close:
     case __NR_dup:
     case __NR_dup3:
@@ -5676,8 +5692,15 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     case __NR_close_range: {
         long r;
         int k = cng_held_call(nr, a0, a1, a2, &r);
-        if (k > 0)
+        if (k == 1)
             return r;
+        if (k == 2) {
+            r = reissue(a0, a1, a2, a3, a4, a5, nr);
+            cng_held_made();
+            return r;
+        }
+        if (k == 0 && trapped == CNG_DISP_HANDLER && tracee_blocks(nr, a0, a1))
+            return -CNG_EBOUNCE_RAW;
         if (k == 0 || cng_pt_traceall())
             return reissue(a0, a1, a2, a3, a4, a5, nr);
         cng_note_blocked((int)nr);

@@ -236,5 +236,53 @@ after_dupfd_n=kernel" "$out"
     else
         skip "held rootfs leg: could not build tests/arm64emu/chroot/native/guests/heldfd.c with -pthread"
     fi
+
+    # ...and beside it, the bindings' directories: a bound pathname socket's
+    # address names its directory by descriptor, held in the band below the
+    # rootfs's number for the binding's life (held.h). heldsock asks that
+    # they sit there, hidden as the rootfs is but for their link; that a
+    # reader without the bind's record reads the names back through them,
+    # and the link of one no name of the guest's fits; that an exec keeps
+    # them, a closed socket's next bind lets its go, close_range passes them
+    # by, and a dup3 onto one gives it up without the reader being told a
+    # name in the guest's directory. With the rootfs held, and named whole
+    # (ARM64EMU_ROOTFD_OFF): the band is there either way. The range is the
+    # one ARM64EMU_NATIVE_DEBUG reports.
+    if guest_cc "$M26D/heldsock" tests/arm64emu/chroot/native/guests/heldsock.c; then
+        R=$(mktemp -d); mkdir -p "$R/bin" "$R/w"
+        cp "$M26D/heldsock" "$R/bin/heldsock"
+        hr=$(ARM64EMU_NATIVE_DEBUG=1 m26run "$R" /bin/heldsock 2>&1 |
+            sed -n 's/.*held range fd \([0-9]*-[0-9]*\).*/\1/p' | head -n 1)
+        if [ -z "$hr" ]; then
+            check "m26 the held range is reported" range none
+        else
+            cr=$(m26run "$R" /bin/heldsock cr 2>&1)
+            if [ "$cr" = nosys ]; then cro=nosys; else cro=ok; fi
+            for _pf in held whole; do
+                if [ "$_pf" = whole ]; then
+                    out=$(ARM64EMU_ROOTFD_OFF=1 m26run "$R" /bin/heldsock "${hr%-*}" "${hr#*-}" /w 2>&1)
+                else
+                    out=$(m26run "$R" /bin/heldsock "${hr%-*}" "${hr#*-}" /w 2>&1)
+                fi
+                check "m26 ($_pf) a binding's directory is held in the band, its link all the guest sees of it" \
+                    "own=ok
+band=ok
+hidden=ok
+dirfd=EBADF
+child_list=ok
+cross=ok
+long=ok
+exec=ok
+sweep=ok
+close_range=$cro
+after_range=ok
+gaveup=ok
+after_gaveup=ok" "$out"
+            done
+        fi
+        rm -rf "$R"
+    else
+        skip "bindings' band leg: could not build tests/arm64emu/chroot/native/guests/heldsock.c"
+    fi
 fi
 rm -rf "$M26D"

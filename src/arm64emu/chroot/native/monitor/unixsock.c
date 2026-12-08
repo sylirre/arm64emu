@@ -30,6 +30,7 @@
  */
 #include "cng/l2s.h"
 #include "cng/broker.h"
+#include "cng/held.h"
 #include "cng/monitor.h"
 #include "cng/path.h"
 #include "cng/pin.h"
@@ -129,8 +130,11 @@ int cng_sun_needed(const void *addr, long alen) {
  * So the spelling is made resolvable by anyone: the pid is the binder's own,
  * and the directory descriptor is kept open in it for as long as the socket
  * is, which makes "/proc/<pid>/fd/<n>" a link any process of the same user
- * can read back to the host directory (`sun_fb_pin`). Three answers, in the
- * order they are tried on the way out:
+ * can read back to the host directory. The descriptor is held in the band
+ * beside the held rootfs (held.h): the guest does not have it, past an exec
+ * too, and its number is the one the address spells for good -- a guest
+ * that takes the number (dup3) has it given up, and the record is told.
+ * Three answers, in the order they are tried on the way out:
  *
  *  - the record this process made as it bound, keyed by the socket's own
  *    identity (its inode in sockfs) for the getsockname of the socket
@@ -145,8 +149,10 @@ int cng_sun_needed(const void *addr, long alen) {
  *  - the spelling resolved, for a reader with no record at all: the link is
  *    read back to the host directory and the directory to its guest name,
  *    while the binder lives and holds the descriptor. A stale spelling — a
- *    binder gone, its descriptor closed — is left as it stands, which is not
- *    the guest's name but is at least nobody's host path.
+ *    binder gone, its descriptor closed, or the number one its registry
+ *    entry shows it no longer holds (let go, or given up to the guest, whose
+ *    descriptor it names now) — is left as it stands, which is not the
+ *    guest's name but is at least nobody's host path.
  *
  * The over-long abstract name reduced to its digest is recorded the same
  * way, with no descriptor to keep. The table grows (cng_tab). Entries are
@@ -155,11 +161,15 @@ int cng_sun_needed(const void *addr, long alen) {
  * all. The name is kept by length rather than as a C string: an abstract name
  * begins with a NUL and may carry more. A kept descriptor is given back when
  * the socket it was kept for is no longer open in this process, which is
- * looked for on every bind (sun_fb_sweep): close(2) is not trapped, so that
- * is the earliest anything here can learn of it. */
+ * looked for on every bind (sun_fb_sweep): close(2) is not trapped (but on
+ * the held range), so that is the earliest anything here can learn of it.
+ * A bind's record is taken before the bind is made (sun_fb_take), so that
+ * the band can hold the directory for its `pfd`. */
 struct sun_fb {
     int state; /* 0 free, 1 being written, 2 published */
-    int pfd;   /* the pinned directory, held for the binding; -1 for none */
+    int pfd;   /* the pinned directory, held for the binding; -1 for none.
+                * The band's (cng_held_keep) when held there: a give-up
+                * writes -1 into it, from any thread */
     struct cng_fdid pid; /* ...and what it was: the number is in the guest's
                           * table, and is closed only while it is still ours */
     unsigned glen;
@@ -170,6 +180,8 @@ struct sun_fb {
 };
 
 static struct cng_tab g_sun_fb = CNG_TAB_INIT(struct sun_fb);
+
+static void sun_fb_free(struct sun_fb *e);
 
 static unsigned long long sock_ino(int fd) {
     char st[144];
@@ -189,7 +201,8 @@ static void sun_fb_sweep(void) {
     struct cng_tab_iter it;
     for (struct sun_fb *e = cng_tab_first(&g_sun_fb, &it); e;
          e = cng_tab_next(&g_sun_fb, &it))
-        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == 2 && e->pfd >= 0)
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == 2 &&
+            __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE) >= 0)
             kept++;
     if (!kept)
         return;
@@ -236,7 +249,8 @@ static void sun_fb_sweep(void) {
         return;
     for (struct sun_fb *e = cng_tab_first(&g_sun_fb, &it); e;
          e = cng_tab_next(&g_sun_fb, &it)) {
-        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != 2 || e->pfd < 0)
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != 2 ||
+            __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE) < 0)
             continue;
         int open = 0;
         for (int i = 0; i < n && !open; i++)
@@ -247,55 +261,88 @@ static void sun_fb_sweep(void) {
         if (!__atomic_compare_exchange_n(&e->state, &st, 1, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
-        if (cng_fd_is(e->pfd, &e->pid))
-            sys_close(e->pfd);
-        e->pfd = -1;
-        __atomic_store_n(&e->slen, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&e->state, 0, __ATOMIC_RELEASE);
+        sun_fb_free(e);
     }
 }
 
-/* Record what `fd` was bound as: `stored` is what the kernel keeps, `guest`
- * what it stands for, `pfd` the pinned directory to hold for the binding (or
- * -1). The descriptor is the table's to close from here on. */
-static void sun_fb_note(int fd, const void *stored, unsigned slen,
-                        const void *guest, unsigned glen, int pfd) {
-    if (!slen || slen > SUN_PATH_MAX || glen > SUN_PATH_MAX) {
-        if (pfd >= 0)
-            sys_close(pfd);
-        return;
-    }
+/* A record taken (state 1, no directory), the sweep made first: or 0, where
+ * the table has no page for it. */
+static struct sun_fb *sun_fb_take(void) {
     sun_fb_sweep();
-    unsigned long long ino = sock_ino(fd);
     for (unsigned long i = 0;; i++) {
         struct sun_fb *e = cng_tab_at(&g_sun_fb, i);
-        if (!e) {
-            /* No page for the record: the readback stays ours, and the
-             * directory has nobody to hold it. */
-            if (pfd >= 0)
-                sys_close(pfd);
-            return;
-        }
+        if (!e)
+            return 0;
         int st = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
         if (st != 0 ||
             !__atomic_compare_exchange_n(&e->state, &st, 1, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
         __atomic_store_n(&e->slen, 0u, __ATOMIC_RELEASE);
-        memcpy(e->guest, guest, glen);
-        e->glen = glen;
-        memcpy(e->stored, stored, slen);
-        e->ino = ino;
-        e->pfd = pfd;
-        if (pfd >= 0 && cng_fdid_of(pfd, &e->pid) != 0) {
-            sys_close(pfd);
-            e->pfd = -1;
-        }
-        __atomic_store_n(&e->slen, slen, __ATOMIC_RELEASE);
-        __atomic_store_n(&e->state, 2, __ATOMIC_RELEASE);
-        return;
+        __atomic_store_n(&e->pfd, -1, __ATOMIC_RELEASE);
+        return e;
     }
 }
+
+/* A record of ours (state 1) given back: its directory let go of the band,
+ * or closed where it was kept outside it -- while it is still the one we
+ * opened -- and the slot free. */
+static void sun_fb_free(struct sun_fb *e) {
+    cng_held_let_go(&e->pfd);
+    int p = __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE);
+    if (p >= 0 && cng_fd_is(p, &e->pid))
+        sys_close(p);
+    __atomic_store_n(&e->pfd, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->slen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->state, 0, __ATOMIC_RELEASE);
+}
+
+/* A bind's record and directory `dfd` given back unused (the bind failed, or
+ * was never made): the directory the record holds, or `dfd` where there is
+ * no record. */
+static void sun_fb_drop(struct sun_fb *e, int dfd) {
+    if (!e) {
+        if (dfd >= 0)
+            sys_close(dfd);
+        return;
+    }
+    /* Not published: what the sweep's identity check guards against is not
+     * there yet, and the directory is the one we opened. */
+    cng_held_let_go(&e->pfd);
+    int p = __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE);
+    if (p >= 0)
+        sys_close(p);
+    __atomic_store_n(&e->pfd, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->state, 0, __ATOMIC_RELEASE);
+}
+
+/* Record in `e` what `fd` was bound as -- `stored` is what the kernel keeps,
+ * `guest` what it stands for -- and publish it, with the directory its pfd
+ * holds (or none). A name too long to keep gives the record back. */
+static void sun_fb_fill(struct sun_fb *e, int fd, const void *stored,
+                        unsigned slen, const void *guest, unsigned glen) {
+    if (!slen || slen > SUN_PATH_MAX || glen > SUN_PATH_MAX) {
+        sun_fb_drop(e, -1);
+        return;
+    }
+    memcpy(e->guest, guest, glen);
+    e->glen = glen;
+    memcpy(e->stored, stored, slen);
+    e->ino = sock_ino(fd);
+    /* What the directory is, for the sweep to close only that (a descriptor
+     * kept outside the band is a number in the guest's table). */
+    int p = __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE);
+    if (p >= 0 && cng_fdid_of(p, &e->pid) != 0) {
+        cng_held_let_go(&e->pfd);
+        p = __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE);
+        if (p >= 0)
+            sys_close(p);
+        __atomic_store_n(&e->pfd, -1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&e->slen, slen, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->state, 2, __ATOMIC_RELEASE);
+}
+
 
 /* The guest name for a stored spelling, into `out` (SUN_PATH_MAX bytes), or -1
  * when this is not one of ours. `ino` (0: unknown) is the socket the answer is
@@ -354,6 +401,7 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
     x->applied = 0;
     x->dirfd = -1;
     x->bind_fd = -1;
+    x->rec = 0;
     x->glen = 0;
     x->len = alen;
     /* unix_validate_addr()'s own bounds: past sun_family and no longer than a
@@ -422,9 +470,12 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
         x->applied = 1;
         /* Only where the name is being created (bind), as for the pathname
          * fallback: a connect names something someone else bound. */
-        if (!follow)
-            sun_fb_note(fd, out + SUN_HDR, (unsigned)(x->len - SUN_HDR), gp,
-                        (unsigned)plen, -1);
+        if (!follow) {
+            struct sun_fb *e = sun_fb_take();
+            if (e)
+                sun_fb_fill(e, fd, out + SUN_HDR, (unsigned)(x->len - SUN_HDR),
+                            gp, (unsigned)plen);
+        }
         return 1;
     }
 
@@ -482,18 +533,25 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
     if (!follow) {
         /* bind: "/proc/<pid>/fd/<n>/<name>", the pid being ours so that any
          * process can read the directory back (see the readback note). The
-         * descriptor goes to the record if the bind succeeds (cng_sun_done),
-         * and is held there for the binding. */
+         * record is taken first and the directory held in the band for it,
+         * <n> being the number it is held at; the record keeps it if the
+         * bind succeeds (cng_sun_done), for the binding. Without a record,
+         * the directory is only the bind's. */
+        struct sun_fb *e = pin.own ? sun_fb_take() : 0;
+        int dfd = pin.dfd;
+        pin.own = 0; /* ours now */
+        if (e)
+            dfd = (int)cng_held_keep(dfd, &e->pfd);
         size_t n = cng_snprintf(out + SUN_HDR, SUN_PATH_MAX, "/proc/%d/fd/%d/%s",
-                                (int)sys_getpid(), pin.dfd, pin.name);
+                                (int)sys_getpid(), dfd, pin.name);
+        cng_unpin(&pin);
         if (n >= SUN_PATH_MAX) {
-            cng_unpin(&pin);
+            sun_fb_drop(e, dfd);
             return -ENAMETOOLONG;
         }
         x->len = (long)(SUN_HDR + n + 1);
-        x->dirfd = pin.dfd;
-        pin.own = 0; /* ours now */
-        cng_unpin(&pin);
+        x->dirfd = dfd;
+        x->rec = e;
         x->bind_fd = fd;
         x->glen = (unsigned)strlen(guest);
         memcpy(x->guest, guest, x->glen);
@@ -518,11 +576,15 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
 void cng_sun_done(struct cng_sun_xlate *x, long r) {
     if (x->dirfd < 0)
         return;
-    if (x->bind_fd >= 0 && r == 0) {
-        /* Bound: the record takes the directory, and closes it in time. */
-        sun_fb_note(x->bind_fd, x->buf + SUN_HDR,
-                    (unsigned)(x->len - SUN_HDR - 1), x->guest, x->glen,
-                    x->dirfd);
+    if (x->bind_fd >= 0) {
+        /* Bound: the record keeps the directory, and closes it in time. Not
+         * bound: the record and the directory go. */
+        if (r == 0 && x->rec)
+            sun_fb_fill(x->rec, x->bind_fd, x->buf + SUN_HDR,
+                        (unsigned)(x->len - SUN_HDR - 1), x->guest, x->glen);
+        else
+            sun_fb_drop(x->rec, x->dirfd);
+        x->rec = 0;
         x->dirfd = -1;
         return;
     }
@@ -590,6 +652,19 @@ void cng_sun_out(int fd, void *addr, long *alen) {
             char lk[SUN_PATH_MAX + 1];
             memcpy(lk, hostp, link);
             lk[link] = '\0';
+            /* A number the binder's registry entry shows it no longer holds
+             * names something else now. */
+            const char *q = lk + 6;
+            long bpid = 0, bfd = 0;
+            for (; *q >= '0' && *q <= '9'; q++)
+                if (bpid <= 0x7fffffff)
+                    bpid = bpid * 10 + (*q - '0');
+            for (q += 4; *q >= '0' && *q <= '9'; q++)
+                if (bfd <= 0x7fffffff)
+                    bfd = bfd * 10 + (*q - '0');
+            if (bpid > 0 && bpid <= 0x7fffffff && bfd <= 0x7fffffff &&
+                cng_held_bound((int)bpid, bfd) == 0)
+                return;
             long hn = sys_readlinkat(CNG_AT_FDCWD, lk, hdir, sizeof hdir - 1);
             if (hn <= 0)
                 return; /* the binder is gone: nobody's host path, left alone */
