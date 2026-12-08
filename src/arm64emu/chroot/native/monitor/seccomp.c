@@ -8,6 +8,7 @@
  * if the syscall is one of the path-bearing set -> TRAP (SIGSYS); else ALLOW.
  */
 #include "cng/l2s.h"
+#include "cng/held.h"
 #include "cng/monitor.h"
 #include "cng/procfs.h"
 #include "cng/procreg.h"
@@ -855,6 +856,54 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
             f[n++] = (struct sock_filter)CNG_BPF_STMT(
                 CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload */
         }
+    }
+
+    /* The held rootfs (held.h): close, dup, fcntl on its number, dup3 from or
+     * onto it, and a close_range whose range covers it, so that to the guest
+     * it is a descriptor that is not open -- and one it may take. The rest of
+     * what a descriptor is asked is what an O_PATH one answers EBADF to by
+     * itself (read, write, mmap, getdents), or a path call, which is trapped
+     * whatever its arguments. Our own calls on it came through the gate,
+     * which was allowed above. Descriptors are compared by their low word,
+     * the unsigned int the kernel takes.
+     *
+     *   [0..4] the five numbers; dup3 to [5], close_range to [9], else past
+     *   [5..6] dup3's new descriptor is the number: trap
+     *   [7..8] the first descriptor is: trap; otherwise allow-on
+     *   [9..12] close_range: first <= number <= last: trap
+     *   [13] trap, [14] reload A=nr, and on */
+    if (cng_g_held_num >= 0) {
+        const uint32_t hn = (uint32_t)cng_g_held_num;
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, __NR_close, 6, 0);
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, __NR_dup, 5, 0);
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, __NR_fcntl, 4, 0);
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, __NR_dup3, 1, 0);
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, __NR_close_range, 4, 10);
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(
+            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8); /* [5] */
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, hn, 6, 0);
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(
+            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS); /* [7] */
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, hn, 4, 5);
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(
+            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS); /* [9] */
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JGT | CNG_BPF_K, hn, 3, 0);
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(
+            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8);
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, hn, 0, 1);
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                                  CNG_SECCOMP_RET_TRAP); /* [13] */
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(
+            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* [14] */
     }
 
     /* Synthesized-file refresh: a read on one of the high fds reserved for the

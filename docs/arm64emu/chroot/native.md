@@ -193,10 +193,10 @@ is ESRCH to `process_vm_readv`/`writev`, `pidfd_open` (M46) and the signal
 family, and `kill`'s group and broadcast forms reach only the guest processes
 in them (M85).
 
-The walk asks the host about every component, each as a whole host path:
-a guest path of n components is n readlinks, each walking the rootfs's own
-host path again before anything the guest named (a GETATTR per component in a
-FUSE container, an SELinux check per component on Android). Most paths hold
+The walk asks the host about every component: a guest path of n components
+is n readlinks, each walking every component before its own again (a GETATTR
+per component in a FUSE container, an SELinux check per component on
+Android). Most paths hold
 no link and nothing of ours, and for those one question settles it -- the
 resolver's optimistic route (`monitor/dispatch.c`): the directory the last
 component is in, opened `O_PATH` in a way that fails at any link on the way
@@ -212,6 +212,27 @@ one the call's pin (below) needs: kept for it, per thread in its scratch slot
 and what no pin took is closed when the dispatch ends. `ARM64EMU_PATHFAST_OFF`
 takes the walk always and `ARM64EMU_PATHFAST_VERIFY` both, dying where they
 differ, as in the emulator tier.
+
+What is still asked of the host is named from the rootfs itself, not from the
+host's root: a descriptor of the rootfs's directory is held for the session
+(`monitor/held.c`), and the walk's readlinks, the optimistic route's open and
+the pin's opens (below) are made against it with the rest of the host path,
+so that the kernel walks the guest's components alone. It sits at one number
+for the session -- the top of the guest's descriptor range, below the
+refreshable `/proc` files' (the soft `RLIMIT_NOFILE` less one where that is
+4096 or less, 1024 past it) -- because the filter traps `close`, `dup`,
+`dup3`, `fcntl` and `close_range` on it. To the guest it is a descriptor that
+is not open: those answer EBADF (a `close_range` over it is made on either
+side), so does a path call that names it as the directory of a relative name,
+and `fchdir`; `/proc/<pid>/fd` and `fdinfo` neither list it nor resolve it,
+for the process or another (the registry carries each process's number); the
+emulated exec's close-on-exec sweep passes it by. A guest that `dup3`s onto
+the number takes it: the rootfs is given up for the process, after the uses
+other threads have in flight (`cng_held_at`) are waited out, and its paths
+are named whole from then on. A guest with that many descriptors open gets
+the next one a number higher than the kernel would have given -- the one cost
+of the fixed number. `ARM64EMU_ROOTFD_OFF` names every path whole, as the
+emulator tier's knob of that name does there.
 
 The walk produces a host path; the syscall is not made on it. A string handed
 to the kernel is resolved again from scratch, following whatever is there by

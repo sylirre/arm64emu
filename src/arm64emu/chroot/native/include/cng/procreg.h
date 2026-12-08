@@ -152,6 +152,15 @@ void cng_procreg_fork_child(int forker);
  * /proc/<pid>/cwd sees the live value. */
 void cng_procreg_set_cwd(const char *cwd_guest);
 
+/* The number our rootfs is held at + 1, or 0 now that it is not (held.h):
+ * set when it is given up, and published with the rest at every exec and
+ * fork. */
+void cng_procreg_set_held(unsigned held1);
+
+/* The number `pid`'s rootfs is held at, as the registry has it, or -1: none,
+ * no entry, or a pid the host has reused. */
+int cng_procreg_held(int pid);
+
 /* Republish our own ids and groups from the live fake set (struct
  * cng_procids): called by every committed change of the set, under the
  * writer's lock with signals blocked, so two changes publish in the order

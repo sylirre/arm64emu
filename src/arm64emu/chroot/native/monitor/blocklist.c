@@ -62,6 +62,11 @@ static const int probe_set[] = {
      * kernel, measured), where the kernel itself would answer ENOSYS. pid -1
      * and fd -1 are refused before anything is looked up. */
     __NR_pidfd_open, __NR_pidfd_getfd,
+    /* Which the held rootfs splits a guest's range around (held.c): the
+     * filter traps one that covers the held number, and the halves are made
+     * from the handler. A filter that predates the call traps it as well.
+     * (first -1 is past last 0: EINVAL before anything is closed.) */
+    __NR_close_range,
     __NR_bind,      __NR_connect,    __NR_sendto,     __NR_sendmsg,
     __NR_getsockname, __NR_getpeername, __NR_accept,   __NR_accept4,
     __NR_recvfrom,   __NR_recvmsg,    __NR_sendmmsg,   __NR_recvmmsg,

@@ -24,6 +24,7 @@
  */
 #include "cng/broker.h"
 #include "cng/execmap.h"
+#include "cng/held.h"
 #include "cng/l2s.h"
 #include "cng/loader.h"
 #include "cng/monitor.h"
@@ -291,6 +292,9 @@ static void read_knobs(char **envp) {
             cng_g_pathfast_off = 1;
         if (env_switch_on(*e, "ARM64EMU_PATHFAST_VERIFY"))
             cng_g_pathfast_verify = 1;
+        /* No held rootfs: every host path named whole (held.h). */
+        if (env_switch_on(*e, "ARM64EMU_ROOTFD_OFF"))
+            cng_g_rootfd_off = 1;
     }
 }
 
@@ -591,11 +595,14 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
     /* /proc emulation: bring up the PID registry and reserve the synthesized fd
      * range (both must be settled before the seccomp filter is built, which
      * bakes the range in), then publish this process's guest identity from the
-     * stack we just built. */
-    if (!cng_g_no_proc) {
+     * stack we just built. Between the two, the held rootfs (held.h): its
+     * number is below that range and baked in as well, and it is part of
+     * the identity published. */
+    if (!cng_g_no_proc)
         cng_procfs_init();
+    cng_held_init(cng_g_fs->rootfs);
+    if (!cng_g_no_proc)
         cng_procfs_publish_stack(sp);
-    }
 
     /* The ptrace link registry: one MAP_SHARED region that every guest process
      * must inherit, so it has to exist before the guest can fork — and before

@@ -24,14 +24,16 @@ else
     # has, and leave their mark there if they ever get through. Over both
     # of the resolver's routes: the optimistic one (one open of the path's
     # directory, which the pin then takes; dispatch.c) and the component
-    # walk (ARM64EMU_PATHFAST_OFF).
+    # walk (ARM64EMU_PATHFAST_OFF), both named from the held rootfs
+    # (held.h); and over the first with every path named whole
+    # (ARM64EMU_ROOTFD_OFF).
     if guest_cc "$M26D/pathrace" tests/arm64emu/chroot/native/guests/pathrace.c -pthread; then
-        for _pf in fast walk; do
-            if [ "$_pf" = walk ]; then
-                export ARM64EMU_PATHFAST_OFF=1
-            else
-                unset ARM64EMU_PATHFAST_OFF
-            fi
+        for _pf in fast walk whole; do
+            unset ARM64EMU_PATHFAST_OFF ARM64EMU_ROOTFD_OFF
+            case $_pf in
+            walk) export ARM64EMU_PATHFAST_OFF=1 ;;
+            whole) export ARM64EMU_ROOTFD_OFF=1 ;;
+            esac
             R=$(mktemp -d); H=$(mktemp -d)
             # The host side must be a place the guest has no name for: where a bind
             # contains the scratch space (Termux's $TMPDIR is inside the bound
@@ -61,7 +63,7 @@ else
                 "$(wc -c < "$H/big" | tr -d ' ')"
             rm -rf "$R" "$H"
         done
-        unset ARM64EMU_PATHFAST_OFF
+        unset ARM64EMU_PATHFAST_OFF ARM64EMU_ROOTFD_OFF
     else
         skip "pinned-resolution race leg: could not build tests/arm64emu/chroot/native/guests/pathrace.c with -pthread"
     fi
@@ -106,15 +108,15 @@ else
     # O_NOFOLLOW, the leaf a trailing slash takes, a create, O_PATH, a
     # guest's dirfd, openat2.
     if guest_cc "$M26D/pinfdnum" tests/arm64emu/chroot/native/guests/pinfdnum.c; then
-        for _pf in fast walk; do
+        for _pf in fast walk whole; do
             R=$(mktemp -d); mkdir -p "$R/bin" "$R/w/d"
             cp "$M26D/pinfdnum" "$R/bin/pinfdnum"
             printf 'f\n' > "$R/w/f"
-            if [ "$_pf" = walk ]; then
-                out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/pinfdnum /w 2>&1)
-            else
-                out=$(m26run "$R" /bin/pinfdnum /w 2>&1)
-            fi
+            case $_pf in
+            walk) out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/pinfdnum /w 2>&1) ;;
+            whole) out=$(ARM64EMU_ROOTFD_OFF=1 m26run "$R" /bin/pinfdnum /w 2>&1) ;;
+            *) out=$(m26run "$R" /bin/pinfdnum /w 2>&1) ;;
+            esac
             check "m26 ($_pf) an open gets the lowest free number, on every route the pin takes" \
                 "stdin_reopen=ok
 hole_cloexec=ok
@@ -138,15 +140,16 @@ openat2=ok" "$out"
     # opened, opened O_NOFOLLOW and readlink-ed, absolute, against a dirfd and
     # against the cwd: the same answers by the route, by the walk alone, and
     # with ARM64EMU_PATHFAST_VERIFY resolving each both ways and dying where
-    # they differ.
+    # they differ; and the same again named whole (ARM64EMU_ROOTFD_OFF).
     if guest_cc "$M26D/pathfast" tests/arm64emu/chroot/native/guests/pathfast.c; then
-        for _pf in fast walk verify; do
+        for _pf in fast walk verify whole; do
             R=$(mktemp -d); mkdir -p "$R/bin" "$R/w"
             cp "$M26D/pathfast" "$R/bin/pathfast"
             case $_pf in
             fast) m26run "$R" /bin/pathfast /w >"$M26D/pf.$_pf" 2>&1 ;;
             walk) ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/pathfast /w >"$M26D/pf.$_pf" 2>&1 ;;
             verify) ARM64EMU_PATHFAST_VERIFY=1 m26run "$R" /bin/pathfast /w >"$M26D/pf.$_pf" 2>&1 ;;
+            whole) ARM64EMU_ROOTFD_OFF=1 m26run "$R" /bin/pathfast /w >"$M26D/pf.$_pf" 2>&1 ;;
             esac
             echo "rc=$?" >>"$M26D/pf.$_pf"
             rm -rf "$R"
@@ -157,8 +160,81 @@ openat2=ok" "$out"
             "$(cat "$M26D/pf.walk")" "$(cat "$M26D/pf.fast")"
         check "m26 ...and as the two do side by side (ARM64EMU_PATHFAST_VERIFY)" \
             "$(cat "$M26D/pf.walk")" "$(cat "$M26D/pf.verify")"
+        check "m26 ...and as they do named whole (ARM64EMU_ROOTFD_OFF)" \
+            "$(cat "$M26D/pf.walk")" "$(cat "$M26D/pf.whole")"
     else
         skip "optimistic-route leg: could not build tests/arm64emu/chroot/native/guests/pathfast.c"
+    fi
+
+    # The rootfs is held at a fixed number for the session (held.h), which
+    # the guest does not have: the descriptor calls on it, a relative name
+    # against it, fchdir, and /proc's account of its own table, a task's, a
+    # child's and an exec'd program's all say so -- until it dup3s one of its
+    # own onto the number, which it then has, with two threads resolving
+    # paths across the moment. The number is the one ARM64EMU_NATIVE_DEBUG
+    # reports. Over both routes, and named whole (ARM64EMU_ROOTFD_OFF), where
+    # nothing is at the number and F_DUPFD from it returns it. A host without
+    # close_range (a kernel before 5.9, a filter that refuses it, chroot
+    # mode's emulator) has the guest close the range one by one instead.
+    if guest_cc "$M26D/heldfd" tests/arm64emu/chroot/native/guests/heldfd.c -pthread; then
+        R=$(mktemp -d); mkdir -p "$R/bin" "$R/w/x"
+        cp "$M26D/heldfd" "$R/bin/heldfd"
+        printf 'held\n' > "$R/w/f"
+        hn=$(ARM64EMU_NATIVE_DEBUG=1 m26run "$R" /bin/heldfd 2>&1 |
+            sed -n 's/.*rootfs held at fd \([0-9]*\).*/\1/p' | head -n 1)
+        if [ -z "$hn" ]; then
+            check "m26 the rootfs is held at a number" held none
+        else
+            cr=$(m26run "$R" /bin/heldfd "$hn" /w cr 2>&1)
+            if [ "$cr" = nosys ]; then cro=nosys; else cro=ok; fi
+            for _pf in fast walk whole; do
+                case $_pf in
+                walk) out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/heldfd "$hn" /w 2>&1) ;;
+                whole) out=$(ARM64EMU_ROOTFD_OFF=1 m26run "$R" /bin/heldfd "$hn" /w 2>&1) ;;
+                *) out=$(m26run "$R" /bin/heldfd "$hn" /w 2>&1) ;;
+                esac
+                if [ "$_pf" = whole ]; then hv=kernel; else hv=held; fi
+                check "m26 ($_pf) the held rootfs is a descriptor the guest does not have, until it takes the number" \
+                    "close=EBADF
+dup=EBADF
+fcntl=EBADF
+dup3_from=EBADF
+dup3_from_made=no
+dup3_same=EINVAL
+dup3_badflags=EINVAL
+openat_rel=EBADF
+openat_abs=ok
+fstatat_empty=EBADF
+fchdir=EBADF
+proc_fd_link=ENOENT
+proc_fdinfo=ENOENT
+dev_fd=ENOENT
+list_fd=absent
+list_fdinfo=absent
+list_task_fd=absent
+close_range=$cro
+after_range_open=ok
+dupfd_n=$hv
+child=$hv
+child_list=absent
+child_link=ENOENT
+exec_close=EBADF
+exec_dupfd_n=$hv
+exec_path=ok
+giveup=ok
+race=ok
+after_fcntl=ok
+after_link=ok
+after_list=present
+after_path=ok
+child_after=ok
+after_close=ok
+after_dupfd_n=kernel" "$out"
+            done
+        fi
+        rm -rf "$R"
+    else
+        skip "held rootfs leg: could not build tests/arm64emu/chroot/native/guests/heldfd.c with -pthread"
     fi
 fi
 rm -rf "$M26D"

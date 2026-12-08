@@ -9,6 +9,7 @@
  * /proc/self readlink fixups, and the link2symlink fallback (--link2symlink).
  */
 #include "cng/execmap.h"
+#include "cng/held.h"
 #include "cng/l2s.h"
 #include "cng/loader.h"
 #include "cng/monitor.h"
@@ -995,6 +996,31 @@ static int proc_pid_visible(const char *canon) {
     return pid < 0 ? 0 : cng_procreg_has((int)pid);
 }
 
+/* Is `canon` "/proc/<pid|self|thread-self>/fd/<n>" or ".../fdinfo/<n>" (a
+ * task's too), with <n> a descriptor held for that process (held.h)? Then it
+ * is an entry that is not there, and so is anything below it: the walk names
+ * it under /proc/0, which never exists (the hidden-process view's spelling,
+ * path.c). The fd and fdinfo directories are the process's table, which its
+ * threads share. */
+static int proc_fd_held(const char *canon) {
+    size_t pl = proc_pid_prefix(canon, 0);
+    if (!pl)
+        return 0;
+    const char *q = canon + pl;
+    if (strncmp(q, "fd/", 3) == 0)
+        q += 3;
+    else if (strncmp(q, "fdinfo/", 7) == 0)
+        q += 7;
+    else
+        return 0;
+    long fd = parse_int_run(&q);
+    if (fd < 0 || (*q && *q != '/'))
+        return 0;
+    const char *pp = canon + 6;
+    long pid = *pp >= '0' && *pp <= '9' ? parse_int_run(&pp) : sys_getpid();
+    return pid > 0 && cng_held_of((int)pid) == fd;
+}
+
 /* Is `canon` exactly "/proc/<pid|self|thread-self>/fd" — the directory the fd
  * links live in, rather than one of them? proc_magic classifies it with them,
  * since the kernel takes that path to the host's own fd table either way, but
@@ -1423,19 +1449,27 @@ static int under_zone(const char *canon, const char *z, size_t zl) {
  * itself; otherwise opened plainly and its /proc/self/fd link read back,
  * which spells it as the kernel does only if nothing on the way was a link
  * (the prefixes being stored in the kernel's spelling, canon_host_root).
- * The descriptor, or -1 for the walk to answer. */
+ * Named from the held rootfs where it is under it (held.h), so that the
+ * kernel walks the guest's components alone. The descriptor, or -1 for the
+ * walk to answer. */
 static long open_linkless(const char *dir, size_t dl) {
+    const char *rel;
+    int h = cng_held_at(dir, &rel);
+    int at = h >= 0 ? h : CNG_AT_FDCWD;
+    long fd = -ENOSYS;
     if (!g_no_openat2 && !cng_blocked[__NR_openat2]) {
-        struct cng_open_how h = {CNG_O_PATH | CNG_O_DIRECTORY | CNG_O_CLOEXEC,
-                                 0, CNG_RESOLVE_NO_SYMLINKS};
-        long fd = CNG_SYS(__NR_openat2, CNG_AT_FDCWD, (long)dir, (long)&h,
-                          sizeof h, 0, 0);
-        if (fd != -ENOSYS)
-            return fd >= 0 ? fd : -1;
-        g_no_openat2 = 1;
+        struct cng_open_how how = {CNG_O_PATH | CNG_O_DIRECTORY | CNG_O_CLOEXEC,
+                                   0, CNG_RESOLVE_NO_SYMLINKS};
+        fd = CNG_SYS(__NR_openat2, at, (long)rel, (long)&how, sizeof how, 0, 0);
+        if (fd == -ENOSYS)
+            g_no_openat2 = 1;
     }
-    long fd = sys_openat(CNG_AT_FDCWD, dir,
-                         CNG_O_PATH | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
+    if (fd != -ENOSYS) {
+        cng_held_put(h);
+        return fd >= 0 ? fd : -1;
+    }
+    fd = sys_openat(at, rel, CNG_O_PATH | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
+    cng_held_put(h);
     if (fd < 0)
         return -1;
     char lk[40], real[CNG_PATH_MAX];
@@ -1638,6 +1672,15 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
          * name the view cannot express (see dev_magic). */
         if (dev_magic(canon, sizeof canon) < 0)
             return -ENAMETOOLONG;
+        /* A descriptor held for the process is not in its table. An error
+         * here would be taken back to the lexical translation, which names
+         * the entry; this is the kernel's ENOENT instead. */
+        if (proc_fd_held(canon)) {
+            size_t n = cng_strlcpy(out, "/proc/0", outsz);
+            if (n >= outsz || cng_strlcpy(out + n, p, outsz - n) >= outsz - n)
+                return -ENAMETOOLONG;
+            return 0;
+        }
         /* ...and exe, cwd and root not followed are the kernel's symlinks to
          * describe or refuse, as an fd link is below: lstat of /proc/self/exe
          * described the program's file, and an unlink of it removed that. */
@@ -1761,7 +1804,11 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
         char host[CNG_PATH_MAX], link[CNG_PATH_MAX];
         if (cng_fs_translate(cng_g_fs, canon, host, sizeof host) != 0)
             continue;
-        long n = sys_readlinkat(CNG_AT_FDCWD, host, link, sizeof link - 1);
+        const char *rel;
+        int h = cng_held_at(host, &rel);
+        long n = sys_readlinkat(h >= 0 ? h : CNG_AT_FDCWD, rel, link,
+                                sizeof link - 1);
+        cng_held_put(h);
         if (n <= 0)
             continue; /* not a symlink, or missing */
         link[n] = '\0';
@@ -3022,6 +3069,33 @@ static int dents_have_pid(const char *buf, long n) {
     return 0;
 }
 
+/* The descriptor a listing of the host directory `h` leaves out: the one held
+ * for the process (held.h) when `h` is that process's fd or fdinfo directory,
+ * a task's included, as the kernel spells them -- "/proc/<pid>/fd"; -1 for
+ * none. */
+static long fd_dir_held(const char *h) {
+    if (strncmp(h, "/proc/", 6) != 0)
+        return -1;
+    const char *q = h + 6;
+    long pid = parse_int_run(&q);
+    if (pid <= 0 || *q++ != '/')
+        return -1;
+    if (strncmp(q, "task/", 5) == 0) {
+        q += 5;
+        if (parse_int_run(&q) < 0 || *q++ != '/')
+            return -1;
+    }
+    if (strcmp(q, "fd") != 0 && strcmp(q, "fdinfo") != 0)
+        return -1;
+    return cng_held_of((int)pid);
+}
+
+/* Is `nm` the decimal spelling of `fd`? */
+static int name_is_fd(const char *nm, long fd) {
+    const char *p = nm;
+    return parse_int_run(&p) == fd && !*p;
+}
+
 /* A /proc entry the guest may see: anything not all-digits (self, sys, net,
  * version, ...), plus the guest processes' own pids. */
 static int proc_name_visible(const char *nm) {
@@ -3052,7 +3126,8 @@ static int fd_is_rootfs_root(long fd) {
 }
 
 /* getdents64: hide the l2s machinery from directory listings — backing
- * data/marker names anywhere, and the ".l2s" store dir in the rootfs root — and
+ * data/marker names anywhere, and the ".l2s" store dir in the rootfs root —
+ * and a process's held rootfs from its /proc/<pid>/fd and fdinfo (held.h), and
  * make the links themselves read as what stat() says they are: the kernel's
  * record for an emulated hardlink is the symlink's (DT_LNK, its own inode),
  * and a guest taking d_type/d_ino on trust — GNU ls -F and --color, find -type
@@ -3141,7 +3216,19 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
     int at_proc = a1 && !cng_g_no_proc &&
                   (first ? named && strcmp(hdir, "/proc") == 0
                          : fd_is_host_proc(a0));
-    int bounce = a1 && (inject || cng_g_l2s || at_proc);
+    /* A process's descriptor table, /proc/<pid>/fd or fdinfo, leaves out
+     * the one held for it (held.h). Asked in a session that holds one: on a
+     * later read of a stream it costs the readlink the first one made. */
+    long fdhide = -1;
+    if (a1 && cng_g_held_num >= 0) {
+        char fh[CNG_PATH_MAX];
+        const char *dh = first ? (named ? hdir : 0)
+                         : dirfd_host((int)a0, fh, sizeof fh) == 0 ? fh
+                                                                   : 0;
+        if (dh)
+            fdhide = fd_dir_held(dh);
+    }
+    int bounce = a1 && (inject || cng_g_l2s || at_proc || fdhide >= 0);
     char bnc[DENTS_BOUNCE];
     /* The count as the kernel takes it, an unsigned int: the register's top
      * half is not part of it, and with the kernel writing into a buffer of
@@ -3209,7 +3296,7 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
      * above). A batch of it with no numeric name has nothing to drop. */
     if (at_proc && !dents_have_pid(kb, n))
         at_proc = 0;
-    if (!cng_g_l2s && !at_proc)
+    if (!cng_g_l2s && !at_proc && fdhide < 0)
         return dents_out(a0, a1, bnc, pre + n, pos);
     int at_root = cng_g_l2s && fd_is_rootfs_root(a0);
     for (;;) {
@@ -3225,7 +3312,8 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
             const char *nm = kb + o + 19;
             int hide = (cng_g_l2s && (l2s_hidden(nm) ||
                                       (at_root && !strcmp(nm, ".l2s")))) ||
-                       (at_proc && !proc_name_visible(nm));
+                       (at_proc && !proc_name_visible(nm)) ||
+                       (fdhide >= 0 && name_is_fd(nm, fdhide));
             if (!hide) {
                 /* An emulated hardlink's record is rewritten to the data
                  * file's inode and type. Asked only of a record that can be a
@@ -4601,8 +4689,10 @@ void cng_clone_convert(struct cng_uregs *ur) {
     long ret = plain ? cng_host_fork()
                      : cng_syscall6(flags, 0, (long)ur->x[2], (long)ur->x[3],
                                     (long)ur->x[4], (long)ur->x[5], __NR_clone);
-    if (ret == 0)
+    if (ret == 0) {
         cng_sig_fork_child(ftid); /* before anything looks a slot up */
+        cng_held_fork_child();
+    }
     if (plain) {
         u32 id;
         if (ret == 0) {
@@ -4719,6 +4809,24 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     if ((pa.p1 && !pa.p1[0] && !empty_path_ok(nr, a0, a2, a3, a4)) ||
         (pa.p2 && !pa.p2[0]))
         return -ENOENT;
+
+    /* The held rootfs (held.h) as the directory of a relative name, or the
+     * subject of an empty one, is a descriptor the guest does not have: the
+     * call goes on with -1 there, which every check below and the kernel
+     * answer EBADF for, each in its own order. (Its dirfd is the argument
+     * before its path in every call that has one.) An absolute name ignores
+     * the dirfd, as the kernel does. */
+    if (cng_g_held_num >= 0) {
+        long *arg[6] = {&a0, &a1, &a2, &a3, &a4, &a5};
+        if (pa.p1 && pa.i1 > 0 && pa.p1[0] != '/' && cng_held_is(pa.d1)) {
+            pa.d1 = -1;
+            *arg[pa.i1 - 1] = -1;
+        }
+        if (pa.p2 && pa.i2 > 0 && pa.p2[0] != '/' && cng_held_is(pa.d2)) {
+            pa.d2 = -1;
+            *arg[pa.i2 - 1] = -1;
+        }
+    }
 
     /* -l: paths naming the l2s machinery (backing data/marker names anywhere,
      * the "/.l2s" store dir) do not exist as far as the guest is concerned.
@@ -5554,6 +5662,27 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
 
     case __NR_getdents64:
         return do_getdents64(a0, a1, a2, a3, a4, a5);
+
+    /* The held rootfs's number (held.h), which the filter traps these on: a
+     * descriptor the guest does not have, until it takes the number. A call
+     * on the number that this process no longer holds is the guest's own
+     * and goes as it stands; one that does not touch it came from a tracee's
+     * trap-everything filter, or was refused by the host's (the default
+     * case's two readings). */
+    case __NR_close:
+    case __NR_dup:
+    case __NR_dup3:
+    case __NR_fcntl:
+    case __NR_close_range: {
+        long r;
+        int k = cng_held_call(nr, a0, a1, a2, &r);
+        if (k > 0)
+            return r;
+        if (k == 0 || cng_pt_traceall())
+            return reissue(a0, a1, a2, a3, a4, a5, nr);
+        cng_note_blocked((int)nr);
+        return -ENOSYS;
+    }
 
     /* A guest's clone never arrives here: both tiers hand it to
      * cng_clone_convert with their register frame first, because the child's
@@ -6664,6 +6793,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * virtual cwd where it was, so "self/status" then resolved under it. */
     case __NR_fchdir: {
         char hc[CNG_PATH_MAX], gc[CNG_PATH_MAX];
+        if (cng_held_is(a0))
+            return -EBADF; /* not open, to the guest (held.h) */
         if (dirfd_host((int)a0, hc, sizeof hc) == 0 &&
             host_dir_guest(hc, gc, sizeof gc) != 0 && fd_is_dir(a0))
             return -EACCES;

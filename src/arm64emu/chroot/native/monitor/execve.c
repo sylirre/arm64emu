@@ -31,6 +31,7 @@
  */
 #include "cng/broker.h" /* cng_broker_env: the monitor calls no getenv */
 #include "cng/execmap.h"
+#include "cng/held.h"
 #include "cng/l2s.h"
 #include "cng/loader.h"
 #include "cng/monitor.h"
@@ -125,6 +126,8 @@ static void cloexec_scan(void) {
         }
     }
     for (unsigned long fd = 0; fd < hi; fd++) {
+        if (cng_held_is((long)fd))
+            continue;
         long fl = CNG_SYS(__NR_fcntl, fd, 1 /*F_GETFD*/, 0, 0, 0, 0);
         if (fl >= 0 && (fl & 1 /*FD_CLOEXEC*/))
             sys_close((int)fd);
@@ -134,7 +137,9 @@ static void cloexec_scan(void) {
 void cng_close_cloexec(void) {
     /* What the resolver kept for a pin is ours and close-on-exec, and goes
      * with the rest: emptied first, so no slot is left naming a number the
-     * new program's first descriptor will have. */
+     * new program's first descriptor will have. The held rootfs (held.h) is
+     * ours and close-on-exec as well, and stays: the program after the exec
+     * is the same session's, the number the same in its filter. */
     cng_stash_drop_all();
     long dfd = sys_openat(CNG_AT_FDCWD, "/proc/self/fd",
                           CNG_O_RDONLY | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
@@ -163,7 +168,7 @@ void cng_close_cloexec(void) {
                 }
                 fd = fd * 10 + (*c - '0');
             }
-            if (!ok || fd == (int)dfd)
+            if (!ok || fd == (int)dfd || cng_held_is(fd))
                 continue;
             long fl = CNG_SYS(__NR_fcntl, fd, 1 /*F_GETFD*/, 0, 0, 0, 0);
             if (fl >= 0 && (fl & 1 /*FD_CLOEXEC*/))

@@ -198,7 +198,8 @@ static void help(void) {
                         "from the host's root, instead of from a descriptor of "
                         "the rootfs held for the session (the tier a host with "
                         "no descriptor to spare is served by). Same answers; "
-                        "every lookup walks the rootfs's own host path again."},
+                        "every lookup walks the rootfs's own host path again. "
+                        "Both tiers."},
         {"ARM64EMU_PROCSYNTH_FORCE_FAIL", "Make the synthesized /proc views find no "
                         "anonymous backing (the tier a host with neither "
                         "memfd_create nor a writable directory is served by): "

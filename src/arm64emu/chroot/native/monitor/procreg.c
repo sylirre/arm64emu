@@ -4,6 +4,7 @@
  * no allocator, no locks — a CAS-claimed slot per process and a seqlock around
  * the payload. */
 #include "cng/broker.h"
+#include "cng/held.h"
 #include "cng/monitor.h"
 #include "cng/ownmap.h"
 #include "cng/procreg.h"
@@ -13,6 +14,8 @@
 
 struct proc_ent {
     u32 seq;   /* seqlock: odd = write in progress */
+    u32 held1; /* the number its rootfs is held at + 1, 0 for none (held.h);
+                * in what was padding, so the layout is the size it was */
     u64 start; /* /proc/<pid>/stat starttime: the pid-reuse guard */
     u32 cmd_len, env_len, auxv_len;
     u16 exe_len, cwd_len;
@@ -636,6 +639,7 @@ void cng_procreg_publish(char **argv, char **envp, const void *auxv,
             return;
     }
     e->start = start;
+    __atomic_store_n(&e->held1, cng_held_published(), __ATOMIC_RELAXED);
     e->cmd_len = join_vec(e->cmd, CNG_PROCREG_CMDLINE, argv);
     e->env_len = join_vec(e->env, CNG_PROCREG_ENVIRON, envp);
     e->auxv_len = auxv_len;
@@ -687,6 +691,14 @@ static void fork_copy(int forker, int child) {
         return;
     }
     e->start = start;
+    /* The held rootfs as the forker has it: the child's memory, and its
+     * descriptor table, are copies of the forker's. */
+    int fi = slot_of(forker);
+    __atomic_store_n(&e->held1,
+                     fi >= 0 ? __atomic_load_n(&g_tab->ent[fi].held1,
+                                               __ATOMIC_RELAXED)
+                             : 0,
+                     __ATOMIC_RELAXED);
     e->cmd_len = snap.cmd_len;
     e->env_len = snap.env_len;
     e->auxv_len = snap.auxv_len;
@@ -816,6 +828,34 @@ void cng_procreg_set_ids(void) {
     /* Read into the slot under its lock, as publish() does: syscall-free. */
     e->ngroups = ids_live(&e->ids, e->groups);
     seq_release(e, s);
+}
+
+void cng_procreg_set_held(unsigned held1) {
+    if (!g_tab)
+        return;
+    int slot = slot_of((int)sys_getpid());
+    if (slot < 0)
+        return;
+    /* One word, read without the lock (cng_procreg_held): stored as one. */
+    __atomic_store_n(&g_tab->ent[slot].held1, held1, __ATOMIC_RELEASE);
+}
+
+int cng_procreg_held(int pid) {
+    int i = pid > 0 ? slot_of(pid) : -1;
+    if (i < 0)
+        return -1;
+    struct proc_ent *e = &g_tab->ent[i];
+    u32 h = __atomic_load_n(&e->held1, __ATOMIC_ACQUIRE);
+    if (!h)
+        return -1;
+    /* The pid-reuse guard, as cng_procreg_has applies it: asked only when
+     * there is a number to hide, so a listing of a process holding none
+     * costs no /proc read. */
+    u64 start = __atomic_load_n(&e->start, __ATOMIC_ACQUIRE);
+    if (!start || start != cng_proc_starttime(pid, 0) ||
+        __atomic_load_n(&g_tab->pid[i], __ATOMIC_RELAXED) != pid)
+        return -1;
+    return (int)h - 1;
 }
 
 void cng_procreg_claim(unsigned uid, unsigned gid) {

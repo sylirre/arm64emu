@@ -3,6 +3,7 @@
 /* A host path, pinned for one syscall: see include/cng/pin.h. Freestanding,
  * raw syscalls only — this runs inside the SIGSYS handler. */
 #include "cng/pin.h"
+#include "cng/held.h"
 #include "cng/monitor.h"
 #include "cng/path.h"
 #include "cng/rt.h"
@@ -55,6 +56,18 @@ static int host_under(const char *host, const char *pfx, size_t len) {
  * identity rootfs, whose prefix is the host root itself). Those are the
  * directories the host controls and the guest cannot rename or replace, so
  * a walk that has to verify a directory by descriptor starts from one. */
+static size_t prefix_of(const char *h, char *out, size_t sz);
+
+/* `path` (a directory) opened O_PATH -- named from the held rootfs where it
+ * is under it (held.h), so that the kernel walks only what lies below. */
+static long open_dir(const char *path, int flags) {
+    const char *rel;
+    int h = cng_held_at(path, &rel);
+    long fd = sys_openat(h >= 0 ? h : CNG_AT_FDCWD, rel, flags, 0);
+    cng_held_put(h);
+    return fd;
+}
+
 static size_t prefix_of(const char *h, char *out, size_t sz) {
     size_t best = 0;
     out[0] = '\0';
@@ -100,7 +113,7 @@ static size_t prefix_of(const char *h, char *out, size_t sz) {
 static long walk_dir(const char *dir) {
     char pfx[CNG_PATH_MAX];
     size_t pl = prefix_of(dir, pfx, sizeof pfx);
-    long cur = sys_openat(CNG_AT_FDCWD, pl ? pfx : "/", PIN_DIR_FLAGS, 0);
+    long cur = open_dir(pl ? pfx : "/", PIN_DIR_FLAGS);
     if (cur < 0)
         return cur;
     const char *rest = dir + pl;
@@ -197,7 +210,7 @@ long cng_pin_at(int dirfd, const char *path, struct cng_pin *p) {
      * link (the prefixes are stored as the kernel spells them, and below them
      * the walk's form is symlink-free); one that does not is asked of the
      * descriptor walk, which decides by inodes and not by names. */
-    fd = sys_openat(CNG_AT_FDCWD, dir, PIN_DIR_FLAGS, 0);
+    fd = open_dir(dir, PIN_DIR_FLAGS);
     if (fd < 0)
         return fd; /* ENOENT, ENOTDIR, EACCES, ELOOP: the directory's own */
     char lk[32], real[CNG_PATH_MAX];
@@ -465,7 +478,7 @@ int cng_pin_dac_find(int dirfd, const char *host,
             return -1;
         char pfx[CNG_PATH_MAX];
         size_t pl = prefix_of(host, pfx, sizeof pfx);
-        cur = sys_openat(CNG_AT_FDCWD, pl ? pfx : "/", PIN_DIR_FLAGS, 0);
+        cur = open_dir(pl ? pfx : "/", PIN_DIR_FLAGS);
         rest = host + pl;
     } else {
         /* The caller's own descriptor, which is where the kernel starts:
