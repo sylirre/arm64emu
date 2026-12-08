@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 
@@ -1474,6 +1475,125 @@ unsigned path_host_root(struct Machine *m, const char *canon) {
     return (unsigned)rl;
 }
 
+/* ---- the rootfs, held ----------------------------------------------------
+ *
+ * Every host path under the rootfs used to be named to the host whole --
+ * the pin's openat2(AT_FDCWD, "<rootfs>/<rest>"), the walk's readlink of
+ * each component -- so every guest path made the host walk the rootfs's own
+ * prefix again first: nine components on a dev box's build tree, ten under
+ * Termux, before anything of the guest's. On a local disk that is 0.8 us a
+ * call. Elsewhere it is most of the cost: a non-root user in a container
+ * whose root is FUSE (Docker's fuse-overlayfs) pays a GETATTR round trip for
+ * the search check of every component, 16 us a call where the rest alone
+ * costs 1.3, and Android an SELinux check per component.
+ *
+ * A kernel's chroot holds its root as a dentry and never walks the path to
+ * it again; this holds it as an O_PATH descriptor (path_rootfd_init), and a
+ * host path under the rootfs is named to the host as that descriptor and
+ * the rest (held_rest, and pin_walk's openat2 with RESOLVE_BENEATH), the
+ * guest root itself as "." from it (pin_root). The rest of a canonical path
+ * has no "..", and the prefix is the one realpath gave at startup, so the
+ * answers are the ones the whole path gave -- and a rootfs whose host path
+ * stops being searchable keeps working, as a chroot(2)'d process does
+ * (fixtures/rootgate.c).
+ *
+ * It is the one descriptor the emulator keeps from startup to the end (a
+ * bound socket's long spelling keeps its directory for the binding's life,
+ * sys_net.c, sun_note), and guest fd == host fd, so it sits in the guest's
+ * table and is kept out of the guest's way:
+ *
+ *   - Where it sits: at the guest's descriptor limit, where a guest can
+ *     never hold a number (fd_nofile_cap, sys.h), and a guest that raises
+ *     its limit moves it above the new one (path_rootfd_limit) -- up to
+ *     ROOTFD_TOP. Past that it stays at ROOTFD_FLOOR, a number the guest
+ *     can reach: the kernel's descriptor table grows to the highest number
+ *     open, and fork copies the table, so a descriptor at a limit of 2^20
+ *     would cost every fork 8 MB. A guest whose table fills up to it is
+ *     owed its number next, which the host cannot give: every descriptor
+ *     handed to the guest passes through rootfd_owed (sys.h,
+ *     fd_within_limit), and one that landed above it takes its number while
+ *     it moves above.
+ *
+ *   - Not the guest's: to a guest that names it, it is a descriptor that is
+ *     not open. Every call that takes it as a descriptor answers EBADF
+ *     (syscall.c, names_rootfd; SCM_RIGHTS, sys_net.c; another process's,
+ *     pidfd_getfd), close, dup3 and fcntl where they act (sys_file.c);
+ *     /proc/<pid>/fd and fdinfo neither list it nor resolve it
+ *     (proc_rootfd_hidden, proc_rootfd_dirent: another process's number is
+ *     published in the registry, proctab_rootfd); execve's close-on-exec
+ *     sweep passes it by. (fixtures/heldfd.c asks them, at every number the
+ *     descriptor passes through.)
+ *
+ *   - Moved off a number the guest installs a descriptor at (dup3), off a
+ *     raised limit and out of the way of a number the guest is owed, by
+ *     rootfd_move and rootfd_owed: to the lowest free number above.
+ *     That is where containment is at stake, since a lookup that met the
+ *     guest's descriptor at our number would resolve beneath whatever
+ *     directory the guest put there, and a guest close that met ours would
+ *     take it away. So the number is read only inside a window (fdwin,
+ *     which every lookup through it holds), the guest's close and dup3 hold
+ *     the guard (rootfd_guard) from their check of the number until the
+ *     host is done, and a move holds both exclusively: neither a lookup
+ *     nor a guest's close or dup3 ever meets the number mid-move.
+ *
+ * None is held for the rootfs "/" (no prefix to save), when there is no
+ * room for it, or under ARM64EMU_ROOTFD_OFF; then every host path is named
+ * whole, as it was, which is also what a --bind source outside the rootfs
+ * and the /dev and /proc zones always are. */
+static int g_rootfd = -1;   /* the rootfs, O_PATH; -1 for none. Read in a window */
+static size_t g_rootlen;    /* strlen(m->rootfs), once one is held */
+
+/* The held rootfs, when `host` is under it and the trusted root it is pinned
+ * from (host_trusted_root) is the rootfs itself; -1 otherwise. In a window. */
+static int held_root(const struct Machine *m, const char *host, size_t rootlen) {
+    int fd = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+    size_t rl = g_rootlen;
+    if (fd < 0 || !rl || rootlen != rl || strncmp(host, m->rootfs, rl) ||
+        (host[rl] != '/' && host[rl] != 0))
+        return -1;
+    return fd;
+}
+
+/* `host` below the rootfs, as the rest to name from the held descriptor --
+ * "." for the rootfs itself -- or NULL when it is not under the rootfs or
+ * none was ever held. */
+static const char *held_rest(const struct Machine *m, const char *host) {
+    size_t rl = g_rootlen;
+    if (!rl || strncmp(host, m->rootfs, rl) || (host[rl] != '/' && host[rl] != 0))
+        return NULL;
+    const char *rest = host + rl;
+    while (*rest == '/') rest++;
+    return *rest ? rest : ".";
+}
+
+/* readlink(2) and stat(2) of a host path, from the held rootfs where it is
+ * under it. The window is what keeps the number ours while the host uses it
+ * (rootfd_move). */
+static ssize_t host_readlink(const struct Machine *m, const char *host,
+                             char *buf, size_t n) {
+    const char *rest = held_rest(m, host);
+    if (!rest) return readlink(host, buf, n);
+    fdwin_enter();
+    int rfd = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+    ssize_t r = rfd >= 0 ? readlinkat(rfd, rest, buf, n) : readlink(host, buf, n);
+    int e = errno;
+    fdwin_leave();
+    errno = e;
+    return r;
+}
+
+static int host_stat(const struct Machine *m, const char *host, struct stat *st) {
+    const char *rest = held_rest(m, host);
+    if (!rest) return stat(host, st);
+    fdwin_enter();
+    int rfd = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+    int r = rfd >= 0 ? fstatat(rfd, rest, st, 0) : stat(host, st);
+    int e = errno;
+    fdwin_leave();
+    errno = e;
+    return r;
+}
+
 /* ---- symlink-safe pinning ------------------------------------------------
  *
  * path_resolve hands back a host path *string*, and the syscall that follows
@@ -1547,23 +1667,69 @@ static int pin_walk_at2(int rootfd, const char *rest) {
     return -1;
 }
 
+/* The per-component tier: `rest` (relative, not empty) from `dfd`, one
+ * O_NOFOLLOW component at a time. `dfd` is closed as the walk leaves it only
+ * when `owned` -- the held rootfs is not. *lowfd takes the walk's first
+ * allocation unless the caller made one before it. */
+static int pin_walk_loop(int dfd, int owned, const char *p, int *lowfd) {
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        char comp[PATH_MAX];
+        size_t cl = (size_t)(e - p);
+        if (cl >= sizeof comp) { if (owned) close(dfd); return -ENAMETOOLONG; }
+        memcpy(comp, p, cl);
+        comp[cl] = 0;
+        int nfd = openat(dfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int err = errno;
+        if (nfd >= 0 && *lowfd < 0) *lowfd = nfd;
+        if (owned) close(dfd);
+        if (nfd < 0) return -err;
+        dfd = nfd;
+        owned = 1;
+        p = e;
+    }
+    return owned ? dfd : -EINVAL;   /* nothing walked: never hand the held one out */
+}
+
 /* Open the directory `host` names, whose first `rootlen` bytes are trusted (see
- * host_trusted_root): the trusted part by name, everything below it without
- * following a single symlink, so nothing the guest could have rewritten is
- * traversed. Returns the fd or -errno -- the errno the syscall would have
- * reported for that path anyway (ENOENT, ENOTDIR, EACCES), plus ELOOP for a
- * component that turned into a symlink after the walk. */
-static int pin_walk(const char *host, size_t rootlen, int *lowfd) {
+ * host_trusted_root): the trusted part by name -- or, the rootfs, by the held
+ * descriptor -- everything below it without following a single symlink, so
+ * nothing the guest could have rewritten is traversed. Returns the fd or
+ * -errno -- the errno the syscall would have reported for that path anyway
+ * (ENOENT, ENOTDIR, EACCES), plus ELOOP for a component that turned into a
+ * symlink after the walk. Called in a window, which keeps the held number
+ * ours meanwhile. */
+static int pin_walk(const struct Machine *m, const char *host, size_t rootlen,
+                    int *lowfd) {
     char root[PATH_MAX];
     size_t hl = strlen(host);
     *lowfd = -1;
     if (!rootlen || rootlen > hl || rootlen >= sizeof root) return -EINVAL;
+
+    /* Under the held rootfs: nothing of the prefix is named at all. The rest
+     * is relative and canonical, and RESOLVE_BENEATH keeps it so; an ELOOP is
+     * a symlink below the rootfs, which is to say the race, with nothing in
+     * the prefix to be ambiguous about. */
+    int rfd = held_root(m, host, rootlen);
+    if (rfd >= 0) {
+        const char *rest = host + rootlen;
+        while (*rest == '/') rest++;
+        int nfd = *rest ? pin_walk_at2(rfd, rest)
+                        : openat(rfd, ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (nfd >= 0) { *lowfd = nfd; return nfd; }
+        if (!*rest || errno != ENOSYS) return -errno;
+        return pin_walk_loop(rfd, 0, rest, lowfd);
+    }
+
     if (rootlen == hl) {                           /* the trusted root itself */
         memcpy(root, host, rootlen);
         root[rootlen] = 0;
-        int rfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
-        if (rfd >= 0) *lowfd = rfd;
-        return rfd < 0 ? -errno : rfd;
+        int tfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (tfd >= 0) *lowfd = tfd;
+        return tfd < 0 ? -errno : tfd;
     }
 
     /* Whole path in one call, opening nothing by name at all. Legitimate for
@@ -1595,24 +1761,37 @@ static int pin_walk(const char *host, size_t rootlen, int *lowfd) {
             close(dfd);
             return nfd >= 0 ? nfd : -e;
         }
+        return pin_walk_loop(dfd, 1, rest, lowfd);
     }
-    for (const char *p = host + rootlen; *p; ) {
-        while (*p == '/') p++;
-        if (!*p) break;
-        const char *e = p;
-        while (*e && *e != '/') e++;
-        char comp[PATH_MAX];
-        size_t cl = (size_t)(e - p);
-        if (cl >= sizeof comp) { close(dfd); return -ENAMETOOLONG; }
-        memcpy(comp, p, cl);
-        comp[cl] = 0;
-        int nfd = openat(dfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        close(dfd);
-        if (nfd < 0) return -errno;
-        dfd = nfd;
-        p = e;
-    }
-    return dfd;
+}
+
+/* The guest root itself has no parent to pin, and needs none: the rootfs is
+ * host-owned. Named whole, though, it is the one lookup that would still walk
+ * the rootfs's host path, so where the rootfs is held it is "." from a
+ * descriptor of its own -- the form the unlinked cwd's pin takes too, which
+ * the host answers as it answers the guest's "/" for everything that reads
+ * it. A mutation names "." to the host, and the host's answers are the
+ * kernel's for the root: rename EBUSY, mkdir, mknod and symlink EEXIST,
+ * unlink EISDIR (rmdir's, EBUSY, sys_file.c gives before the host is asked;
+ * named whole, the rootfs was a directory like any other, and a rename of it
+ * was asked of the host). A root mapped anywhere else -- a mount over it --
+ * stays unpinned. */
+static int pin_root(struct Machine *m, PathPin *p) {
+    const char *rest = held_rest(m, p->host);
+    if (!rest || strcmp(rest, ".")) return 0;
+    fdwin_enter();
+    int rfd = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+    int fd = rfd >= 0 ? openat(rfd, ".", O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
+    int e = errno;
+    if (fd >= 0) fdheld_add(fd);
+    fdwin_leave();
+    if (fd < 0) return rfd >= 0 ? -e : 0;   /* none held: named whole, as before */
+    p->dfd = fd;
+    p->lowfd = fd;
+    strcpy(p->base, ".");
+    p->name = p->base;
+    p->pinned = 1;
+    return 0;
 }
 
 /* Pin the target `canon` (whose mapped host path is `host`) for the syscall
@@ -1639,7 +1818,7 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
      * maps into the rootfs while it does not. Anything else that cannot be
      * pinned is refused rather than named by a path the host would re-resolve. */
     const char *slash = strrchr(canon, '/');
-    if (!slash || !slash[1]) return 0;          /* the root itself: nothing to pin */
+    if (!slash || !slash[1]) return pin_root(m, p);   /* the root itself */
     if (strlen(slash + 1) + 1 > sizeof p->base) return -ENAMETOOLONG;
     /* The unlinked cwd itself ("." from inside it, path_walk): the one
      * directory whose name reaches nothing, and whose inode the host's own
@@ -1675,7 +1854,7 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
 
     fdwin_enter();   /* the walk's descriptors, and the registration of the
                       * one it keeps, in one window (machine.h) */
-    int dfd = pin_walk(parhost, rootlen, &p->lowfd);
+    int dfd = pin_walk(m, parhost, rootlen, &p->lowfd);
     if (dfd >= 0) fdheld_add(dfd);
     fdwin_leave();
     if (dfd < 0) return dfd;
@@ -1701,6 +1880,7 @@ static pthread_mutex_t  fdheld_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { int fd; s32 tid; } *fdheld;
 static int fdheld_n, fdheld_cap;
 static s32 fdheld_forker;           /* the thread inside fork(), for the child */
+static void rootfd_fork_child(void);   /* the held rootfs's guard, below */
 __thread int g_fdwin_depth;
 
 void fdwin_enter(void) {
@@ -1806,6 +1986,224 @@ void fdheld_fork_child(void) {
     fdheld_n = keep;
     pthread_mutex_init(&fdheld_lock, NULL);
     pthread_rwlock_init(&fdwin_lock, NULL);
+    rootfd_fork_child();
+}
+
+/* ---- the held rootfs: its number (the story is above held_root) ---------- */
+
+#define ROOTFD_TOP   4096   /* the highest guest limit it is moved above */
+#define ROOTFD_FLOOR 1024   /* where it sits while the guest's limit is past that */
+
+/* The guard a guest close or dup3 holds shared, a move exclusively. Not the
+ * fork barrier: a close can block (a lingering socket), and that must not
+ * hold up a fork. */
+static pthread_rwlock_t rootfd_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+static void rootfd_fork_child(void) {
+    /* A sibling's guard, or a move another thread was waiting to make, came
+     * across held by nobody. The number itself is consistent: a move holds
+     * the fork barrier while it changes it. */
+    pthread_rwlock_init(&rootfd_lock, NULL);
+}
+
+/* The guest's descriptor limit as a number: the first one it may not have. */
+static int rootfd_cap(const struct Machine *m) {
+    u64 n = __atomic_load_n(&m->rlim[G_RLIMIT_NOFILE].rlim_cur, __ATOMIC_RELAXED);
+    return n > (u64)INT_MAX ? INT_MAX : (int)n;
+}
+
+/* The lowest number the held rootfs may take for a guest limit of `cap`: the
+ * limit itself up to ROOTFD_TOP, ROOTFD_FLOOR past it; below the host's own
+ * limit either way (the host runs at its hard one, rlim_nofile_unbind), and
+ * past stdio. */
+static int rootfd_floor(int cap) {
+    int f = cap <= ROOTFD_TOP ? cap : ROOTFD_FLOOR;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+        rl.rlim_cur <= (rlim_t)INT_MAX && f > (int)rl.rlim_cur - 1)
+        f = (int)rl.rlim_cur - 1;
+    return f < 3 ? 3 : f;
+}
+
+/* Hold the rootfs (the story is above held_root). Once, at startup, before
+ * any guest code: after the inherited descriptors are closed, and after the
+ * native tier has had its turn, whose guest is handed nothing of ours. */
+void path_rootfd_init(struct Machine *m) {
+    size_t rl = strlen(m->rootfs);
+    if (!rl || getenv("ARM64EMU_ROOTFD_OFF")) return;
+    int fd = open(m->rootfs, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    int at = fcntl(fd, F_DUPFD_CLOEXEC, rootfd_floor(rootfd_cap(m)));
+    close(fd);
+    if (at < 0) return;   /* no room: every host path is named whole */
+    g_rootlen = rl;
+    __atomic_store_n(&g_rootfd, at, __ATOMIC_RELEASE);
+}
+
+/* Move the held rootfs off `from` to the lowest free number at or above
+ * `at`, or give it up when there is none -- every host path is then named
+ * whole again. Exclusive against every lookup through it (the fork barrier,
+ * which they hold as their window) and every guest close and dup3 (the
+ * guard). The caller holds neither. */
+static void rootfd_move(int from, int at) {
+    pthread_rwlock_wrlock(&rootfd_lock);
+    pthread_rwlock_wrlock(&fdwin_lock);
+    if (__atomic_load_n(&g_rootfd, __ATOMIC_RELAXED) == from) {   /* still there */
+        int nfd = fcntl(from, F_DUPFD_CLOEXEC, at);
+        __atomic_store_n(&g_rootfd, nfd >= 0 ? nfd : -1, __ATOMIC_RELEASE);
+        close(from);
+    }
+    int now = __atomic_load_n(&g_rootfd, __ATOMIC_RELAXED);
+    pthread_rwlock_unlock(&fdwin_lock);
+    pthread_rwlock_unlock(&rootfd_lock);
+    proctab_rootfd_set(now);
+}
+
+int path_rootfd(void) { return __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE); }
+
+/* The held number of guest process `pid`: ours, or what its registry entry
+ * says. -1 for none, or for a process the registry does not know. */
+int path_rootfd_of(s32 pid) {
+    return pid == (s32)getpid() ? path_rootfd() : proctab_rootfd(pid);
+}
+
+/* The guest is about to close `fd` (install 0) or install a descriptor at it
+ * (install 1, dup3). A close of the held number is refused (-EBADF: not a
+ * descriptor the guest has); an install moves the held one out of the way
+ * first. Otherwise returns a token for rootfd_unguard, the guard held until
+ * then, so that no move can bring the held number to `fd` while the host
+ * call is on its way. */
+int rootfd_guard(int fd, int install) {
+    if (__atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE) < 0)
+        return 0;   /* none held, and none ever will be again */
+    for (;;) {
+        pthread_rwlock_rdlock(&rootfd_lock);
+        int held = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+        if (fd != held) return 1;
+        pthread_rwlock_unlock(&rootfd_lock);
+        if (!install) return -EBADF;
+        rootfd_move(held, held + 1);
+    }
+}
+
+void rootfd_unguard(int token) {
+    if (token > 0) pthread_rwlock_unlock(&rootfd_lock);
+}
+
+/* The guest's descriptor limit changed: a held number the new limit reaches
+ * moves above it, while the limit is one the kernel's table can be stretched
+ * to cheaply (ROOTFD_TOP). */
+void path_rootfd_limit(struct Machine *m) {
+    int held = path_rootfd();
+    int cap = rootfd_cap(m);
+    if (held < 0 || held >= cap || cap > ROOTFD_TOP) return;
+    rootfd_move(held, rootfd_floor(cap));
+}
+
+/* A process that closed it with everything else it inherited (the IPC
+ * broker): there is none to use. */
+/* `fd`, a descriptor the host has just allocated for the guest -- the lowest
+ * number free at or above `min` -- as the number the guest is owed. To the
+ * guest the held rootfs's number is free, and where the guest's limit is past
+ * ROOTFD_TOP it is a number the guest can reach: one whose table is full below
+ * it is owed that number next, and the host has handed out the one above. So
+ * the held descriptor moves above `fd` and the guest's takes its number:
+ * returned, with `fd` left open for the caller to close (or, `ours`, both
+ * entered as the emulator's own: fdheld). `fd` itself otherwise -- and when
+ * there is no room above, or the caller is inside a window, which a move
+ * waits out. */
+int rootfd_owed(int fd, int min, int cap, int ours) {
+    int held = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+    if (held < 0 || fd <= held || held < min || held >= cap || g_fdwin_depth) return fd;
+    pthread_rwlock_wrlock(&rootfd_lock);
+    pthread_rwlock_wrlock(&fdwin_lock);
+    int got = fd, now = __atomic_load_n(&g_rootfd, __ATOMIC_RELAXED);
+    if (now >= min && now < fd && now < cap) {   /* still below it */
+        int nfd = fcntl(now, F_DUPFD_CLOEXEC, fd + 1);
+        if (nfd >= 0) {
+            int fl = fcntl(fd, F_GETFD);
+            if (dup3(fd, now, fl > 0 && (fl & FD_CLOEXEC) ? O_CLOEXEC : 0) == now) {
+                __atomic_store_n(&g_rootfd, nfd, __ATOMIC_RELEASE);
+                if (ours) fdheld_add(now);
+                got = now;
+            } else {
+                close(nfd);
+            }
+        }
+    }
+    now = __atomic_load_n(&g_rootfd, __ATOMIC_RELAXED);
+    pthread_rwlock_unlock(&fdwin_lock);
+    pthread_rwlock_unlock(&rootfd_lock);
+    if (got != fd) proctab_rootfd_set(now);
+    return got;
+}
+
+/* The same for descriptors the host allocated together, in increasing order
+ * (a pipe's, SCM_RIGHTS's), each replaced in `fds` and the replaced ones
+ * closed: once one has taken the held number, the number it left is the
+ * lowest free one, owed to the next -- as the kernel would have handed them
+ * out with nothing of ours in the way. */
+void rootfd_owed_list(int *fds, size_t n, int cap) {
+    int moved = 0;
+    for (size_t i = 0; i < n; i++) {
+        int f = fds[i];
+        if (f < 0) continue;
+        int g = rootfd_owed(f, 0, cap, 0);
+        if (g != f) {
+            close(f);
+            fds[i] = g;
+            moved = 1;
+            continue;
+        }
+        if (!moved) continue;
+        int fl = fcntl(f, F_GETFD);
+        int nf = fcntl(f, fl > 0 && (fl & FD_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+        if (nf >= 0 && nf < f) {
+            close(f);
+            fds[i] = nf;
+        } else if (nf >= 0) {
+            close(nf);
+        }
+    }
+}
+
+void path_rootfd_forget(void) {
+    __atomic_store_n(&g_rootfd, -1, __ATOMIC_RELEASE);
+}
+
+/* Is `host`, a path in the passthrough /proc zone, the held number's entry in
+ * a process's fd or fdinfo directory, or anything below it? Those are not the
+ * guest's (path_walk answers them ENOENT). */
+int proc_rootfd_hidden(const char *host) {
+    if (strncmp(host, "/proc/", 6) ||
+        (!strstr(host + 5, "/fd/") && !strstr(host + 5, "/fdinfo/")))
+        return 0;
+    s32 pid = (s32)getpid();
+    const char *tail = proc_self_tail(host);
+    if (!tail && !(tail = proc_other_tail(host, &pid))) return 0;
+    if (!strncmp(tail, "fd/", 3)) tail += 3;
+    else if (!strncmp(tail, "fdinfo/", 7)) tail += 7;
+    else return 0;
+    if (*tail < '0' || *tail > '9' || proc_num_bad(tail)) return 0;
+    long n = 0;
+    for (; *tail >= '0' && *tail <= '9'; tail++)
+        if ((n = n * 10 + (*tail - '0')) > 0x7fffffff) return 0;
+    if (*tail && *tail != '/') return 0;
+    int held = path_rootfd_of(pid);
+    return held >= 0 && n == held;
+}
+
+/* For a listing of host directory `hdir`: the held number of the process
+ * whose fd or fdinfo directory it is -- the entry to leave out -- or -1. */
+int proc_rootfd_dirent(const char *hdir) {
+    char p[PATH_MAX];
+    if (strncmp(hdir, "/proc/", 6) || strlen(hdir) + 3 > sizeof p) return -1;
+    snprintf(p, sizeof p, "%s/0", hdir);   /* a name in it, for the parse */
+    s32 pid = (s32)getpid();
+    const char *tail = proc_self_tail(p);
+    if (!tail && !(tail = proc_other_tail(p, &pid))) return -1;
+    if (strcmp(tail, "fd/0") && strcmp(tail, "fdinfo/0")) return -1;
+    return path_rootfd_of(pid);
 }
 
 /* A path spelling of a pinned target, for the syscalls with no *at form at all
@@ -1966,7 +2364,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
                     r = canon_to_host(m, canon, hostbuf, NULL, NULL);
                     if (r < 0) return r;
                     struct stat dst;
-                    if (stat(hostbuf, &dst) != 0) return -errno;
+                    if (host_stat(m, hostbuf, &dst) != 0) return -errno;
                     if (!S_ISDIR(dst.st_mode)) return -ENOTDIR;
                 }
                 canon_pop(canon);                        /* clamp at chroot root */
@@ -1993,6 +2391,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         ssize_t tn;
         r = canon_to_host(m, canon, hostbuf, NULL, NULL);
         if (r < 0) return r;
+        if (proc_rootfd_hidden(hostbuf)) return -ENOENT;   /* not the guest's */
         /* /proc self-link: splice in the guest target. The zone can be reached
          * under another name -- a sandbox that bound or pivot_root'd the rootfs
          * elsewhere asks for /newroot/proc/self/exe -- and the host path a
@@ -2020,7 +2419,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         if (magic > 0) {
             tn = (ssize_t)strlen(tgt);
         } else {
-            tn = readlink(hostbuf, tgt, sizeof tgt - 1);
+            tn = host_readlink(m, hostbuf, tgt, sizeof tgt - 1);
             if (tn < 0) continue;         /* not a symlink (or missing) */
             tgt[tn] = 0;
             /* A link in the passthrough /proc zone (/proc/<pid>/fd/N, and the
@@ -2089,11 +2488,15 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
     int plain = 0;
     int r = canon_to_host(m, canon, host_out, NULL, &plain);   /* -bind > /dev,/proc > rootfs */
     if (r < 0) return r;
+    /* The emulator's held rootfs in a /proc fd directory is no descriptor of
+     * the guest's (path_rootfd_init); a final component the walk did not
+     * look at above (one not to be followed) is asked here. */
+    if (proc_rootfd_hidden(host_out)) return -ENOENT;
     if (fast && (!plain || want_dir)) { *fast = 0; return 0; }
     if (want_dir && !((flags & PATH_CREATE_NAME) && slash_last)) {
         struct stat st;
         if ((flags & PATH_CREATING) && slash_last) return -EISDIR;
-        if (stat(host_out, &st) == 0) {
+        if (host_stat(m, host_out, &st) == 0) {
             if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
         } else if (flags & PATH_CREATING) {
             /* Nothing there and the caller would create it: a trailing slash
@@ -2158,7 +2561,7 @@ static int pathfast_verify(void) {
  * the pinned parent -- and give up if it really is a symlink. */
 static int fast_final_ok(const PathPin *p, unsigned flags, const char *gpath) {
     if ((flags & PATH_NOFOLLOW_LAST) && !path_wants_dir(gpath)) return 1;
-    if (!p->pinned) return 1;                  /* the guest root: no component */
+    if (!p->pinned || !strcmp(p->name, ".")) return 1;   /* the guest root: no component */
     char tgt[PATH_MAX];
     return readlinkat(p->dfd, p->name, tgt, sizeof tgt - 1) < 0;
 }

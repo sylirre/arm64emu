@@ -522,8 +522,9 @@ emulator (valgrind parks its own there). `stdin`/`stdout`/`stderr` are the
 guest's own and stay. `--keep-fds` opts out, for a caller passing a descriptor
 in deliberately. Nothing the emulator itself needs survives as a held fd past
 startup either — the same identity is why every internal fd is dropped once its
-mapping exists (the proctab registry, the shm broker) — so there is nothing else
-to spare.
+mapping exists (the proctab registry, the shm broker) — but one, opened after
+the sweep: the rootfs, which every lookup is named from (see "The rootfs,
+held" below) and which is kept out of the guest's way.
 
 ### The resolved path is a descriptor, not a string
 
@@ -553,8 +554,10 @@ created.
 That walk is **one `openat2`** where the host has it (Linux 5.6):
 `RESOLVE_NO_SYMLINKS` refuses to traverse any symlink at all, which is exactly
 what the component-by-component `O_NOFOLLOW` loop guarantees, so the kernel does
-the whole walk in a single call — and against the absolute host path, so not
-even the trusted root is opened by name. That is legitimate for the same reason
+the whole walk in a single call — from the held rootfs with `RESOLVE_BENEATH`
+(below), or, for a trusted root that is not the rootfs (a `--bind` source),
+against the absolute host path, so not even the trusted root is opened by
+name. That is legitimate for the same reason
 the loop is: a success means no component anywhere was a symlink, and the
 rootfs and every `--bind` source are `realpath`'d at startup, so the trusted
 prefix holds none to trip over. `ELOOP` is the one ambiguous answer (a symlink
@@ -610,6 +613,82 @@ both ways and aborts on disagreement — a development knob for a *quiescent*
 tree, since the two walks run at different instants and a guest racing its own
 mounts (`tests/arm64emu/chroot/fixtures/bindrace.c`) makes them differ for a reason that is not
 a bug; the suite runs one such check over a deliberately quiescent workload.
+
+### The rootfs, held
+
+Both of the routes above used to name every host path **whole** — the pin's
+`openat2` of `<rootfs>/<rest>`, the walk's `readlink` of each component — so
+every guest path made the host walk the rootfs's own host path first: nine
+components on a dev box's build tree, more under Termux, before anything the
+guest named. On a local disk that is about 0.8 µs a call (a guest `ls -l
+/usr/bin` made 582 such calls of its 1553). Elsewhere it is most of the cost: a
+non-root user in a container whose root is FUSE (Docker's fuse-overlayfs) pays a
+`GETATTR` round trip for the search check of every component — 16 µs for an
+`openat2` whose own part costs 1.3 — and an Android app an SELinux check per
+component.
+
+A kernel's `chroot(2)` holds its root as a dentry and never walks the path to it
+again. The emulator does the same with an `O_PATH` descriptor of the rootfs,
+opened once after the inherited descriptors are swept (`path_rootfd_init`,
+`src/arm64emu/chroot/path.c`, "the rootfs, held"): a host path under the rootfs
+is named as that descriptor and the rest below it — the pin's `openat2` with
+`RESOLVE_BENEATH` added (or the per-component loop from it), the walk's
+`readlinkat`/`fstatat`, and the guest root itself as `"."` from it. The rest of a
+canonical path holds no `..` and the prefix is the one `realpath` gave at
+startup, so every answer is the one the whole path gave; the `ls -l` above makes
+4 whole-path calls, all at startup. And as with a `chroot(2)`'d process, a
+rootfs whose host path stops being searchable goes on working:
+`tests/arm64emu/chroot/fixtures/rootgate.c` takes the search permission off the
+rootfs's host parent while the guest runs, and every kind of lookup must still
+succeed — the tier that names paths whole is its control, refused at the first
+one.
+
+It is the one descriptor the emulator keeps from startup to the end (a bound
+socket's long spelling keeps its directory for the binding's life, `sun_note`),
+and guest fd is host fd, so it sits in the guest's table, and is kept out of the
+guest's way:
+
+- **Where it sits.** At the guest's soft `RLIMIT_NOFILE`, a number the guest can
+  never hold (the host is at its hard limit, below), and a guest that raises its
+  limit moves it above the new one — up to 4096. Past that it stays at 1024: the
+  kernel's descriptor table grows to the highest number open and fork copies
+  it, so a descriptor at a limit of 2²⁰ (what Go, systemd and many container
+  runtimes set) would cost every fork 8 MB. A guest whose table fills up to it
+  is owed that number next, and the host hands out the one above: so every
+  descriptor on its way to the guest passes `rootfd_owed` (the same choke point
+  as the limit, `fd_within_limit`), and one that landed above the held number
+  takes it while the held one moves on.
+- **Not the guest's.** To a guest that names it, it is a number with nothing
+  open. Most calls refuse an `O_PATH` descriptor as if it were not open anyway;
+  the ones that take one — `fstat`, `fstatfs`, `fchdir`, every `*at` call's
+  dirfd, `SCM_RIGHTS` — would show it, so the dispatcher answers `EBADF` for
+  any call that names it as a descriptor, from the `--strace-full` table that
+  types every implemented call's arguments (with the kernel's exceptions: a
+  dirfd matters only for a relative or empty path, an anonymous `mmap` ignores
+  its descriptor, `dup3`'s new number is the guest's to take). `close`, `dup3`
+  and `fcntl` say so again where they act, `pidfd_getfd` against the target
+  process's own number; `/proc/<pid>/fd` and `fdinfo` (and their `task/` and
+  `thread-self` spellings) neither list it nor resolve it, another process's
+  number being published in its registry entry; `execve`'s close-on-exec sweep
+  passes it by.
+- **Moved, not lost.** A guest `dup3` onto its number, a raised limit, or a
+  number the guest is owed moves it to the lowest free number above. That is where containment is at stake — a
+  lookup that met the guest's descriptor at that number would resolve beneath
+  whatever directory the guest had put there — so the number is read only in a
+  window (the one every pin already holds against fork), the guest's `close`
+  and `dup3` hold a guard from their check of the number until the host is
+  done, and a move holds both exclusively.
+  `tests/arm64emu/chroot/fixtures/heldfd.c` puts a descriptor at every number
+  from 64 to 4200 with the limit raised twice beneath it and a thread resolving
+  paths meanwhile, asks `/proc`, `fcntl`, `fstat`, `fchdir`, `openat` and
+  `close` about every number it did not open, and then fills the table one
+  number at a time to its limit, each `dup`, `pipe` and `open` owed exactly the
+  lowest number free.
+
+None is held for a rootfs of `/`, where there is no prefix to save, when there is
+no room for it, or under `ARM64EMU_ROOTFD_OFF`: every host path is then named
+whole, as it is for a `--bind` source outside the rootfs and the `/dev` and
+`/proc` zones. The suite runs the path-race fixture over that tier too.
 
 ### What the pin costs the guest: `RLIMIT_NOFILE`
 
@@ -670,8 +749,9 @@ is dequeued before being refused rather than left queued.
 
 The hard limit is not ours to raise, so a host whose hard limit equals its soft
 one — or a guest that has raised its own to the hard ceiling — has no headroom
-to take and is back to being one descriptor tighter than a kernel. That is the
-old behaviour rather than a new failure, and it is the only case left.
+to take and is back to being one descriptor tighter than a kernel (two, with the
+held rootfs, which then sits just below the ceiling). That is the old behaviour
+rather than a new failure, and it is the only case left.
 `tests/arm64emu/chroot/c/fdlimit.c` is the differential record.
 
 Net cost of containment, measured against a build from before any of it: `go

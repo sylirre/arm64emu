@@ -317,12 +317,17 @@ size_t gvec_put(CPU *c, const GIovec *seg, int nseg, const void *in, size_t len)
  * number at or above the guest's limit is one that a kernel with that limit
  * would have refused -- so it is closed and the call answers EMFILE, which is
  * exactly when a kernel answers it. Everything the emulator takes for itself
- * then lives above the highest number the guest can ever hold.
+ * then lives above the highest number the guest can ever hold -- all but the
+ * held rootfs past a limit of 4096 (path.c, "the rootfs, held"), which sits
+ * where the guest can reach it and gives way: a descriptor that landed above
+ * it is the guest's at its number instead (rootfd_owed), before the limit is
+ * judged.
  *
  * The hard limit is not ours to raise, so a host whose hard limit equals its
  * soft one -- or a guest that has raised its own limit to the hard ceiling --
- * has no headroom to take and is back to one descriptor tighter than a kernel.
- * That is the old behaviour, not a new failure, and it is the only case left.
+ * has no headroom to take and is back to one descriptor tighter than a kernel
+ * (two, with the held rootfs just below the ceiling). That is the old
+ * behaviour, not a new failure, and it is the only case left.
  */
 
 /* The guest's soft RLIMIT_NOFILE as an fd number: the first one it may not
@@ -332,23 +337,35 @@ static inline int fd_nofile_cap(const struct Machine *m) {
     return (n == G_RLIM_INFINITY || n > (u64)INT_MAX) ? INT_MAX : (int)n;
 }
 
-/* An fd the emulator is about to hand the guest. Returns 1 when it is the
- * guest's to keep; otherwise the descriptor has been closed and the caller must
- * answer -EMFILE, which is what the kernel would have answered instead of
- * allocating it. */
-static inline int fd_within_limit(CPU *c, int fd) {
-    if (fd < fd_nofile_cap(c->m)) return 1;
-    close(fd);
+/* An fd the emulator is about to hand the guest, which the host allocated at
+ * the lowest number free (at or above `min`). First made the number the guest
+ * is owed -- the number of the emulator's held rootfs, where the guest's table
+ * is full below it (path.c, rootfd_owed) -- then judged against the limit.
+ * Returns 1 when it is the guest's to keep, at *fd; otherwise the descriptor
+ * has been closed and the caller must answer -EMFILE, which is what the kernel
+ * would have answered instead of allocating it. Before any bookkeeping is hung
+ * on the number, which may change. */
+static inline int fd_within_limit_from(CPU *c, int *fd, int min) {
+    int cap = fd_nofile_cap(c->m);
+    int g = rootfd_owed(*fd, min, cap, 0);
+    if (g != *fd) { close(*fd); *fd = g; }
+    if (*fd < cap) return 1;
+    close(*fd);
     return 0;
 }
+static inline int fd_within_limit(CPU *c, int *fd) { return fd_within_limit_from(c, fd, 0); }
 
 /* The same for a call that allocates a pair (pipe2, socketpair). The kernel
  * releases the one it got when the second will not fit, so neither survives. */
-static inline int fd_pair_within_limit(CPU *c, int a, int b) {
+static inline int fd_pair_within_limit(CPU *c, int *a, int *b) {
     int cap = fd_nofile_cap(c->m);
-    if (a < cap && b < cap) return 1;
-    close(a);
-    close(b);
+    int p[2] = { *a, *b };
+    rootfd_owed_list(p, 2, cap);
+    *a = p[0];
+    *b = p[1];
+    if (*a < cap && *b < cap) return 1;
+    close(*a);
+    close(*b);
     return 0;
 }
 

@@ -192,6 +192,11 @@ static void help(void) {
                         "component at a time instead of in a single openat2 "
                         "(the tier a host kernel older than 5.6 is served by). "
                         "Same containment, one syscall per component."},
+        {"ARM64EMU_ROOTFD_OFF", "Name every host path under the rootfs whole, "
+                        "from the host's root, instead of from a descriptor of "
+                        "the rootfs held for the session (the tier a host with "
+                        "no descriptor to spare is served by). Same answers; "
+                        "every lookup walks the rootfs's own host path again."},
         {"ARM64EMU_PROCSYNTH_FORCE_FAIL", "Make the synthesized /proc views find no "
                         "anonymous backing (the tier a host with neither "
                         "memfd_create nor a writable directory is served by): "
@@ -1138,8 +1143,14 @@ int chroot_main(int argc, char **argv)
      * a host file the rootfs does not contain -- readable and writable by
      * number, with its host path readable through /dev/fd. --keep-fds is for a
      * caller passing one in deliberately. Everything the emulator itself needs
-     * from here on is a mapping, not a held descriptor (proctab.c). */
+     * from here on is a mapping, not a held descriptor (proctab.c) -- but one: */
     if (!m->keep_fds) guest_fd_close_inherited();
+    /* the rootfs, held as a descriptor from here on, so that no guest path
+     * makes the host walk the rootfs's own host prefix again (path.c, "the
+     * rootfs, held"). Opened now, after the sweep above and before the first
+     * guest instruction, and placed where the guest's limit keeps it from the
+     * guest. */
+    path_rootfd_init(m);
     /* Likewise for the host tasks in our thread group that are not ours: name
      * them now, while "this process has one thread" is still a fact. Everything
      * that reads the host task list as the guest thread list depends on it. */

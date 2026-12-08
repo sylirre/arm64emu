@@ -50,7 +50,7 @@ SYSDEF(socket) {
     if (domain == AF_NETLINK && protocol == NETLINK_ROUTE && nl_host_blocks()) {
         int fd = socket(AF_UNIX, SOCK_DGRAM | (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0);
         if (fd < 0) return host_err();
-        if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
+        if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
         int r = nl_mark_fd(c->m, fd);
         if (r < 0) { close(fd); return (u64)(s64)r; }   /* untracked = a bare AF_UNIX socket */
         return (u64)fd;
@@ -66,7 +66,7 @@ SYSDEF(socket) {
             return (u64)(s64)-EPROTONOSUPPORT;
         return host_err();
     }
-    if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
+    if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     /* A real NETLINK_ROUTE socket still needs the ack emulation when the guest
      * believes it configures a network namespace of its own (sys_netlink.c). */
     if (domain == AF_NETLINK && protocol == NETLINK_ROUTE) {
@@ -79,7 +79,7 @@ SYSDEF(socket) {
 SYSDEF(socketpair) {
     int sv[2];
     if (socketpair((int)a0, (int)a1, (int)a2, sv) < 0) return host_err();
-    if (!fd_pair_within_limit(c, sv[0], sv[1])) return (u64)(s64)-EMFILE;
+    if (!fd_pair_within_limit(c, &sv[0], &sv[1])) return (u64)(s64)-EMFILE;
     s32 g[2] = { sv[0], sv[1] };
     if (copy_to_guest(c, a3, g, sizeof g) < 0) {
         /* The guest never learns the two numbers, so nothing it does can ever
@@ -565,7 +565,7 @@ SYSDEF(accept) {
     socklen_t sl = sizeof ss;
     int fd = accept((int)a0, (struct sockaddr *)&ss, &sl);
     if (fd < 0) return host_err();
-    if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
+    if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     u64 e = addr_out(c, a1, a2, &ss, sl, 1, -1);
     if ((s64)e < 0) { close(fd); return e; }
     return (u64)fd;
@@ -576,7 +576,7 @@ SYSDEF(accept4) {
     socklen_t sl = sizeof ss;
     int fd = accept4((int)a0, (struct sockaddr *)&ss, &sl, (int)a3);
     if (fd < 0) return host_err();
-    if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
+    if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     u64 e = addr_out(c, a1, a2, &ss, sl, 1, -1);
     if ((s64)e < 0) { close(fd); return e; }
     return (u64)fd;
@@ -1184,6 +1184,17 @@ static ssize_t cmsg_g2h(const struct Machine *m, const u8 *gb, size_t glen,
         memcpy(hb + hoff + CMSG_ALIGN(sizeof ch), gb + goff + GCMSG_HDRLEN, dlen);
         if (m->fake_id && level == SOL_SOCKET && type == SCM_CREDENTIALS && dlen >= 12)
             cred_g2h(m, hb + hoff + CMSG_ALIGN(sizeof ch));
+        /* The emulator's held rootfs is not open, to the guest: a descriptor
+         * scm_fp_copy cannot find, EBADF (-2). Element by element, as the
+         * kernel walks them. */
+        if (level == SOL_SOCKET && type == SCM_RIGHTS) {
+            int held = path_rootfd();
+            for (size_t k = 0; held >= 0 && k + 4 <= dlen; k += 4) {
+                s32 f;
+                memcpy(&f, gb + goff + GCMSG_HDRLEN + k, 4);
+                if (f == held) return -2;
+            }
+        }
         hoff += hstep;
         goff += (size_t)GCMSG_ALIGN(clen);
     }
@@ -1230,7 +1241,7 @@ static void cmsg_close_rights(const u8 *hb, size_t hoff, size_t hlen) {
  * where the element is walked, from the room the guest's buffer has left,
  * and an element the walk cannot place is closed along with everything after
  * it. */
-static size_t cmsg_h2g(const struct Machine *m, const u8 *hb, size_t hlen,
+static size_t cmsg_h2g(const struct Machine *m, u8 *hb, size_t hlen,
                        u8 *gb, size_t gcap, int *ctrunc, int fdcap) {
     size_t hoff = 0, goff = 0;
     while (hoff + CMSG_ALIGN(sizeof(struct cmsghdr)) <= hlen) {
@@ -1268,10 +1279,19 @@ static size_t cmsg_h2g(const struct Machine *m, const u8 *hb, size_t hlen,
                  * process's tier memfds, and the cache must stop assuming these
                  * numbers are plain files. */
                 size_t nfd = (clen - CMSG_LEN(0)) / sizeof(int);
-                const u8 *fdp = hb + hoff + CMSG_ALIGN(sizeof(struct cmsghdr));
+                u8 *fdp = hb + hoff + CMSG_ALIGN(sizeof(struct cmsghdr));
                 size_t keep = nfd;
                 size_t fit = avail > GCMSG_HDRLEN ? (avail - GCMSG_HDRLEN) / sizeof(int) : 0;
                 if (keep > fit) keep = fit;
+                /* The numbers the kernel would have installed them at, where
+                 * the emulator's held rootfs took one (sys.h, fd_within_limit)
+                 * -- before the limit, which that can bring one under. */
+                if (keep && keep <= 256) {
+                    int nums[256];
+                    memcpy(nums, fdp, keep * sizeof(int));
+                    rootfd_owed_list(nums, keep, fdcap);
+                    memcpy(fdp, nums, keep * sizeof(int));
+                }
                 int rfd;
                 for (size_t i = 0; i < keep; i++) {
                     memcpy(&rfd, fdp + i * sizeof(int), sizeof rfd);
@@ -1570,7 +1590,7 @@ static int msg_import(CPU *c, int fd, u64 va, GMsghdr *g, struct msghdr *h,
             }
             ssize_t hl = cmsg_g2h(c->m, gctrl, cl, hctrl, hcap);
             free(gctrl);
-            if (hl < 0) { free(hctrl); return -EINVAL; }
+            if (hl < 0) { free(hctrl); return hl == -2 ? -EBADF : -EINVAL; }
             mi->ctrl = hctrl;
             mi->ctrl_cap = hcap;
             h->msg_control = hctrl;

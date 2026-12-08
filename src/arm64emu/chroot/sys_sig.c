@@ -556,9 +556,10 @@ SYSDEF(signalfd4) {
         long r = syscall(SYS_signalfd4, fd, &hmask, (size_t)8, hflags);
         return r < 0 ? host_err() : (u64)(s32)fd;
     }
-    long nfd = syscall(SYS_signalfd4, -1, &hmask, (size_t)8, hflags);
-    if (nfd < 0) return host_err();
-    if (!fd_within_limit(c, (int)nfd)) return (u64)(s64)-EMFILE;
+    long lnfd = syscall(SYS_signalfd4, -1, &hmask, (size_t)8, hflags);
+    if (lnfd < 0) return host_err();
+    int nfd = (int)lnfd;
+    if (!fd_within_limit(c, &nfd)) return (u64)(s64)-EMFILE;
     struct stat st;
     if (fstat((int)nfd, &st) != 0) { u64 e = host_err(); close((int)nfd); return e; }
     EMU_LOCK(&sfd_lock, EMU_LK_SFD);

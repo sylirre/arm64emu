@@ -1860,9 +1860,10 @@ SYSDEF(pidfd_open) {
     if (pid <= 0) return (u64)(s64)-EINVAL;
     if (!proctab_has_task(pid)) return (u64)(s64)-ESRCH;
     if (!proctab_has(pid)) return (u64)(s64)-EINVAL;   /* a thread, not a leader */
-    long fd = host_pidfd_open(pid, flags ? O_NONBLOCK : 0);
-    if (fd < 0) return (u64)(s64)fd;
-    if (!fd_within_limit(c, (int)fd)) return (u64)(s64)-EMFILE;
+    long lfd = host_pidfd_open(pid, flags ? O_NONBLOCK : 0);
+    if (lfd < 0) return (u64)(s64)lfd;
+    int fd = (int)lfd;
+    if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     return (u64)fd;
 }
 
@@ -1891,13 +1892,16 @@ SYSDEF(pidfd_getfd) {
     if (e < 0) return (u64)(s64)e;
     if (pid <= 0 || !proctab_has(pid)) return (u64)(s64)-ESRCH;
     if (targetfd < 0 || targetfd >= guest_fd_ceiling()) return (u64)(s64)-EBADF;
+    /* That process's held rootfs is not open, to it (path.c). */
+    if (targetfd == path_rootfd_of(pid)) return (u64)(s64)-EBADF;
 #ifdef SYS_pidfd_getfd
     sig_sigsys_expected(SYS_pidfd_getfd);
-    long fd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0);
-    if (fd < 0) return host_err();
-    if (!fd_within_limit(c, (int)fd)) return (u64)(s64)-EMFILE;
-    mfd_track_close((int)fd);   /* a fresh number: no stale class */
-    mfd_track_recv((int)fd);
+    long lfd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0);
+    if (lfd < 0) return host_err();
+    int fd = (int)lfd;
+    if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
+    mfd_track_close(fd);   /* a fresh number: no stale class */
+    mfd_track_recv(fd);
     return (u64)fd;
 #else
     (void)c;
@@ -1920,6 +1924,10 @@ static long clone_pidfd_reserve(CPU *c, u64 ptid, int shared, int *slot) {
     if (fd >= 0) fdheld_add((int)fd);
     fdwin_leave();
     if (fd < 0) return fd == -EMFILE || fd == -ENFILE ? fd : -EINVAL;
+    {   /* the number the guest is owed (sys.h, fd_within_limit), still ours */
+        int nf = rootfd_owed((int)fd, 0, fd_nofile_cap(c->m), 1);
+        if (nf != (int)fd) { fdheld_close((int)fd); fd = nf; }
+    }
     if (fd >= fd_nofile_cap(c->m)) { fdheld_close((int)fd); return -EMFILE; }
     s32 v;
     if (copy_from_guest(c, &v, ptid, 4) < 0 || copy_to_guest(c, ptid, &v, 4) < 0) {
@@ -2670,6 +2678,7 @@ static void exec_close_cloexec(struct Machine *m) {
             fd = probe++;
         }
         if (fd >= g_fd_ceiling) continue;   /* not reachable by the guest */
+        if (fd == path_rootfd()) continue;  /* the emulator's held rootfs (path.c) */
         int fl = fcntl(fd, F_GETFD);
         if (fl < 0 || !(fl & FD_CLOEXEC)) continue;
         if (n == cap) {

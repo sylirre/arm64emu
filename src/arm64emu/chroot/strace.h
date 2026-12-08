@@ -25,6 +25,10 @@ typedef struct StraceSnap {
     char *arr[6];                 /* malloc'd "[...]" for argv/envp, else NULL */
 } StraceSnap;
 
+/* The descriptor (fdm) and dirfd (dirm) arguments of every described call, as
+ * bit masks indexed by syscall number (n entries, zeroed by the caller). */
+void strace_fd_args(u8 *fdm, u8 *dirm, size_t n);
+
 /* Snapshot string/array arguments before the handler runs (full mode only). */
 void strace_pre(struct CPU *c, u64 nr, const u64 *args, StraceSnap *snap);
 

@@ -3033,11 +3033,14 @@ if [ -n "$AGCC" ] && [ -d "$ALPINE" ] && [ -w /tmp ]; then
         cp build/tests/arm64emu/chroot/fixtures/pathrace.bin "$ALPINE/tmp/ci_pathrace"
         # Every route into the pin: the optimistic resolver over one openat2,
         # the same over the per-component loop a host kernel older than 5.6 is
-        # served by, and the plain walk with the optimistic route off.
-        for tier in "" "ARM64EMU_PINWALK_FORCE_LOOP=1" "ARM64EMU_PATHFAST_OFF=1"; do
+        # served by, the plain walk with the optimistic route off, and the
+        # host paths named whole instead of from the held rootfs.
+        for tier in "" "ARM64EMU_PINWALK_FORCE_LOOP=1" "ARM64EMU_PATHFAST_OFF=1" \
+                    "ARM64EMU_ROOTFD_OFF=1"; do
             case $tier in
                 "")                      lbl="fixture: pathrace";;
                 ARM64EMU_PINWALK_FORCE_LOOP*) lbl="fixture: pathrace (loop-tier)";;
+                ARM64EMU_ROOTFD_OFF*)    lbl="fixture: pathrace (absolute-tier)";;
                 *)                       lbl="fixture: pathrace (walk-tier)";;
             esac
             rm -rf "$ALPINE/a64race"
@@ -3258,6 +3261,84 @@ if [ -n "$AGCC" ]; then
         fx_rm build/tests/arm64emu/chroot/fixtures/mountargs.bin
     else
         skip_build "fixtures/mountargs"
+    fi
+fi
+
+# ---- the rootfs, held (src/arm64emu/chroot/path.c, "the rootfs, held"): the
+# one descriptor the emulator keeps in the guest's table for the session, at a
+# number its limit keeps from the guest. heldfd puts a descriptor at every
+# number past the place the held one starts at, with the limit raised twice
+# under it and a thread resolving paths meanwhile, and asks /proc, fcntl and
+# close whether anything but its own is there; self-checking. Needs a real
+# rootfs: a run at "/" holds nothing. ----
+if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/heldfd.bin \
+            tests/arm64emu/chroot/fixtures/heldfd.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        cp build/tests/arm64emu/chroot/fixtures/heldfd.bin "$ALPINE/tmp/ci_heldfd"
+        expect="heldfd dup=ok list=ok hidden=ok child=ok close=ok lowest=ok paths=ok owed=ok"
+        # The registry another process's view of the fd directories reads is
+        # the session's own table, or the shared one; and the walk that moves
+        # under the dup3s may be the per-component loop.
+        for tier in "" "--shared-proc" "ARM64EMU_PINWALK_FORCE_LOOP=1"; do
+            case $tier in
+                "")   lbl="heldfd";;
+                --*)  lbl="heldfd ($tier)";;
+                *)    lbl="heldfd (loop-tier)";;
+            esac
+            # The verdicts are on stdout; stderr carries the emulator's notes
+            # of a host filter (the seccomp tier's), which are no part of them.
+            if [ "${tier#--}" != "$tier" ]; then
+                got=$(timeout -k 5 120 "$EMU" chroot "$tier" "$ALPINE" /tmp/ci_heldfd 2>/dev/null)
+            else
+                got=$(env $tier timeout -k 5 120 "$EMU" chroot "$ALPINE" /tmp/ci_heldfd 2>/dev/null)
+            fi
+            fixture_verdict "$lbl" "$expect" "$got"
+        done
+        rm -f "$ALPINE/tmp/ci_heldfd"
+        fx_rm build/tests/arm64emu/chroot/fixtures/heldfd.bin
+    else
+        skip_build "fixtures/heldfd"
+    fi
+fi
+
+# ---- ...and, held, the rootfs is reached the way a chroot(2)'d process
+# reaches its root: once the guest runs, the host path to it is walked no
+# more. rootgate runs as the whole of a scratch rootfs <gate>/r, and the
+# search permission comes off <gate> once it is running: every kind of
+# lookup it then makes (stat, open, readdir, mkdir, rename, symlinks, an
+# execve, unlink, rmdir) must still work. The absolute tier names the paths
+# whole, and is the control: there the first lookup is refused. Not
+# meaningful for root, whom no search permission stops. ----
+if [ -n "$AGCC" ] && [ "$(id -u)" != 0 ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/rootgate.bin \
+            tests/arm64emu/chroot/fixtures/rootgate.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        RG=$(mktemp -d)
+        for tier in "" "ARM64EMU_PINWALK_FORCE_LOOP=1" "ARM64EMU_PATHFAST_OFF=1" \
+                    "ARM64EMU_ROOTFD_OFF=1"; do
+            case $tier in
+                "")                      lbl="rootgate"; expect=$'child=ok\ngate=ok';;
+                ARM64EMU_PINWALK_FORCE_LOOP*) lbl="rootgate (loop-tier)"; expect=$'child=ok\ngate=ok';;
+                ARM64EMU_ROOTFD_OFF*)    lbl="rootgate (absolute-tier)"; expect="gate=go errno=13";;
+                *)                       lbl="rootgate (walk-tier)"; expect=$'child=ok\ngate=ok';;
+            esac
+            chmod 755 "$RG"; rm -rf "$RG/gate"; mkdir -p "$RG/gate/r"
+            cp build/tests/arm64emu/chroot/fixtures/rootgate.bin "$RG/gate/r/rootgate"
+            printf gate > "$RG/gate/r/data"
+            env $tier timeout -k 5 60 "$EMU" chroot "$RG/gate/r" /rootgate \
+                > "$RG/out" 2>/dev/null &
+            rgpid=$!
+            for _ in $(seq 600); do [ -e "$RG/gate/r/ready" ] && break; sleep 0.05; done
+            # From inside: once <gate> is closed, nothing out here reaches /go
+            # by name either.
+            (cd "$RG/gate/r" && chmod 000 "$RG/gate" && : > go)
+            wait "$rgpid"
+            chmod 755 "$RG/gate"
+            fixture_verdict "$lbl" "$expect" "$(cat "$RG/out")"
+        done
+        chmod -R u+rwx "$RG" 2>/dev/null; rm -rf "$RG"
+        fx_rm build/tests/arm64emu/chroot/fixtures/rootgate.bin
+    else
+        skip_build "fixtures/rootgate"
     fi
 fi
 

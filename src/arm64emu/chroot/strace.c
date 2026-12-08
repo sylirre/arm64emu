@@ -340,6 +340,22 @@ static u8 g_argtab[G_NR_MAX][6];  /* per-syscall arg types (0 => AT_NONE) */
 static u8 g_rettab[G_NR_MAX];     /* per-syscall return render */
 static u8 g_described[G_NR_MAX];  /* 1 => syscall has a descriptor row */
 
+/* Which arguments of each call are descriptors (bit i: argument i, an AT_FD)
+ * and which are dirfds (an AT_DIRFD, its path the argument after it), for
+ * the dispatcher's check that the guest has not named the emulator's held
+ * rootfs (syscall.c, names_rootfd): the one table that already says so for
+ * every implemented call. */
+void strace_fd_args(u8 *fdm, u8 *dirm, size_t n) {
+    for (size_t i = 0; i < sizeof argdefs / sizeof argdefs[0]; i++) {
+        u16 nr = argdefs[i].nr;
+        if (nr >= n) continue;
+        for (int k = 0; k < 6; k++) {
+            if (argdefs[i].t[k] == AT_FD) fdm[nr] |= (u8)(1u << k);
+            if (argdefs[i].t[k] == AT_DIRFD) dirm[nr] |= (u8)(1u << k);
+        }
+    }
+}
+
 static void strace_init(void) {
     for (size_t i = 0; i < sizeof argdefs / sizeof argdefs[0]; i++) {
         u16 nr = argdefs[i].nr;

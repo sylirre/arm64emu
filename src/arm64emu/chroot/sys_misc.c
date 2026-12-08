@@ -257,6 +257,9 @@ static s64 rlim_set(struct Machine *m, int res, const GRlimit *g, GRlimit *old) 
         if (g) m->rlim[res] = *g;
     }
     task_unlock();
+    /* A descriptor limit raised past the emulator's held rootfs moves it above
+     * the new one, out of the guest's reach (path.c, "the rootfs, held"). */
+    if (r == 0 && g && res == G_RLIMIT_NOFILE) path_rootfd_limit(m);
     return r;
 }
 
@@ -752,7 +755,7 @@ SYSDEF(memfd_create) {
              * handed over like every other fd creator's (sys.h): this was the
              * one that skipped it, so a guest at its limit could still get a
              * memfd where a kernel answers EMFILE. */
-            if (!fd_within_limit(c, r)) return (u64)(s64)-EMFILE;
+            if (!fd_within_limit(c, &r)) return (u64)(s64)-EMFILE;
             struct stat st;                  /* class the native fd too: its */
             if (fstat(r, &st) == 0)          /* number may shadow a stale    */
                 mfd_track_native(r, (u64)st.st_dev, (u64)st.st_ino);
@@ -780,7 +783,7 @@ SYSDEF(memfd_create) {
     if (!(eff & G_MFD_ALLOW_SEALING)) seals0 |= G_F_SEAL_SEAL;
     int fd = a64_mfdfile((gf & G_MFD_CLOEXEC) != 0);
     if (fd < 0) return (u64)(s64)-ENOMEM;
-    if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
+    if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     struct stat st;
     if (fstat(fd, &st) < 0) { close(fd); return (u64)(s64)-ENOMEM; }
     if (mfdbroker_reg(c->m, fd, seals0, name) < 0) {

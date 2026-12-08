@@ -207,6 +207,14 @@ struct ProcEnt {
     u32 jc_art;
     u64 jc_hcons;
 
+    /* The number the owner's held rootfs descriptor sits at, plus one (0: none),
+     * for another process's view of its /proc fd directories, which must not
+     * show it (path.c, "the rootfs, held"). Seeded into a fork child's
+     * reservation -- the child inherits the descriptor where it was -- then
+     * the owner's to write as it moves: one word, stored and loaded
+     * atomically. */
+    s32 rootfd1;
+
     /* The owner's siginfo inbox (signal.c, "the siginfo carrier"): written by
      * whoever signals the owner on a host that cannot carry the siginfo
      * itself, taken by the owner as the signal naming a slot comes off its
@@ -455,8 +463,8 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * the reaped ones past the slots; v14 its SIGCHLD disposition; v15
      * the real parent's view of its job control, and the slots ever used;
      * v16 the signal of its host stop; v17 its blocked set, and the other
-     * threads' past the graves.) */
-    snprintf(path, sizeof path, "%s/arm64emu-proctab.v17.%u.%08x",
+     * threads' past the graves; v18 the number of its held rootfs.) */
+    snprintf(path, sizeof path, "%s/arm64emu-proctab.v18.%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
      * find the same file -- and shared_dir's candidates (/dev/shm, /tmp) are
@@ -2701,6 +2709,7 @@ static void proctab_spawn_broker(struct sockaddr_un *a, socklen_t al, size_t siz
     int nul = open("/dev/null", O_RDWR);
     if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
     proctab_close_inherited();
+    path_rootfd_forget();   /* the held rootfs went with the rest */
     ipc_broker(a, al, size, serve_proctab);   /* never returns */
     _exit(0);
 }
@@ -2837,6 +2846,7 @@ int proctab_reserve(void) {
         __atomic_store_n(&e->kid, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&e->chldact, sig_chldact_bits(), __ATOMIC_RELEASE);
         __atomic_store_n(&e->sigblk, g_tls.sigmask, __ATOMIC_RELEASE);
+        __atomic_store_n(&e->rootfd1, path_rootfd() + 1, __ATOMIC_RELEASE);
         __atomic_store_n(&e->exited, 0, __ATOMIC_RELAXED);
         /* A previous owner SIGKILL'd mid-write may have left the seqlock odd,
          * which would invert its parity for the whole life of the new entry. */
@@ -2985,6 +2995,7 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
         __atomic_store_n(&e->ruid, own_ruid(), __ATOMIC_RELEASE);
         __atomic_store_n(&e->kid, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&e->chldact, sig_chldact_bits(), __ATOMIC_RELEASE);
+        __atomic_store_n(&e->rootfd1, path_rootfd() + 1, __ATOMIC_RELEASE);
     }
     if (claimed || (!reserved && e->start != start)) {
         carry_clear(e);
@@ -3471,6 +3482,20 @@ u8 proctab_chldact(s32 pid) {
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid)
             return __atomic_load_n(&g_tab[i].chldact, __ATOMIC_ACQUIRE);
     return 0;
+}
+
+/* Our held rootfs moved, or was given up (path.c, rootfd_move). */
+void proctab_rootfd_set(int fd) {
+    struct ProcEnt *e = g_tab ? own_entry() : NULL;
+    if (e) __atomic_store_n(&e->rootfd1, fd >= 0 ? fd + 1 : 0, __ATOMIC_RELEASE);
+}
+
+int proctab_rootfd(s32 pid) {
+    if (!g_tab || pid <= 0) return -1;
+    for (int i = 0, n = slots_used(); i < n; i++)
+        if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid)
+            return __atomic_load_n(&g_tab[i].rootfd1, __ATOMIC_ACQUIRE) - 1;
+    return -1;
 }
 
 /* ---- the real parent's view of a group stop the emulator runs ----------

@@ -1319,6 +1319,15 @@ SYSDEF(openat) {
              * and the tracking has to go BEFORE the descriptor does: once it is
              * closed the number is anyone's, and an entry left behind would
              * aim a later refresh's ftruncate at whatever opened next. */
+            if (pf >= 0) {   /* the number the guest is owed, tracking and all */
+                int nf = rootfd_owed((int)pf, 0, fd_nofile_cap(c->m), 0);
+                if (nf != (int)pf) {
+                    procfs_track_dup(c->m, (int)pf, nf);
+                    procfs_unmark_fd(c->m, (int)pf);
+                    close((int)pf);
+                    pf = nf;
+                }
+            }
             if (pf >= 0 && (int)pf >= fd_nofile_cap(c->m)) {
                 procfs_unmark_fd(c->m, (int)pf);
                 close((int)pf);
@@ -1366,7 +1375,7 @@ SYSDEF(openat) {
     /* Before any bookkeeping is hung on the number: the kernel hands out the
      * lowest free descriptor, so one at or above the guest's own limit is one
      * it would have refused to allocate at all (sys.h). */
-    if (fd >= 0 && !fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
+    if (fd >= 0 && !fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     if (fd >= 0) {
         mfd_track_close(fd);   /* fresh number: drop any stale class */
         /* ...and remember the guest path it was opened under, which the host
@@ -1430,8 +1439,16 @@ void fd_track_close(struct Machine *m, int fd) {
 }
 
 SYSDEF(close) {
+    /* The emulator's held rootfs is not open as far as the guest knows, and
+     * the guard keeps it from being moved onto this number until the host
+     * has closed it (path.c, "the rootfs, held"). */
+    int g = rootfd_guard((int)a0, 0);
+    if (g < 0) return (u64)(s64)g;
     fd_track_close(c->m, (int)a0);   /* whatever bookkeeping this number carried */
-    return close((int)a0) < 0 ? host_err() : 0;
+    int r = close((int)a0);
+    u64 ret = r < 0 ? host_err() : 0;
+    rootfd_unguard(g);
+    return ret;
 }
 
 SYSDEF(read) {
@@ -2220,6 +2237,10 @@ SYSDEF(getdents64) {
      * or ptrace. Each process publishes its own set (proc_foreign_sample). */
     s32 foreign[PROCTAB_FOREIGN];
     int nforeign = 0;
+    /* A process's fd or fdinfo directory: the emulator's held rootfs is in it
+     * and is not the guest's (path.c, "the rootfs, held"). */
+    char hidefd[16];
+    hidefd[0] = 0;
     {
         char link[64], hpath[PATH_MAX];
         snprintf(link, sizeof link, "/proc/self/fd/%d", (int)a0);
@@ -2238,6 +2259,8 @@ SYSDEF(getdents64) {
                 nforeign = proc_foreign_tasks(g > 0 ? g : (s32)tp, foreign,
                                               PROCTAB_FOREIGN);
             }
+            int held = c->m->no_proc ? -1 : proc_rootfd_dirent(hpath);
+            if (held >= 0) snprintf(hidefd, sizeof hidefd, "%d", held);
         }
     }
 
@@ -2264,7 +2287,7 @@ SYSDEF(getdents64) {
 #endif
 
     long n;
-    if (is_proc || l2s || nforeign) {
+    if (is_proc || l2s || nforeign || hidefd[0]) {
         /* Re-read if a whole batch is filtered away (0 would look like EOF). */
         for (;;) {
             n = syscall(SYS_getdents64, (int)a0, buf, len);
@@ -2296,6 +2319,7 @@ SYSDEF(getdents64) {
                 }
 #endif
                 if (keep && is_proc && !proc_keep_name(nm)) keep = 0;
+                if (keep && hidefd[0] && !strcmp(nm, hidefd)) keep = 0;
                 if (keep && nforeign) {
                     s32 t = (s32)atoi(nm);
                     for (int i = 0; i < nforeign; i++)
@@ -3315,6 +3339,7 @@ static int owner_allowed(s32 id, int pgrp) {
 
 SYSDEF(fcntl) {
     int fd = (int)a0, cmd = (int)a1;
+    if (fd == path_rootfd()) return (u64)(s64)-EBADF;   /* not the guest's */
     switch (cmd) {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC: {
@@ -3325,7 +3350,7 @@ SYSDEF(fcntl) {
             if ((s32)a2 < 0 || (s32)a2 >= fd_nofile_cap(c->m))
                 return (u64)(s64)-EINVAL;
             int r = fcntl(fd, cmd, (int)a2);
-            if (r >= 0 && !fd_within_limit(c, r)) return (u64)(s64)-EMFILE;
+            if (r >= 0 && !fd_within_limit_from(c, &r, (int)a2)) return (u64)(s64)-EMFILE;
             if (r < 0) return host_err();
             int t = fd_track_dup(c->m, fd, r);          /* as dup(2) above */
             if (t < 0) { close(r); return (u64)(s64)t; }
@@ -3506,8 +3531,9 @@ SYSDEF(fcntl) {
 }
 
 SYSDEF(dup) {
+    if ((int)a0 == path_rootfd()) return (u64)(s64)-EBADF;   /* not the guest's */
     int r = dup((int)a0);
-    if (r >= 0 && !fd_within_limit(c, r)) return (u64)(s64)-EMFILE;
+    if (r >= 0 && !fd_within_limit(c, &r)) return (u64)(s64)-EMFILE;
     if (r < 0) return host_err();
     int t = fd_track_dup(c->m, (int)a0, r);   /* a second name for what a0 is */
     if (t < 0) { close(r); return (u64)(s64)t; }
@@ -3529,9 +3555,15 @@ SYSDEF(dup3) {
     if (flags & ~O_CLOEXEC) return (u64)(s64)-EINVAL;
     if ((u32)a0 == (u32)a1) return (u64)(s64)-EINVAL;
     if ((u32)a1 >= (u32)fd_nofile_cap(c->m)) return (u64)(s64)-EBADF;
-    if (fcntl(oldfd, F_GETFD) < 0) return (u64)(s64)-EBADF;
+    if (oldfd == path_rootfd() || fcntl(oldfd, F_GETFD) < 0) return (u64)(s64)-EBADF;
+    /* A newfd that is the emulator's held rootfs is a free number to the
+     * guest: the held one moves out of its way first, and the guard keeps a
+     * move from landing on newfd until the host has installed it (path.c). */
+    int g = rootfd_guard(newfd, 1);
     int r = dup3(oldfd, newfd, flags);
-    if (r < 0) return host_err();   /* nothing replaced, nothing to unmark */
+    u64 err = r < 0 ? host_err() : 0;
+    rootfd_unguard(g);
+    if (r < 0) return err;          /* nothing replaced, nothing to unmark */
     /* dup2/dup3 *replace* newfd, so whatever it named is gone -- dropped only
      * now, once the host has really replaced it, so that no failure can leave
      * a live descriptor untracked. Another thread using newfd in the instant
@@ -3549,7 +3581,7 @@ SYSDEF(dup3) {
 SYSDEF(pipe2) {
     int fds[2];
     if (pipe2(fds, oflags_g2h((int)a1)) < 0) return host_err();
-    if (!fd_pair_within_limit(c, fds[0], fds[1])) return (u64)(s64)-EMFILE;
+    if (!fd_pair_within_limit(c, &fds[0], &fds[1])) return (u64)(s64)-EMFILE;
     s32 gfds[2] = { fds[0], fds[1] };
     if (copy_to_guest(c, a0, gfds, sizeof gfds) < 0) {
         /* The kernel releases both descriptors before returning EFAULT. Leaving
@@ -4008,6 +4040,22 @@ SYSDEF(mkdirat) {
     return ret;
 }
 
+/* The kind of final component the kernel's lookup of a parent reports
+ * (namei.c, LAST_NORM/LAST_ROOT/LAST_DOT/LAST_DOTDOT): a name, the root
+ * itself ("/", "//"), or a "." or ".." -- trailing slashes aside. The resolver
+ * folds the last three away, into the directory they name. */
+enum { LAST_NAME, LAST_IS_ROOT, LAST_IS_DOT, LAST_IS_DOTDOT };
+static int last_kind(CPU *c, u64 path_va) {
+    char g[PATH_MAX];
+    long n = copy_str_from_guest(c, g, path_va, sizeof g);
+    if (n <= 0) return LAST_NAME;
+    while (n > 0 && g[n - 1] == '/') g[--n] = 0;
+    if (!n) return LAST_IS_ROOT;
+    const char *base = strrchr(g, '/');
+    base = base ? base + 1 : g;
+    return !strcmp(base, ".") ? LAST_IS_DOT : !strcmp(base, "..") ? LAST_IS_DOTDOT : LAST_NAME;
+}
+
 SYSDEF(unlinkat) {
     /* The one flag, judged before the name is even read (sys_unlinkat). A
      * stray bit used to be ignored and the file removed all the same. */
@@ -4015,8 +4063,20 @@ SYSDEF(unlinkat) {
     PathPin pin;
     int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
     int flags = ((unsigned)a2 & G_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
+    /* A final component that is no name is refused once its parent is found
+     * and before the mount is asked about (do_rmdir, do_unlinkat): rmdir
+     * ENOTEMPTY for "..", EINVAL for ".", EBUSY for the root; unlink EISDIR
+     * for all three. The fold has made each the directory it names, which the
+     * host would be asked to remove instead (the root is "." from the held
+     * rootfs, path.c's pin_root). */
+    int lk = last_kind(c, a1);
+    if (lk != LAST_NAME) {
+        path_unpin(&pin);
+        return (u64)(s64)(!flags ? -EISDIR : lk == LAST_IS_DOTDOT ? -ENOTEMPTY
+                          : lk == LAST_IS_DOT ? -EINVAL : -EBUSY);
+    }
+    if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
 #ifdef L2S_ENABLED
     /* A name of a group (ours or proot's) takes one off the count when it
      * goes -- after it is gone, never before -- and the last takes the data
@@ -5233,7 +5293,7 @@ SYSDEF(fadvise64) {
 
 SYSDEF(eventfd2) {
     int r = eventfd((unsigned)a0, (int)a1);
-    if (r >= 0 && !fd_within_limit(c, r)) return (u64)(s64)-EMFILE;
+    if (r >= 0 && !fd_within_limit(c, &r)) return (u64)(s64)-EMFILE;
     return r < 0 ? host_err() : (u64)r;
 }
 
@@ -5243,7 +5303,7 @@ SYSDEF(eventfd2) {
  * the fd and its event stream pass through 1:1. */
 SYSDEF(inotify_init1) {
     int r = inotify_init1((int)(s32)a0);
-    if (r >= 0 && !fd_within_limit(c, r)) return (u64)(s64)-EMFILE;
+    if (r >= 0 && !fd_within_limit(c, &r)) return (u64)(s64)-EMFILE;
     return r < 0 ? host_err() : (u64)r;
 }
 
@@ -5270,7 +5330,7 @@ SYSDEF(inotify_rm_watch) {
 
 SYSDEF(epoll_create1) {
     int r = epoll_create1((int)a0);
-    if (r >= 0 && !fd_within_limit(c, r)) return (u64)(s64)-EMFILE;
+    if (r >= 0 && !fd_within_limit(c, &r)) return (u64)(s64)-EMFILE;
     return r < 0 ? host_err() : (u64)r;
 }
 

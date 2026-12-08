@@ -1354,6 +1354,47 @@ void fdheld_fork_child(void);
 void fdheld_exec_clear(void);       /* past de_thread: nobody else's entries */
 extern __thread int g_fdwin_depth;  /* windows this thread is inside */
 
+/* ---- the one descriptor kept for the session: the rootfs ------------------
+ *
+ * Every host path under the rootfs is named to the host from an O_PATH
+ * descriptor of the rootfs, held from startup (path_rootfd_init, after the
+ * inherited descriptors are closed), instead of whole -- so no guest path
+ * makes the host walk the rootfs's own prefix again. It sits in the guest's
+ * table at a number the guest's limit keeps it from (or 1024, past a limit of
+ * 4096, moving out of the way of a number the guest is owed), and is not the
+ * guest's: the routes below keep it out of the guest's way, the dispatcher
+ * answers EBADF for any call that names it (syscall.c, names_rootfd), and
+ * path.c ("the rootfs, held") has the story. Every lookup through it is made
+ * inside a window, which is what a move waits out. */
+void path_rootfd_init(struct Machine *m);
+int  path_rootfd(void);              /* its number, -1 for none */
+int  path_rootfd_of(s32 pid);        /* a guest process's, from the registry */
+void path_rootfd_limit(struct Machine *m);   /* the guest's NOFILE limit changed */
+void path_rootfd_forget(void);       /* closed with all the rest (the broker) */
+/* Around a guest close of `fd` (install 0) or a dup3 onto it (install 1):
+ * -EBADF for a close of the held number, else a token for rootfd_unguard,
+ * which the caller passes once the host call is done. A dup3 onto the held
+ * number moves it first. */
+int  rootfd_guard(int fd, int install);
+void rootfd_unguard(int token);
+/* A descriptor the host just allocated for the guest, at the lowest number
+ * free at or above `min`, as the number the guest is owed: where that would
+ * have been the held one's, the held one moves and the guest's takes it (the
+ * old `fd` is then left open for the caller to close; `ours` enters the new
+ * one as the emulator's own). `cap` is the guest's limit. The list form
+ * renumbers descriptors allocated together, closing the ones it replaces. */
+int  rootfd_owed(int fd, int min, int cap, int ours);
+void rootfd_owed_list(int *fds, size_t n, int cap);
+/* The held number's entry in /proc/<pid>/fd or fdinfo, or below it (path_walk
+ * answers ENOENT); and for a listing of a host directory, the entry to leave
+ * out, or -1. */
+int  proc_rootfd_hidden(const char *host);
+int  proc_rootfd_dirent(const char *hdir);
+/* Each process's held number, in its registry entry, for the others' views
+ * of its /proc fd directories (proctab.c): -1 for none or unknown. */
+void proctab_rootfd_set(int fd);
+int  proctab_rootfd(s32 pid);
+
 /* The emulated-hardlink scheme (--link2symlink) is compiled where the host
  * needs it -- Android, which refuses link(2) -- or with -DA64_LINK2SYMLINK for
  * testing. Both sys_file.c (the scheme) and path.c (the walker's half of
