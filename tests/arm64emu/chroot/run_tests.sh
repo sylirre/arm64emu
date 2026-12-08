@@ -3301,6 +3301,41 @@ if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
     fi
 fi
 
+# ---- ...and so is a bound socket's directory, for the binding's life: the
+# kernel keeps the address as spelled through it, and another process reads
+# the spelling back to the guest's name by it. bindheld asks the same of it
+# -- hidden, EBADF, past execve; its link resolving all the same, for a
+# spelling read back that no name of the guest's fits -- and what happens
+# when the guest needs its
+# number: given up, the binder still answering its own readback and a reader
+# without the record told nothing wrong; and that a limit past 4096 puts it
+# low, not at the top of the table. Self-checking. Rootfs "/" holds no rootfs,
+# Alpine both; the shared registry is another process's view. ----
+if [ -n "$AGCC" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/bindheld.bin \
+            tests/arm64emu/chroot/fixtures/bindheld.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        bh_hard=$(ulimit -Hn)
+        bh_placed=ok
+        [ "$bh_hard" != unlimited ] && [ "$bh_hard" -lt 8192 ] && bh_placed=skip
+        expect=$'own=ok\nhidden=ok\nchild=ok\ncross=ok\nlong=ok\nexec=ok\ngaveup=ok\nplaced='"$bh_placed"
+        got=$(timeout -k 5 120 "$EMU" chroot -E "TMPDIR=$ARM64EMU_SCRATCH" / \
+                  build/tests/arm64emu/chroot/fixtures/bindheld.bin 2>/dev/null)
+        fixture_verdict "bindheld" "$expect" "$got"
+        if [ -d "$ALPINE" ]; then
+            cp build/tests/arm64emu/chroot/fixtures/bindheld.bin "$ALPINE/tmp/ci_bindheld"
+            for tier in "" "--shared-proc"; do
+                got=$(timeout -k 5 120 "$EMU" chroot $tier -E TMPDIR=/tmp "$ALPINE" \
+                          /tmp/ci_bindheld 2>/dev/null)
+                fixture_verdict "bindheld (rootfs held${tier:+, $tier})" "$expect" "$got"
+            done
+            rm -f "$ALPINE/tmp/ci_bindheld"
+        fi
+        fx_rm build/tests/arm64emu/chroot/fixtures/bindheld.bin
+    else
+        skip_build "fixtures/bindheld"
+    fi
+fi
+
 # ---- ...and, held, the rootfs is reached the way a chroot(2)'d process
 # reaches its root: once the guest runs, the host path to it is walked no
 # more. rootgate runs as the whole of a scratch rootfs <gate>/r, and the

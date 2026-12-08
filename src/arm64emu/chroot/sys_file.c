@@ -1320,7 +1320,7 @@ SYSDEF(openat) {
              * closed the number is anyone's, and an entry left behind would
              * aim a later refresh's ftruncate at whatever opened next. */
             if (pf >= 0) {   /* the number the guest is owed, tracking and all */
-                int nf = rootfd_owed((int)pf, 0, fd_nofile_cap(c->m), 0);
+                int nf = held_owed((int)pf, 0, fd_nofile_cap(c->m), 0);
                 if (nf != (int)pf) {
                     procfs_track_dup(c->m, (int)pf, nf);
                     procfs_unmark_fd(c->m, (int)pf);
@@ -1439,15 +1439,15 @@ void fd_track_close(struct Machine *m, int fd) {
 }
 
 SYSDEF(close) {
-    /* The emulator's held rootfs is not open as far as the guest knows, and
-     * the guard keeps it from being moved onto this number until the host
-     * has closed it (path.c, "the rootfs, held"). */
-    int g = rootfd_guard((int)a0, 0);
+    /* The emulator's held descriptors are not open as far as the guest knows,
+     * and the guard keeps one from being moved onto this number until the
+     * host has closed it (path.c, "the rootfs, held"). */
+    int g = held_guard((int)a0, 0);
     if (g < 0) return (u64)(s64)g;
     fd_track_close(c->m, (int)a0);   /* whatever bookkeeping this number carried */
     int r = close((int)a0);
     u64 ret = r < 0 ? host_err() : 0;
-    rootfd_unguard(g);
+    held_unguard(g);
     return ret;
 }
 
@@ -2237,10 +2237,10 @@ SYSDEF(getdents64) {
      * or ptrace. Each process publishes its own set (proc_foreign_sample). */
     s32 foreign[PROCTAB_FOREIGN];
     int nforeign = 0;
-    /* A process's fd or fdinfo directory: the emulator's held rootfs is in it
-     * and is not the guest's (path.c, "the rootfs, held"). */
-    char hidefd[16];
-    hidefd[0] = 0;
+    /* A process's fd or fdinfo directory: the emulator's held descriptors are
+     * in it and are not the guest's (path.c, "the rootfs, held"). */
+    HeldSnap hide;
+    int hidefd = 0;
     {
         char link[64], hpath[PATH_MAX];
         snprintf(link, sizeof link, "/proc/self/fd/%d", (int)a0);
@@ -2259,8 +2259,7 @@ SYSDEF(getdents64) {
                 nforeign = proc_foreign_tasks(g > 0 ? g : (s32)tp, foreign,
                                               PROCTAB_FOREIGN);
             }
-            int held = c->m->no_proc ? -1 : proc_rootfd_dirent(hpath);
-            if (held >= 0) snprintf(hidefd, sizeof hidefd, "%d", held);
+            hidefd = !c->m->no_proc && proc_held_dirent(hpath, &hide) == 0;
         }
     }
 
@@ -2287,7 +2286,7 @@ SYSDEF(getdents64) {
 #endif
 
     long n;
-    if (is_proc || l2s || nforeign || hidefd[0]) {
+    if (is_proc || l2s || nforeign || hidefd) {
         /* Re-read if a whole batch is filtered away (0 would look like EOF). */
         for (;;) {
             n = syscall(SYS_getdents64, (int)a0, buf, len);
@@ -2319,7 +2318,9 @@ SYSDEF(getdents64) {
                 }
 #endif
                 if (keep && is_proc && !proc_keep_name(nm)) keep = 0;
-                if (keep && hidefd[0] && !strcmp(nm, hidefd)) keep = 0;
+                if (keep && hidefd && nm[0] >= '0' && nm[0] <= '9' &&
+                    held_snap_has(&hide, atoi(nm)))
+                    keep = 0;
                 if (keep && nforeign) {
                     s32 t = (s32)atoi(nm);
                     for (int i = 0; i < nforeign; i++)
@@ -3339,7 +3340,7 @@ static int owner_allowed(s32 id, int pgrp) {
 
 SYSDEF(fcntl) {
     int fd = (int)a0, cmd = (int)a1;
-    if (fd == path_rootfd()) return (u64)(s64)-EBADF;   /* not the guest's */
+    if (path_held(fd)) return (u64)(s64)-EBADF;   /* not the guest's */
     switch (cmd) {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC: {
@@ -3531,7 +3532,7 @@ SYSDEF(fcntl) {
 }
 
 SYSDEF(dup) {
-    if ((int)a0 == path_rootfd()) return (u64)(s64)-EBADF;   /* not the guest's */
+    if (path_held((int)a0)) return (u64)(s64)-EBADF;   /* not the guest's */
     int r = dup((int)a0);
     if (r >= 0 && !fd_within_limit(c, &r)) return (u64)(s64)-EMFILE;
     if (r < 0) return host_err();
@@ -3555,14 +3556,15 @@ SYSDEF(dup3) {
     if (flags & ~O_CLOEXEC) return (u64)(s64)-EINVAL;
     if ((u32)a0 == (u32)a1) return (u64)(s64)-EINVAL;
     if ((u32)a1 >= (u32)fd_nofile_cap(c->m)) return (u64)(s64)-EBADF;
-    if (oldfd == path_rootfd() || fcntl(oldfd, F_GETFD) < 0) return (u64)(s64)-EBADF;
-    /* A newfd that is the emulator's held rootfs is a free number to the
-     * guest: the held one moves out of its way first, and the guard keeps a
-     * move from landing on newfd until the host has installed it (path.c). */
-    int g = rootfd_guard(newfd, 1);
+    if (path_held(oldfd) || fcntl(oldfd, F_GETFD) < 0) return (u64)(s64)-EBADF;
+    /* A newfd that is one of the emulator's held descriptors is a free number
+     * to the guest: the rootfs moves out of its way first, a binding's
+     * directory is given up, and the guard keeps a move from landing on newfd
+     * until the host has installed it (path.c). */
+    int g = held_guard(newfd, 1);
     int r = dup3(oldfd, newfd, flags);
     u64 err = r < 0 ? host_err() : 0;
-    rootfd_unguard(g);
+    held_unguard(g);
     if (r < 0) return err;          /* nothing replaced, nothing to unmark */
     /* dup2/dup3 *replace* newfd, so whatever it named is gone -- dropped only
      * now, once the host has really replaced it, so that no failure can leave

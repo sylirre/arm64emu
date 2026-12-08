@@ -429,12 +429,13 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_vhangup, "vhangup" }, { G_NR_vmsplice, "vmsplice" },
 };
 
-/* ---- the emulator's held rootfs, named by the guest ----------------------
+/* ---- the emulator's held descriptors, named by the guest -----------------
  *
- * The one descriptor the emulator keeps in the guest's table for the session
- * (path.c, "the rootfs, held") is, to the guest, a number with nothing open
- * at it -- and the host would answer for it whatever an O_PATH directory
- * answers. Most calls refuse an O_PATH descriptor anyway, EBADF, as if it were
+ * The descriptors the emulator keeps in the guest's table for long -- the
+ * rootfs, for the session, and each bound socket's directory, for the
+ * binding (path.c, "the rootfs, held") -- are, to the guest, numbers with
+ * nothing open at them, and the host would answer for one whatever an O_PATH
+ * directory answers. Most calls refuse an O_PATH descriptor anyway, EBADF, as if it were
  * not open (fdget); those that take one (fstat, fstatfs, fchdir, every *at
  * call's dirfd, SCM_RIGHTS) would have shown it. So a call that names it as
  * a descriptor is answered EBADF here, before its handler -- every call, from
@@ -442,7 +443,7 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
  * (strace_fd_args), with the kernel's exceptions: a dirfd is looked at only
  * for a relative or empty path (utimensat's NULL included), an anonymous
  * mmap ignores its descriptor, and dup3's newfd is the guest's to take (the
- * handler moves ours out of its way), so dup3 is its handler's to judge whole
+ * handler moves or gives up ours), so dup3 is its handler's to judge whole
  * (EINVAL before EBADF). waitid names a pidfd as an id. Close, dup, fcntl and
  * dup3 say so again where they act (sys_file.c), under the guard that keeps
  * the number from moving meanwhile; SCM_RIGHTS's descriptors are judged
@@ -450,15 +451,13 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
  * another process's, against that process's own (sys_proc.c). */
 static u8 g_fdargs[G_NR_MAX], g_dirargs[G_NR_MAX];
 
-static int names_rootfd(CPU *c, u64 nr, const u64 *av) {
+static int names_held(CPU *c, u64 nr, const u64 *av) {
     if (nr >= G_NR_MAX) return 0;
     u8 fm = g_fdargs[nr], dm = g_dirargs[nr];
     if (!(fm | dm) && nr != G_NR_waitid) return 0;
-    int held = path_rootfd();
-    if (held < 0) return 0;
-    if (nr == G_NR_waitid) return (s32)av[0] == G_P_PIDFD && (s32)av[1] == held;
+    if (nr == G_NR_waitid) return (s32)av[0] == G_P_PIDFD && path_held((s32)av[1]);
     for (int i = 0; i < 6; i++) {
-        if ((s32)av[i] != held) continue;
+        if (!((fm | dm) & (1u << i)) || !path_held((s32)av[i])) continue;
         if (fm & (1u << i)) {
             if (nr == G_NR_mmap && (av[3] & 0x20 /* MAP_ANONYMOUS */)) continue;
             return 1;
@@ -755,8 +754,8 @@ void syscall_dispatch(CPU *c) {
         ret = (u64)scret;   /* filtered out: the call never runs */
     } else if (nr == (u64)-1 && scwork) {
         ret = c->x[0];   /* no call: x0 as the tracer left it, or -ENOSYS */
-    } else if (fn && UNLIKELY(names_rootfd(c, nr, av))) {
-        ret = (u64)(s64)-EBADF;   /* the emulator's held rootfs: not open, to the guest */
+    } else if (fn && UNLIKELY(names_held(c, nr, av))) {
+        ret = (u64)(s64)-EBADF;   /* the emulator's held set: not open, to the guest */
     } else if (fn) {
         /* A handler may block for a long time (read, wait4, futex), and while it
          * does this thread cannot run generated code, so its D-TLB must stop

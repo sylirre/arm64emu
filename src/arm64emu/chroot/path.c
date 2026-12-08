@@ -1518,10 +1518,12 @@ unsigned path_host_root(struct Machine *m, const char *canon) {
  * stops being searchable keeps working, as a chroot(2)'d process does
  * (fixtures/rootgate.c).
  *
- * It is the one descriptor the emulator keeps from startup to the end (a
- * bound socket's long spelling keeps its directory for the binding's life,
- * sys_net.c, sun_note), and guest fd == host fd, so it sits in the guest's
- * table and is kept out of the guest's way:
+ * It is the one descriptor the emulator keeps from startup to the end, and
+ * guest fd == host fd, so it sits in the guest's table and is kept out of
+ * the guest's way. So are the others it keeps for long -- a bound socket's
+ * directory, for the binding's life (sys_net.c, sun_reserve; "the bindings'
+ * directories" below), the one way they differ said there -- and together
+ * they are the HELD set:
  *
  *   - Where it sits: at the guest's descriptor limit, where a guest can
  *     never hold a number (fd_nofile_cap, sys.h), and a guest that raises
@@ -1531,29 +1533,31 @@ unsigned path_host_root(struct Machine *m, const char *canon) {
  *     open, and fork copies the table, so a descriptor at a limit of 2^20
  *     would cost every fork 8 MB. A guest whose table fills up to it is
  *     owed its number next, which the host cannot give: every descriptor
- *     handed to the guest passes through rootfd_owed (sys.h,
+ *     handed to the guest passes through held_owed (sys.h,
  *     fd_within_limit), and one that landed above it takes its number while
  *     it moves above.
  *
- *   - Not the guest's: to a guest that names it, it is a descriptor that is
- *     not open. Every call that takes it as a descriptor answers EBADF
- *     (syscall.c, names_rootfd; SCM_RIGHTS, sys_net.c; another process's,
+ *   - Not the guest's: to a guest that names one, it is a descriptor that
+ *     is not open. Every call that takes it as a descriptor answers EBADF
+ *     (syscall.c, names_held; SCM_RIGHTS, sys_net.c; another process's,
  *     pidfd_getfd), close, dup3 and fcntl where they act (sys_file.c);
  *     /proc/<pid>/fd and fdinfo neither list it nor resolve it
- *     (proc_rootfd_hidden, proc_rootfd_dirent: another process's number is
- *     published in the registry, proctab_rootfd); execve's close-on-exec
- *     sweep passes it by. (fixtures/heldfd.c asks them, at every number the
- *     descriptor passes through.)
+ *     (proc_held_hidden, proc_held_dirent: another process's set is
+ *     published in the registry, proctab_held_set) -- but for a binding's
+ *     fd link, which the binding's address names (below); execve's
+ *     close-on-exec sweep passes it by. (fixtures/heldfd.c asks them, at
+ *     every number the rootfs passes through; fixtures/bindheld.c of the
+ *     bindings'.)
  *
  *   - Moved off a number the guest installs a descriptor at (dup3), off a
  *     raised limit and out of the way of a number the guest is owed, by
- *     rootfd_move and rootfd_owed: to the lowest free number above.
+ *     rootfd_move and held_owed: to the lowest free number above.
  *     That is where containment is at stake, since a lookup that met the
  *     guest's descriptor at our number would resolve beneath whatever
  *     directory the guest put there, and a guest close that met ours would
  *     take it away. So the number is read only inside a window (fdwin,
  *     which every lookup through it holds), the guest's close and dup3 hold
- *     the guard (rootfd_guard) from their check of the number until the
+ *     the guard (held_guard) from their check of the number until the
  *     host is done, and a move holds both exclusively: neither a lookup
  *     nor a guest's close or dup3 ever meets the number mid-move.
  *
@@ -2010,20 +2014,20 @@ void fdheld_fork_child(void) {
     rootfd_fork_child();
 }
 
-/* ---- the held rootfs: its number (the story is above held_root) ---------- */
+/* ---- the held descriptors: their numbers (the story is above held_root) -- */
 
-#define ROOTFD_TOP   4096   /* the highest guest limit it is moved above */
+#define ROOTFD_TOP   4096   /* the highest guest limit the rootfs is moved above */
 #define ROOTFD_FLOOR 1024   /* where it sits while the guest's limit is past that */
 
-/* The guard a guest close or dup3 holds shared, a move exclusively. Not the
- * fork barrier: a close can block (a lingering socket), and that must not
- * hold up a fork. */
+/* The guard a guest close or dup3 holds shared, a change to the held set
+ * exclusively. Not the fork barrier: a close can block (a lingering socket),
+ * and that must not hold up a fork. */
 static pthread_rwlock_t rootfd_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 static void rootfd_fork_child(void) {
     /* A sibling's guard, or a move another thread was waiting to make, came
-     * across held by nobody. The number itself is consistent: a move holds
-     * the fork barrier while it changes it. */
+     * across held by nobody. The numbers themselves are consistent: a change
+     * holds the fork barrier while it makes it. */
     pthread_rwlock_init(&rootfd_lock, NULL);
 }
 
@@ -2033,10 +2037,10 @@ static int rootfd_cap(const struct Machine *m) {
     return n > (u64)INT_MAX ? INT_MAX : (int)n;
 }
 
-/* The lowest number the held rootfs may take for a guest limit of `cap`: the
- * limit itself up to ROOTFD_TOP, ROOTFD_FLOOR past it; below the host's own
- * limit either way (the host runs at its hard one, rlim_nofile_unbind), and
- * past stdio. */
+/* The lowest number a held descriptor may take for a guest limit of `cap`:
+ * the limit itself up to ROOTFD_TOP, ROOTFD_FLOOR past it; below the host's
+ * own limit either way (the host runs at its hard one, rlim_nofile_unbind),
+ * and past stdio. */
 static int rootfd_floor(int cap) {
     int f = cap <= ROOTFD_TOP ? cap : ROOTFD_FLOOR;
     struct rlimit rl;
@@ -2045,6 +2049,140 @@ static int rootfd_floor(int cap) {
         f = (int)rl.rlim_cur - 1;
     return f < 3 ? 3 : f;
 }
+
+/* ---- the bindings' directories ----
+ *
+ * A pathname socket is bound through its directory's descriptor, and the
+ * kernel keeps that spelling, "/proc/<pid>/fd/<n>/<name>", as the socket's
+ * address for good; sys_net.c (sun_reserve) holds the descriptor for the
+ * binding's life so that another process can still read the spelling back to
+ * the guest's name. Held as the rootfs is -- in the band from rootfd_floor
+ * up, hidden, EBADF to the guest, past execve -- with one difference: the
+ * number is in the spelling, so it never moves. A number the guest takes
+ * (dup3 onto it) or is owed (held_owed) is given up instead: closed, and the
+ * record that held it told so through its slot (*g_bindown[], set to -1).
+ * The binder still answers its own readback from the record; another
+ * process, told by the registry that the number is no longer held, leaves
+ * the spelling as it stands.
+ *
+ * And one difference to the guest: the spelling is a name the kernel hands
+ * out -- getsockname, getpeername, a datagram's source -- and it reaches the
+ * guest as it stands wherever the guest's own name will not fit sun_path, or
+ * where the reader is a translator of the guest's own (the native tier run
+ * under this one, proot) with no record of the bind. There the link is the
+ * one thing that gives the spelling a meaning, so a binding's
+ * /proc/<pid>/fd/<n> resolves, for the binder and for any other process, to
+ * the guest's name of the directory (proc_held_hidden). Listed it is not,
+ * and its fdinfo entry, which no name hands out, is not there either. */
+#define BIND_HELD_MAX 256
+static int g_bindbase = -1;                 /* the band's first number; -1 none */
+static u32 g_bindbits[BIND_HELD_MAX / 32];  /* the numbers held, from it */
+static int *g_bindown[BIND_HELD_MAX];       /* each one's record slot, or NULL */
+
+/* Where the band starts for a guest limit of `cap`: where the rootfs would
+ * sit, or lower, so that the band fits below the host's own limit -- which,
+ * where it is the guest's (a hard limit the guest is already at), puts it
+ * where the guest can reach it, the case the give-up is for. */
+static int bind_floor(int cap) {
+    int f = rootfd_floor(cap);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+        rl.rlim_cur <= (rlim_t)INT_MAX && f > (int)rl.rlim_cur - BIND_HELD_MAX)
+        f = (int)rl.rlim_cur - BIND_HELD_MAX;
+    return f < 3 ? 3 : f;
+}
+
+static int bind_held(int fd) {
+    int base = __atomic_load_n(&g_bindbase, __ATOMIC_ACQUIRE);
+    if (base < 0 || fd < base || fd >= base + BIND_HELD_MAX) return 0;
+    unsigned i = (unsigned)(fd - base);
+    return (__atomic_load_n(&g_bindbits[i / 32], __ATOMIC_ACQUIRE) >> (i % 32)) & 1;
+}
+
+/* What this process holds, for its registry entry and for path_held_of. */
+static void held_snap_own(HeldSnap *s) {
+    s->rootfd = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+    s->bindbase = __atomic_load_n(&g_bindbase, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < BIND_HELD_MAX / 32; i++)
+        s->bindbits[i] = __atomic_load_n(&g_bindbits[i], __ATOMIC_ACQUIRE);
+}
+
+/* Publish the held set after a change, inside the change: two published out
+ * of order would leave the older one in the registry. */
+static void held_publish(void) {
+    HeldSnap s;
+    held_snap_own(&s);
+    proctab_held_set(&s);
+}
+
+/* Give up the binding's directory at `fd`, with both locks held exclusively:
+ * closed, its record told, and out of the set. */
+static void bind_give_up_locked(int fd) {
+    unsigned i = (unsigned)(fd - g_bindbase);
+    int *own = g_bindown[i];
+    g_bindown[i] = NULL;
+    if (own) __atomic_store_n(own, -1, __ATOMIC_RELEASE);
+    __atomic_and_fetch(&g_bindbits[i / 32], ~(1u << (i % 32)), __ATOMIC_RELEASE);
+    close(fd);
+}
+
+static void bind_give_up(int fd) {
+    pthread_rwlock_wrlock(&rootfd_lock);
+    pthread_rwlock_wrlock(&fdwin_lock);
+    if (bind_held(fd)) {
+        bind_give_up_locked(fd);
+        held_publish();
+    }
+    pthread_rwlock_unlock(&fdwin_lock);
+    pthread_rwlock_unlock(&rootfd_lock);
+}
+
+int path_bind_hold(const struct Machine *m, int dfd, int *slot) {
+    *slot = -1;
+    if (g_fdwin_depth) return -1;   /* the change waits out every window */
+    pthread_rwlock_wrlock(&rootfd_lock);
+    pthread_rwlock_wrlock(&fdwin_lock);
+    int floor = bind_floor(rootfd_cap(m)), any = 0, got = -1;
+    for (int i = 0; i < BIND_HELD_MAX / 32 && !any; i++) any = g_bindbits[i] != 0;
+    if (!any) __atomic_store_n(&g_bindbase, floor, __ATOMIC_RELEASE);
+    int base = g_bindbase;
+    /* Above the guest's limit where the band still reaches past it (a limit
+     * raised since the band was placed), else anywhere in it. */
+    int nfd = floor > base ? fcntl(dfd, F_DUPFD_CLOEXEC, floor) : -1;
+    if (nfd < 0 || nfd >= base + BIND_HELD_MAX) {
+        if (nfd >= 0) close(nfd);
+        nfd = fcntl(dfd, F_DUPFD_CLOEXEC, base);
+    }
+    if (nfd >= base + BIND_HELD_MAX) {
+        close(nfd);   /* past the band: the binding goes unheld */
+    } else if (nfd >= 0) {
+        unsigned i = (unsigned)(nfd - base);
+        g_bindown[i] = slot;
+        __atomic_store_n(slot, nfd, __ATOMIC_RELEASE);
+        __atomic_or_fetch(&g_bindbits[i / 32], 1u << (i % 32), __ATOMIC_RELEASE);
+        held_publish();
+        got = nfd;
+    }
+    pthread_rwlock_unlock(&fdwin_lock);
+    pthread_rwlock_unlock(&rootfd_lock);
+    return got;
+}
+
+void path_bind_release(int *slot) {
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) < 0) return;
+    pthread_rwlock_wrlock(&rootfd_lock);
+    pthread_rwlock_wrlock(&fdwin_lock);
+    int fd = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (fd >= 0 && bind_held(fd) && g_bindown[fd - g_bindbase] == slot) {
+        bind_give_up_locked(fd);   /* the same steps: closed, told, out */
+        held_publish();
+    }
+    __atomic_store_n(slot, -1, __ATOMIC_RELEASE);
+    pthread_rwlock_unlock(&fdwin_lock);
+    pthread_rwlock_unlock(&rootfd_lock);
+}
+
+/* ---- the rootfs ---- */
 
 /* Hold the rootfs (the story is above held_root). Once, at startup, before
  * any guest code: after the inherited descriptors are closed, and after the
@@ -2073,47 +2211,65 @@ static void rootfd_move(int from, int at) {
         int nfd = fcntl(from, F_DUPFD_CLOEXEC, at);
         __atomic_store_n(&g_rootfd, nfd >= 0 ? nfd : -1, __ATOMIC_RELEASE);
         close(from);
+        held_publish();
     }
-    int now = __atomic_load_n(&g_rootfd, __ATOMIC_RELAXED);
     pthread_rwlock_unlock(&fdwin_lock);
     pthread_rwlock_unlock(&rootfd_lock);
-    proctab_rootfd_set(now);
 }
 
 int path_rootfd(void) { return __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE); }
 
-/* The held number of guest process `pid`: ours, or what its registry entry
- * says. -1 for none, or for a process the registry does not know. */
-int path_rootfd_of(s32 pid) {
-    return pid == (s32)getpid() ? path_rootfd() : proctab_rootfd(pid);
+/* ---- the held set, to the guest ---- */
+
+int path_held(int fd) {
+    return fd >= 0 && (fd == __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE) || bind_held(fd));
+}
+
+int held_snap_has(const HeldSnap *s, int fd) {
+    if (fd < 0) return 0;
+    if (fd == s->rootfd) return 1;
+    if (s->bindbase < 0 || fd < s->bindbase || fd >= s->bindbase + BIND_HELD_MAX) return 0;
+    unsigned i = (unsigned)(fd - s->bindbase);
+    return (s->bindbits[i / 32] >> (i % 32)) & 1;
+}
+
+int path_held_snap(s32 pid, HeldSnap *s) {
+    if (pid == (s32)getpid()) { held_snap_own(s); return 0; }
+    return proctab_held_get(pid, s);
+}
+
+int path_held_of(s32 pid, int fd) {
+    HeldSnap s;
+    if (path_held_snap(pid, &s) < 0) return -1;
+    return held_snap_has(&s, fd);
 }
 
 /* The guest is about to close `fd` (install 0) or install a descriptor at it
- * (install 1, dup3). A close of the held number is refused (-EBADF: not a
- * descriptor the guest has); an install moves the held one out of the way
- * first. Otherwise returns a token for rootfd_unguard, the guard held until
- * then, so that no move can bring the held number to `fd` while the host
- * call is on its way. */
-int rootfd_guard(int fd, int install) {
-    if (__atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE) < 0)
-        return 0;   /* none held, and none ever will be again */
+ * (install 1, dup3). A close of a held number is refused (-EBADF: not a
+ * descriptor the guest has); an install moves the held rootfs out of the way
+ * first, or gives a binding's directory up. Otherwise returns a token for
+ * held_unguard, the guard held until then, so that no change can bring a
+ * held number to `fd` while the host call is on its way. */
+int held_guard(int fd, int install) {
     for (;;) {
         pthread_rwlock_rdlock(&rootfd_lock);
         int held = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
-        if (fd != held) return 1;
+        if (fd != held && !bind_held(fd)) return 1;
         pthread_rwlock_unlock(&rootfd_lock);
         if (!install) return -EBADF;
-        rootfd_move(held, held + 1);
+        if (fd == held) rootfd_move(held, held + 1);
+        else bind_give_up(fd);
     }
 }
 
-void rootfd_unguard(int token) {
+void held_unguard(int token) {
     if (token > 0) pthread_rwlock_unlock(&rootfd_lock);
 }
 
-/* The guest's descriptor limit changed: a held number the new limit reaches
+/* The guest's descriptor limit changed: a held rootfs the new limit reaches
  * moves above it, while the limit is one the kernel's table can be stretched
- * to cheaply (ROOTFD_TOP). */
+ * to cheaply (ROOTFD_TOP). The bindings' directories stay where they are
+ * (their numbers are spelled); one the guest comes to need is given up. */
 void path_rootfd_limit(struct Machine *m) {
     int held = path_rootfd();
     int cap = rootfd_cap(m);
@@ -2121,55 +2277,76 @@ void path_rootfd_limit(struct Machine *m) {
     rootfd_move(held, rootfd_floor(cap));
 }
 
-/* A process that closed it with everything else it inherited (the IPC
- * broker): there is none to use. */
-/* `fd`, a descriptor the host has just allocated for the guest -- the lowest
- * number free at or above `min` -- as the number the guest is owed. To the
- * guest the held rootfs's number is free, and where the guest's limit is past
- * ROOTFD_TOP it is a number the guest can reach: one whose table is full below
- * it is owed that number next, and the host has handed out the one above. So
- * the held descriptor moves above `fd` and the guest's takes its number:
- * returned, with `fd` left open for the caller to close (or, `ours`, both
- * entered as the emulator's own: fdheld). `fd` itself otherwise -- and when
- * there is no room above, or the caller is inside a window, which a move
- * waits out. */
-int rootfd_owed(int fd, int min, int cap, int ours) {
-    int held = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
-    if (held < 0 || fd <= held || held < min || held >= cap || g_fdwin_depth) return fd;
-    pthread_rwlock_wrlock(&rootfd_lock);
-    pthread_rwlock_wrlock(&fdwin_lock);
-    int got = fd, now = __atomic_load_n(&g_rootfd, __ATOMIC_RELAXED);
-    if (now >= min && now < fd && now < cap) {   /* still below it */
-        int nfd = fcntl(now, F_DUPFD_CLOEXEC, fd + 1);
-        if (nfd >= 0) {
-            int fl = fcntl(fd, F_GETFD);
-            if (dup3(fd, now, fl > 0 && (fl & FD_CLOEXEC) ? O_CLOEXEC : 0) == now) {
-                __atomic_store_n(&g_rootfd, nfd, __ATOMIC_RELEASE);
-                if (ours) fdheld_add(now);
-                got = now;
-            } else {
-                close(nfd);
-            }
+/* The lowest held number in [min, below), or -1. */
+static int held_lowest(int min, int below) {
+    int best = -1, r = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+    if (r >= min && r < below) best = r;
+    int base = __atomic_load_n(&g_bindbase, __ATOMIC_ACQUIRE);
+    if (base < 0 || base >= below) return best;
+    for (int w = 0; w < BIND_HELD_MAX / 32; w++) {
+        u32 bits = __atomic_load_n(&g_bindbits[w], __ATOMIC_ACQUIRE);
+        while (bits) {
+            int n = base + w * 32 + __builtin_ctz(bits);
+            bits &= bits - 1;
+            if (n >= below) return best;
+            if (n >= min) return best < 0 || n < best ? n : best;
         }
     }
-    now = __atomic_load_n(&g_rootfd, __ATOMIC_RELAXED);
+    return best;
+}
+
+/* `fd`, a descriptor the host has just allocated for the guest -- the lowest
+ * number free at or above `min` -- as the number the guest is owed. To the
+ * guest the held numbers are free, and where the guest's limit reaches them
+ * (past ROOTFD_TOP, or raised since a binding was held) one whose table is
+ * full below it is owed the lowest of them next, and the host has handed out
+ * a number above. So the guest's descriptor takes that number: the held
+ * rootfs moves above `fd`, a binding's directory is given up. Returned, with
+ * `fd` left open for the caller to close (or, `ours`, the new one entered as
+ * the emulator's own: fdheld). `fd` itself otherwise -- and when there is no
+ * room above, or the caller is inside a window, which a change waits out. */
+int held_owed(int fd, int min, int cap, int ours) {
+    int below = fd < cap ? fd : cap;
+    if (g_fdwin_depth || held_lowest(min, below) < 0) return fd;
+    pthread_rwlock_wrlock(&rootfd_lock);
+    pthread_rwlock_wrlock(&fdwin_lock);
+    int got = fd, h = held_lowest(min, below);   /* still below it? */
+    if (h >= 0) {
+        int fl = fcntl(fd, F_GETFD);
+        int cl = fl > 0 && (fl & FD_CLOEXEC) ? O_CLOEXEC : 0;
+        if (h == __atomic_load_n(&g_rootfd, __ATOMIC_RELAXED)) {
+            int nfd = fcntl(h, F_DUPFD_CLOEXEC, fd + 1);
+            if (nfd >= 0) {
+                if (dup3(fd, h, cl) == h) {
+                    __atomic_store_n(&g_rootfd, nfd, __ATOMIC_RELEASE);
+                    got = h;
+                } else {
+                    close(nfd);
+                }
+            }
+        } else {
+            bind_give_up_locked(h);
+            if (dup3(fd, h, cl) == h) got = h;
+        }
+        if (got == h && ours) fdheld_add(h);
+        held_publish();
+    }
     pthread_rwlock_unlock(&fdwin_lock);
     pthread_rwlock_unlock(&rootfd_lock);
-    if (got != fd) proctab_rootfd_set(now);
     return got;
 }
 
 /* The same for descriptors the host allocated together, in increasing order
  * (a pipe's, SCM_RIGHTS's), each replaced in `fds` and the replaced ones
- * closed: once one has taken the held number, the number it left is the
+ * closed: once one has taken a held number, the number it left is the
  * lowest free one, owed to the next -- as the kernel would have handed them
  * out with nothing of ours in the way. */
-void rootfd_owed_list(int *fds, size_t n, int cap) {
+void held_owed_list(int *fds, size_t n, int cap) {
     int moved = 0;
     for (size_t i = 0; i < n; i++) {
         int f = fds[i];
         if (f < 0) continue;
-        int g = rootfd_owed(f, 0, cap, 0);
+        int g = held_owed(f, 0, cap, 0);
         if (g != f) {
             close(f);
             fds[i] = g;
@@ -2188,21 +2365,29 @@ void rootfd_owed_list(int *fds, size_t n, int cap) {
     }
 }
 
-void path_rootfd_forget(void) {
+/* A process that closed them with everything else it inherited (the IPC
+ * broker): there are none to use. */
+void path_held_forget(void) {
     __atomic_store_n(&g_rootfd, -1, __ATOMIC_RELEASE);
+    for (int i = 0; i < BIND_HELD_MAX; i++) g_bindown[i] = NULL;
+    for (int i = 0; i < BIND_HELD_MAX / 32; i++)
+        __atomic_store_n(&g_bindbits[i], 0, __ATOMIC_RELEASE);
 }
 
-/* Is `host`, a path in the passthrough /proc zone, the held number's entry in
+/* Is `host`, a path in the passthrough /proc zone, a held number's entry in
  * a process's fd or fdinfo directory, or anything below it? Those are not the
- * guest's (path_walk answers them ENOENT). */
-int proc_rootfd_hidden(const char *host) {
+ * guest's (path_walk answers them ENOENT) -- but for the fd link of a
+ * binding's directory, which the binding's address names ("the bindings'
+ * directories"). */
+int proc_held_hidden(const char *host) {
     if (strncmp(host, "/proc/", 6) ||
         (!strstr(host + 5, "/fd/") && !strstr(host + 5, "/fdinfo/")))
         return 0;
     s32 pid = (s32)getpid();
     const char *tail = proc_self_tail(host);
     if (!tail && !(tail = proc_other_tail(host, &pid))) return 0;
-    if (!strncmp(tail, "fd/", 3)) tail += 3;
+    int link = 0;
+    if (!strncmp(tail, "fd/", 3)) tail += 3, link = 1;
     else if (!strncmp(tail, "fdinfo/", 7)) tail += 7;
     else return 0;
     if (*tail < '0' || *tail > '9' || proc_num_bad(tail)) return 0;
@@ -2210,13 +2395,15 @@ int proc_rootfd_hidden(const char *host) {
     for (; *tail >= '0' && *tail <= '9'; tail++)
         if ((n = n * 10 + (*tail - '0')) > 0x7fffffff) return 0;
     if (*tail && *tail != '/') return 0;
-    int held = path_rootfd_of(pid);
-    return held >= 0 && n == held;
+    HeldSnap s;
+    if (path_held_snap(pid, &s) < 0 || !held_snap_has(&s, (int)n)) return 0;
+    return !link || (int)n == s.rootfd;
 }
 
-/* For a listing of host directory `hdir`: the held number of the process
- * whose fd or fdinfo directory it is -- the entry to leave out -- or -1. */
-int proc_rootfd_dirent(const char *hdir) {
+/* For a listing of host directory `hdir`: when it is a process's fd or fdinfo
+ * directory, that process's held set -- the entries to leave out -- in *s,
+ * and 0; -1 otherwise. */
+int proc_held_dirent(const char *hdir, HeldSnap *s) {
     char p[PATH_MAX];
     if (strncmp(hdir, "/proc/", 6) || strlen(hdir) + 3 > sizeof p) return -1;
     snprintf(p, sizeof p, "%s/0", hdir);   /* a name in it, for the parse */
@@ -2224,7 +2411,7 @@ int proc_rootfd_dirent(const char *hdir) {
     const char *tail = proc_self_tail(p);
     if (!tail && !(tail = proc_other_tail(p, &pid))) return -1;
     if (strcmp(tail, "fd/0") && strcmp(tail, "fdinfo/0")) return -1;
-    return path_rootfd_of(pid);
+    return path_held_snap(pid, s);
 }
 
 /* A path spelling of a pinned target, for the syscalls with no *at form at all
@@ -2417,7 +2604,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         ssize_t tn;
         r = canon_to_host(m, canon, hostbuf, NULL, NULL);
         if (r < 0) return r;
-        if (proc_rootfd_hidden(hostbuf)) return -ENOENT;   /* not the guest's */
+        if (proc_held_hidden(hostbuf)) return -ENOENT;   /* not the guest's */
         /* /proc self-link: splice in the guest target. The zone can be reached
          * under another name -- a sandbox that bound or pivot_root'd the rootfs
          * elsewhere asks for /newroot/proc/self/exe -- and the host path a
@@ -2515,10 +2702,10 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
     int plain = 0;
     int r = canon_to_host(m, canon, host_out, NULL, &plain);   /* -bind > /dev,/proc > rootfs */
     if (r < 0) return r;
-    /* The emulator's held rootfs in a /proc fd directory is no descriptor of
-     * the guest's (path_rootfd_init); a final component the walk did not
+    /* The emulator's held descriptors in a /proc fd directory are none of
+     * the guest's (proc_held_hidden); a final component the walk did not
      * look at above (one not to be followed) is asked here. */
-    if (proc_rootfd_hidden(host_out)) return -ENOENT;
+    if (proc_held_hidden(host_out)) return -ENOENT;
     if (fast && (!plain || want_dir)) { *fast = 0; return 0; }
     if (want_dir && !((flags & PATH_CREATE_NAME) && slash_last)) {
         struct stat st;

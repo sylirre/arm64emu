@@ -165,26 +165,31 @@ static void abs_tag_out(CPU *c, struct sockaddr_un *un, socklen_t *sl, size_t po
  * bind. (A program comparing the readback with what it bound -- a datagram
  * service replying to its client's address -- is the casualty.)
  *
- * So, as the native tier does: the descriptor named in the spelling is the binder's
- * own, kept above every number the guest can hold for as long as the socket
- * is open in this process, which makes the spelling resolvable by any process
- * of the user while the binding lasts; and the binder records what the guest
- * bound. Read back, the record answers first -- by the socket's inode for its
- * own getsockname, by the spelling for a reader that holds no such socket --
- * then the spelling is resolved through the binder's descriptor to the
- * directory's guest name. A stale one, its binder gone, stays as it is: not
- * the guest's name, but nobody's host path either. The record is per process
- * (a fork child inherits it with the socket and the descriptor); a binding's
- * descriptor is given back once its socket is not open here any more, which
- * every bind looks for (sun_sweep) since close(2) tells us nothing. */
+ * So, as the native tier does: the descriptor named in the spelling is the
+ * binder's own, one of its held descriptors (path.c, "the bindings'
+ * directories": above every number the guest can hold, hidden, past execve)
+ * for as long as the socket is open in this process, which makes the
+ * spelling resolvable by any process of the user while the binding lasts;
+ * and the binder records what the guest bound. Read back, the record answers
+ * first -- by the socket's inode for its own getsockname, by the spelling
+ * for a reader that holds no such socket -- then the spelling is resolved
+ * through the binder's descriptor to the directory's guest name, if the
+ * binder's registry entry says it still holds that number. A stale one, its
+ * binder gone or its number given up to the guest (whose it then is), stays
+ * as it is: not the guest's name, but nobody's host path either. The record
+ * is per process (a fork child inherits it with the socket and the
+ * descriptor); it is made before the bind, so the descriptor has an owner to
+ * be given up through from the moment it is held, and it gives the
+ * descriptor back once its socket is not open here any more, which every
+ * bind looks for (sun_sweep) since close(2) tells us nothing. */
 #define SUN_PATH_LEN 108
 #define SUN_REC_MAX  256
 
 typedef struct {
     int state;                 /* 0 free, 1 being written, 2 published */
-    int dfd;                   /* the directory, held for the binding; -1 none */
-    dev_t ddev;                /* ...and what it was: the number may have gone */
-    ino_t dino;                /*    to the guest since (a closefrom, an exec) */
+    int dfd;                   /* the directory, held for the binding
+                                * (path_bind_hold, which sets it -1 when it
+                                * gives the number up); -1 none */
     unsigned long long ino;    /* the bound socket's inode in sockfs */
     unsigned slen, glen;
     char stored[SUN_PATH_LEN]; /* what the kernel keeps */
@@ -197,15 +202,6 @@ static unsigned long long sock_ino(int fd) {
     struct stat st;
     return fd >= 0 && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode)
                ? (unsigned long long)st.st_ino : 0;
-}
-
-/* Close a record's descriptor if it is still the one the record took. */
-static void sun_drop_fd(SunRec *e) {
-    struct stat st;
-    if (e->dfd >= 0 && fstat(e->dfd, &st) == 0 && st.st_dev == e->ddev &&
-        st.st_ino == e->dino)
-        close(e->dfd);
-    e->dfd = -1;
 }
 
 /* Free the records of sockets this process no longer has open. */
@@ -242,39 +238,47 @@ static void sun_sweep(void) {
         if (open || !__atomic_compare_exchange_n(&e->state, &st, 1, 0,
                                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
-        sun_drop_fd(e);
+        path_bind_release(&e->dfd);
         __atomic_store_n(&e->state, 0, __ATOMIC_RELEASE);
     }
 }
 
-/* Record what socket `fd` was bound as. `dfd` is the directory the spelling
- * names, which the record holds from here on (or closes, with no room). */
-static void sun_note(int fd, const char *stored, const char *guest, int dfd) {
-    size_t sl = strlen(stored), gl = strlen(guest);
-    struct stat dst;
+/* A record for a bind about to be made, or NULL when there is no room (the
+ * readback then falls back to the spelling). */
+static SunRec *sun_reserve(void) {
     sun_sweep();
-    if (sl >= SUN_PATH_LEN || gl >= SUN_PATH_LEN || fstat(dfd, &dst) < 0) {
-        fdheld_close(dfd);
-        return;
-    }
     for (int i = 0; i < SUN_REC_MAX; i++) {
         SunRec *e = &g_sun[i];
         int st = 0;
-        if (!__atomic_compare_exchange_n(&e->state, &st, 1, 0, __ATOMIC_ACQ_REL,
-                                         __ATOMIC_RELAXED))
-            continue;
-        memcpy(e->stored, stored, sl + 1);
-        memcpy(e->guest, guest, gl + 1);
-        e->slen = (unsigned)sl;
-        e->glen = (unsigned)gl;
-        e->ino = sock_ino(fd);
-        e->ddev = dst.st_dev;
-        e->dino = dst.st_ino;
-        e->dfd = fdheld_forget(dfd);   /* the record's now, a fork child's too */
-        __atomic_store_n(&e->state, 2, __ATOMIC_RELEASE);
+        if (__atomic_compare_exchange_n(&e->state, &st, 1, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            e->dfd = -1;
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* The bind did not happen: the record goes, and the directory with it. */
+static void sun_unreserve(SunRec *e) {
+    path_bind_release(&e->dfd);
+    __atomic_store_n(&e->state, 0, __ATOMIC_RELEASE);
+}
+
+/* Record what socket `fd` was bound as: `stored` the spelling, `guest` the
+ * name. The record keeps the directory it holds (if any) from here on. */
+static void sun_publish(SunRec *e, int fd, const char *stored, const char *guest) {
+    size_t sl = strlen(stored), gl = strlen(guest);
+    if (sl >= SUN_PATH_LEN || gl >= SUN_PATH_LEN) {
+        sun_unreserve(e);
         return;
     }
-    fdheld_close(dfd);   /* no room: the readback falls back to the spelling */
+    memcpy(e->stored, stored, sl + 1);
+    memcpy(e->guest, guest, gl + 1);
+    e->slen = (unsigned)sl;
+    e->glen = (unsigned)gl;
+    e->ino = sock_ino(fd);
+    __atomic_store_n(&e->state, 2, __ATOMIC_RELEASE);
 }
 
 /* The guest name recorded for `stored`, or NULL. `ino` (0: unknown) is the
@@ -320,6 +324,13 @@ static int sun_guest_name(CPU *c, int sockfd, const char *path, size_t link,
     char lk[SUN_PATH_LEN + 1], dir[PATH_MAX];
     memcpy(lk, path, link);
     lk[link] = 0;
+    /* Only a number its binder still holds names the binding's directory: one
+     * given up is the guest's now, whatever it opened there (and a registry
+     * that does not know the binder leaves the question to the link). */
+    int bpid = 0, bfd = -1;
+    if (sscanf(lk, "/proc/%d/fd/%d", &bpid, &bfd) != 2 ||
+        path_held_of((s32)bpid, bfd) == 0)
+        return -1;
     ssize_t n = readlink(lk, dir, sizeof dir - 1);
     if (n <= 0) return -1;   /* the binder is gone, or holds it no more */
     dir[n] = 0;
@@ -348,9 +359,13 @@ static int sun_guest_name(CPU *c, int sockfd, const char *path, size_t link,
  * open the parent directory and rewrite sun_path to "/proc/self/fd/<fd>/<base>"
  * (the kernel follows that magic symlink to the real directory). The caller
  * runs the syscall and then closes *dirfd_out. `dirfd_out` is set to -1 unless a
- * fd was opened; passing NULL keeps the plain -ENAMETOOLONG behavior. */
+ * fd was opened; passing NULL keeps the plain -ENAMETOOLONG behavior. A bind
+ * (`guest_out`, the name the guest bound, copied there) with a record's
+ * `held_slot` spells the directory through a held copy instead, which the
+ * record owns from then on (path_bind_hold), and leaves nothing to close. */
 static int unix_path_in(CPU *c, struct sockaddr_storage *ss, socklen_t *sl,
-                        int follow, int *dirfd_out, char *guest_out) {
+                        int follow, int *dirfd_out, char *guest_out,
+                        int *held_slot) {
     if (dirfd_out) *dirfd_out = -1;
     if (guest_out) guest_out[0] = 0;
     /* An address too short to hold a family has none to look at (the host
@@ -392,43 +407,34 @@ static int unix_path_in(CPU *c, struct sockaddr_storage *ss, socklen_t *sl,
      * which is why it was already the shape of the overlong fallback. The
      * caller closes *dirfd_out once the syscall has run. */
     if (!dirfd_out) { path_unpin(&pin); return -ENAMETOOLONG; }
-    int dfd = pin.dfd;
+    int dfd = pin.dfd, held = -1;
     if (guest_out) {
         /* A bind leaves its spelling with the kernel for good: the directory
-         * is named by this process's pid and a descriptor kept above every
-         * number the guest can hold, which the record holds for the binding
-         * (sun_note), so another process can read it back too. */
-        /* Where the guest's limit is the host's own there is no room above
-         * it, and the descriptor goes near its top instead: a number a guest
-         * reaches only with its table all but full. */
-        int cap = fd_nofile_cap(c->m);
-        fdwin_enter();
-        int hfd = fcntl(pin.dfd, F_DUPFD_CLOEXEC, cap);
-        if (hfd < 0 && errno == EINVAL)
-            hfd = fcntl(pin.dfd, F_DUPFD_CLOEXEC, cap - cap / 16 > 3 ? cap - cap / 16 : 3);
-        if (hfd < 0 && errno == EINVAL)
-            hfd = fcntl(pin.dfd, F_DUPFD_CLOEXEC, 3);
-        if (hfd >= 0) fdheld_add(hfd);
-        fdwin_leave();
-        path_unpin(&pin);
-        if (hfd < 0) return -errno;
-        dfd = hfd;
+         * is named by this process's pid and one of its held descriptors
+         * (path.c, "the bindings' directories"), which the record holds for
+         * the binding (`held_slot`, sun_reserve), so another process can
+         * read it back too. With no record, or no room in the held band, the
+         * pin's own spells it for the bind alone; the record still answers
+         * this process's readback. */
+        if (held_slot) held = path_bind_hold(c->m, pin.dfd, held_slot);
+        if (held >= 0) dfd = held;
         memcpy(guest_out, gpath, i + 1);
     }
     char proc[sizeof un->sun_path];
     int n = snprintf(proc, sizeof proc, "/proc/%d/fd/%d/%s", (int)getpid(), dfd,
                      pin.base);
+    if (held >= 0) path_unpin(&pin);   /* the held copy names the directory now */
     if (n < 0 || (size_t)n >= sizeof proc) {
-        if (guest_out) fdheld_close(dfd);
+        if (held >= 0) path_bind_release(held_slot);
         else path_unpin(&pin);
         return -ENAMETOOLONG;
     }
     memcpy(un->sun_path, proc, (size_t)n + 1);
     *sl = (socklen_t)(poff + (size_t)n + 1);
-    *dirfd_out = dfd;                          /* handed to the caller to close --
-                                                * with fdheld_close: it is a held
-                                                * descriptor (machine.h) -- or a
-                                                * bind's to sun_note */
+    *dirfd_out = held >= 0 ? -1 : dfd;         /* the pin's, handed to the caller
+                                                * to close after the call -- with
+                                                * fdheld_close: it is a held
+                                                * descriptor (machine.h) */
     return 0;
 }
 
@@ -481,14 +487,21 @@ SYSDEF(bind) {
     socklen_t sl;
     int dfd, r = addr_in(c, a1, (u32)a2, &ss, &sl);
     if (r < 0) return (u64)(s64)r;
+    /* A pathname's record first: it holds the directory from the start. */
+    const struct sockaddr_un *un = (const struct sockaddr_un *)&ss;
+    SunRec *rec = (size_t)sl > offsetof(struct sockaddr_un, sun_path) &&
+                          ss.ss_family == AF_UNIX && un->sun_path[0]
+                      ? sun_reserve() : NULL;
     char guest[PATH_MAX];
-    if ((r = unix_path_in(c, &ss, &sl, 0, &dfd, guest)) < 0) return (u64)(s64)r;
+    if ((r = unix_path_in(c, &ss, &sl, 0, &dfd, guest, rec ? &rec->dfd : NULL)) < 0) {
+        if (rec) sun_unreserve(rec);
+        return (u64)(s64)r;
+    }
     u64 ret = bind((int)a0, (struct sockaddr *)&ss, sl) < 0 ? host_err() : 0;
-    if (ret == 0 && dfd >= 0 && guest[0]) {
-        const struct sockaddr_un *un = (const struct sockaddr_un *)&ss;
-        sun_note((int)a0, un->sun_path, guest, dfd);   /* holds the directory */
-    } else {
-        fdheld_close(dfd);   /* the pin's parent (unix_path_in) */
+    fdheld_close(dfd);   /* the pin's, where no held one spelled it (-1: none) */
+    if (rec) {
+        if (ret == 0 && guest[0]) sun_publish(rec, (int)a0, un->sun_path, guest);
+        else sun_unreserve(rec);
     }
     return ret;
 }
@@ -502,7 +515,7 @@ SYSDEF(connect) {
     socklen_t sl;
     int dfd, r = addr_in(c, a1, (u32)a2, &ss, &sl);
     if (r < 0) return (u64)(s64)r;
-    if ((r = unix_path_in(c, &ss, &sl, 1, &dfd, NULL)) < 0) return (u64)(s64)r;
+    if ((r = unix_path_in(c, &ss, &sl, 1, &dfd, NULL, NULL)) < 0) return (u64)(s64)r;
     u64 ret = connect((int)a0, (struct sockaddr *)&ss, sl) < 0 ? host_err() : 0;
     fdheld_close(dfd);   /* the pin's parent (unix_path_in) */
     return ret;
@@ -626,7 +639,7 @@ SYSDEF(sendto) {
          * its pointer instead of its length. bind/connect already pass it on. */
         int ar = addr_in(c, a4, (u32)a5, &ss, &sl);
         if (ar < 0) return (u64)(s64)ar;
-        int tr = unix_path_in(c, &ss, &sl, 1, &dfd, NULL);
+        int tr = unix_path_in(c, &ss, &sl, 1, &dfd, NULL, NULL);
         if (tr < 0) return (u64)(s64)tr;
         dp = (struct sockaddr *)&ss;
     }
@@ -1184,15 +1197,14 @@ static ssize_t cmsg_g2h(const struct Machine *m, const u8 *gb, size_t glen,
         memcpy(hb + hoff + CMSG_ALIGN(sizeof ch), gb + goff + GCMSG_HDRLEN, dlen);
         if (m->fake_id && level == SOL_SOCKET && type == SCM_CREDENTIALS && dlen >= 12)
             cred_g2h(m, hb + hoff + CMSG_ALIGN(sizeof ch));
-        /* The emulator's held rootfs is not open, to the guest: a descriptor
+        /* The emulator's held descriptors are not open, to the guest: ones
          * scm_fp_copy cannot find, EBADF (-2). Element by element, as the
          * kernel walks them. */
         if (level == SOL_SOCKET && type == SCM_RIGHTS) {
-            int held = path_rootfd();
-            for (size_t k = 0; held >= 0 && k + 4 <= dlen; k += 4) {
+            for (size_t k = 0; k + 4 <= dlen; k += 4) {
                 s32 f;
                 memcpy(&f, gb + goff + GCMSG_HDRLEN + k, 4);
-                if (f == held) return -2;
+                if (path_held(f)) return -2;
             }
         }
         hoff += hstep;
@@ -1284,12 +1296,12 @@ static size_t cmsg_h2g(const struct Machine *m, u8 *hb, size_t hlen,
                 size_t fit = avail > GCMSG_HDRLEN ? (avail - GCMSG_HDRLEN) / sizeof(int) : 0;
                 if (keep > fit) keep = fit;
                 /* The numbers the kernel would have installed them at, where
-                 * the emulator's held rootfs took one (sys.h, fd_within_limit)
+                 * an emulator's held descriptor took one (sys.h, fd_within_limit)
                  * -- before the limit, which that can bring one under. */
                 if (keep && keep <= 256) {
                     int nums[256];
                     memcpy(nums, fdp, keep * sizeof(int));
-                    rootfd_owed_list(nums, keep, fdcap);
+                    held_owed_list(nums, keep, fdcap);
                     memcpy(fdp, nums, keep * sizeof(int));
                 }
                 int rfd;
@@ -1634,7 +1646,7 @@ static int msg_import(CPU *c, int fd, u64 va, GMsghdr *g, struct msghdr *h,
      * overflows sun_path), which msg_release closes; it leaves -1 on error. */
     if (for_send && h->msg_name) {
         socklen_t sl = h->msg_namelen;
-        int tr = unix_path_in(c, ss, &sl, 1, &mi->dfd, NULL);
+        int tr = unix_path_in(c, ss, &sl, 1, &mi->dfd, NULL, NULL);
         if (tr < 0) return tr;
         h->msg_namelen = sl;
     }

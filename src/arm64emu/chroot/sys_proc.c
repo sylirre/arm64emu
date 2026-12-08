@@ -1892,8 +1892,8 @@ SYSDEF(pidfd_getfd) {
     if (e < 0) return (u64)(s64)e;
     if (pid <= 0 || !proctab_has(pid)) return (u64)(s64)-ESRCH;
     if (targetfd < 0 || targetfd >= guest_fd_ceiling()) return (u64)(s64)-EBADF;
-    /* That process's held rootfs is not open, to it (path.c). */
-    if (targetfd == path_rootfd_of(pid)) return (u64)(s64)-EBADF;
+    /* That process's held descriptors are not open, to it (path.c). */
+    if (path_held_of(pid, targetfd) > 0) return (u64)(s64)-EBADF;
 #ifdef SYS_pidfd_getfd
     sig_sigsys_expected(SYS_pidfd_getfd);
     long lfd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0);
@@ -1925,7 +1925,7 @@ static long clone_pidfd_reserve(CPU *c, u64 ptid, int shared, int *slot) {
     fdwin_leave();
     if (fd < 0) return fd == -EMFILE || fd == -ENFILE ? fd : -EINVAL;
     {   /* the number the guest is owed (sys.h, fd_within_limit), still ours */
-        int nf = rootfd_owed((int)fd, 0, fd_nofile_cap(c->m), 1);
+        int nf = held_owed((int)fd, 0, fd_nofile_cap(c->m), 1);
         if (nf != (int)fd) { fdheld_close((int)fd); fd = nf; }
     }
     if (fd >= fd_nofile_cap(c->m)) { fdheld_close((int)fd); return -EMFILE; }
@@ -2678,7 +2678,7 @@ static void exec_close_cloexec(struct Machine *m) {
             fd = probe++;
         }
         if (fd >= g_fd_ceiling) continue;   /* not reachable by the guest */
-        if (fd == path_rootfd()) continue;  /* the emulator's held rootfs (path.c) */
+        if (path_held(fd)) continue;        /* the emulator's held set (path.c) */
         int fl = fcntl(fd, F_GETFD);
         if (fl < 0 || !(fl & FD_CLOEXEC)) continue;
         if (n == cap) {

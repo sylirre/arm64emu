@@ -1354,46 +1354,67 @@ void fdheld_fork_child(void);
 void fdheld_exec_clear(void);       /* past de_thread: nobody else's entries */
 extern __thread int g_fdwin_depth;  /* windows this thread is inside */
 
-/* ---- the one descriptor kept for the session: the rootfs ------------------
+/* ---- the descriptors kept for long: the rootfs, the bindings' directories --
  *
  * Every host path under the rootfs is named to the host from an O_PATH
  * descriptor of the rootfs, held from startup (path_rootfd_init, after the
  * inherited descriptors are closed), instead of whole -- so no guest path
- * makes the host walk the rootfs's own prefix again. It sits in the guest's
- * table at a number the guest's limit keeps it from (or 1024, past a limit of
- * 4096, moving out of the way of a number the guest is owed), and is not the
- * guest's: the routes below keep it out of the guest's way, the dispatcher
- * answers EBADF for any call that names it (syscall.c, names_rootfd), and
- * path.c ("the rootfs, held") has the story. Every lookup through it is made
- * inside a window, which is what a move waits out. */
+ * makes the host walk the rootfs's own prefix again. A bound pathname
+ * socket's directory is held for the binding's life (path_bind_hold, for
+ * sys_net.c's sun_reserve): the kernel keeps the socket's address as spelled
+ * through it. Both sit in the guest's table at a number the guest's limit
+ * keeps it from (or from 1024, past a limit of 4096) and are not the
+ * guest's -- the HELD set: the routes below keep them out of the guest's
+ * way, the dispatcher answers EBADF for any call that names one (syscall.c,
+ * names_held), and path.c ("the rootfs, held") has the story. The rootfs
+ * moves out of the way of a number the guest is owed; a binding's directory,
+ * whose number is spelled, is given up instead. Every lookup through the
+ * rootfs is made inside a window, which is what a change waits out. */
 void path_rootfd_init(struct Machine *m);
 int  path_rootfd(void);              /* its number, -1 for none */
-int  path_rootfd_of(s32 pid);        /* a guest process's, from the registry */
 void path_rootfd_limit(struct Machine *m);   /* the guest's NOFILE limit changed */
-void path_rootfd_forget(void);       /* closed with all the rest (the broker) */
+void path_held_forget(void);         /* closed with all the rest (the broker) */
+/* Hold the directory `dfd` (a pin's, which stays the caller's) for a binding:
+ * a copy at the next free number of the held band, which is also stored in
+ * *slot (the record's, which it is given up through: set to -1) and
+ * returned; -1, *slot too, for none (no room, or inside a window). Released
+ * by the record: closed if it is still the one held for that slot. */
+int  path_bind_hold(const struct Machine *m, int dfd, int *slot);
+void path_bind_release(int *slot);
+/* A held set, as one process has it: its own (path_held_snap of getpid()),
+ * or another's from the registry. */
+typedef struct {
+    int rootfd;           /* -1 none */
+    int bindbase;         /* the bindings' band, -1 none */
+    u32 bindbits[8];      /* which of its 256 numbers are held */
+} HeldSnap;
+int  path_held(int fd);                  /* one of ours, in this process */
+int  path_held_snap(s32 pid, HeldSnap *s);   /* 0, or -1 for a pid unknown */
+int  held_snap_has(const HeldSnap *s, int fd);
+int  path_held_of(s32 pid, int fd);      /* 1, 0, or -1 for a pid unknown */
 /* Around a guest close of `fd` (install 0) or a dup3 onto it (install 1):
- * -EBADF for a close of the held number, else a token for rootfd_unguard,
- * which the caller passes once the host call is done. A dup3 onto the held
- * number moves it first. */
-int  rootfd_guard(int fd, int install);
-void rootfd_unguard(int token);
+ * -EBADF for a close of a held number, else a token for held_unguard, which
+ * the caller passes once the host call is done. A dup3 onto a held number
+ * moves the rootfs or gives a binding's directory up first. */
+int  held_guard(int fd, int install);
+void held_unguard(int token);
 /* A descriptor the host just allocated for the guest, at the lowest number
  * free at or above `min`, as the number the guest is owed: where that would
- * have been the held one's, the held one moves and the guest's takes it (the
- * old `fd` is then left open for the caller to close; `ours` enters the new
- * one as the emulator's own). `cap` is the guest's limit. The list form
- * renumbers descriptors allocated together, closing the ones it replaces. */
-int  rootfd_owed(int fd, int min, int cap, int ours);
-void rootfd_owed_list(int *fds, size_t n, int cap);
-/* The held number's entry in /proc/<pid>/fd or fdinfo, or below it (path_walk
- * answers ENOENT); and for a listing of a host directory, the entry to leave
- * out, or -1. */
-int  proc_rootfd_hidden(const char *host);
-int  proc_rootfd_dirent(const char *hdir);
-/* Each process's held number, in its registry entry, for the others' views
- * of its /proc fd directories (proctab.c): -1 for none or unknown. */
-void proctab_rootfd_set(int fd);
-int  proctab_rootfd(s32 pid);
+ * have been a held one's, the guest's takes it (the old `fd` is then left
+ * open for the caller to close; `ours` enters the new one as the emulator's
+ * own). `cap` is the guest's limit. The list form renumbers descriptors
+ * allocated together, closing the ones it replaces. */
+int  held_owed(int fd, int min, int cap, int ours);
+void held_owed_list(int *fds, size_t n, int cap);
+/* A held number's entry in /proc/<pid>/fd or fdinfo, or below it (path_walk
+ * answers ENOENT); and for a listing of a host directory that is one of
+ * those, the held set to leave out (0), or -1. */
+int  proc_held_hidden(const char *host);
+int  proc_held_dirent(const char *hdir, HeldSnap *s);
+/* Each process's held set, in its registry entry, for the others' views of
+ * its /proc fd directories and its bindings' spellings (proctab.c). */
+void proctab_held_set(const HeldSnap *s);
+int  proctab_held_get(s32 pid, HeldSnap *s);   /* 0, or -1 for unknown */
 
 /* The emulated-hardlink scheme (--link2symlink) is compiled where the host
  * needs it -- Android, which refuses link(2) -- or with -DA64_LINK2SYMLINK for

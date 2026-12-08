@@ -656,10 +656,11 @@ rootfs's host parent while the guest runs, and every kind of lookup must still
 succeed — the tier that names paths whole is its control, refused at the first
 one.
 
-It is the one descriptor the emulator keeps from startup to the end (a bound
-socket's long spelling keeps its directory for the binding's life, `sun_note`),
-and guest fd is host fd, so it sits in the guest's table, and is kept out of the
-guest's way:
+It is the one descriptor the emulator keeps from startup to the end, and guest fd
+is host fd, so it sits in the guest's table, and is kept out of the guest's way.
+So is the other kind it keeps for long, a bound socket's directory, held for the
+binding's life (see the AF_UNIX section below) — the **held set**, which differs
+in one rule, the last below:
 
 - **Where it sits.** At the guest's soft `RLIMIT_NOFILE`, a number the guest can
   never hold (the host is at its hard limit, below), and a guest that raises its
@@ -668,8 +669,8 @@ guest's way:
   it, so a descriptor at a limit of 2²⁰ (what Go, systemd and many container
   runtimes set) would cost every fork 8 MB. A guest whose table fills up to it
   is owed that number next, and the host hands out the one above: so every
-  descriptor on its way to the guest passes `rootfd_owed` (the same choke point
-  as the limit, `fd_within_limit`), and one that landed above the held number
+  descriptor on its way to the guest passes `held_owed` (the same choke point
+  as the limit, `fd_within_limit`), and one that landed above a held number
   takes it while the held one moves on.
 - **Not the guest's.** To a guest that names it, it is a number with nothing
   open. Most calls refuse an `O_PATH` descriptor as if it were not open anyway;
@@ -697,6 +698,26 @@ guest's way:
   `close` about every number it did not open, and then fills the table one
   number at a time to its limit, each `dup`, `pipe` and `open` owed exactly the
   lowest number free.
+- **A binding's directory is given up, not moved.** Its number is spelled in the
+  address the kernel keeps for the socket, so it cannot change. The bindings
+  sit in a band from where the rootfs would (lower, where the host's own limit
+  leaves no room for 256 numbers above that), and one whose number the guest
+  takes with `dup3` or is owed is closed and its record told: the binder still
+  answers its own readback from the record, and another process, whose
+  registry view no longer shows the number held, leaves the spelling as it
+  stands rather than read whatever the guest put there.
+  And one thing differs to the guest: the spelling is a name the kernel hands
+  out, and it reaches the guest as it stands wherever the guest's own name
+  will not fit `sun_path`, or where the reader is a translator of the guest's
+  own with no record of the bind (the native tier run under this one, which
+  its suite does off an AArch64 host; proot). There the binding's fd link is
+  what gives the spelling a meaning, so `/proc/<pid>/fd/<n>` resolves, for the
+  binder and any other process, to the guest's name of the directory; the
+  listing leaves it out, and its `fdinfo` entry, which no name hands out, is
+  not there.
+  `tests/arm64emu/chroot/fixtures/bindheld.c` asks the same questions of the
+  bindings, across an `execve`, from a reader forked before the binds, and
+  through the give-up.
 
 None is held for a rootfs of `/`, where there is no prefix to save, when there is
 no room for it, or under `ARM64EMU_ROOTFD_OFF`: every host path is then named
@@ -1395,12 +1416,15 @@ what every reader of the address gets back -- `getsockname`, a peer's
 `getpeername` and `accept`, a datagram's source address -- where the guest
 expects the name it bound (a datagram service replies to it). So a bind records
 what the guest bound, keyed by the socket's inode and by the spelling, and holds
-the directory descriptor the spelling names -- above the guest's descriptor
-limit where there is room, near its top otherwise -- for as long as the socket
-is open in the process (checked at every bind). The readback answers from the
-record, else from the spelling resolved through the binder's descriptor, which
-any process of the user can read while the binding lasts; a stale one (its
-binder gone) is left as it stands, which is nobody's host path.
+the directory descriptor the spelling names -- one of the held set ("The rootfs,
+held" above: hidden, `EBADF` to the guest, kept across `execve`, and placed
+low rather than at the top of a 2²⁰ limit, which made every fork copy an 8 MB
+table) -- for as long as the socket is open in the process (checked at every
+bind). The readback answers from the record, else from the spelling resolved
+through the binder's descriptor, which any process of the user can read while
+the binding lasts and the binder's registry entry shows the number still held;
+a stale one (its binder gone, or the number given up to the guest) is left as
+it stands, which is nobody's host path.
 
 **Writing back into the guest is part of the call.** A socket call's results
 land in guest memory through `copy_to_guest`, which can fail — and a failure
