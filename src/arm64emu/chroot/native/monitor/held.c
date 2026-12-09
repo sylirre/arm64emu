@@ -179,14 +179,14 @@ int cng_held_list(int pid, int *out) {
     return k;
 }
 
-int cng_held_hidden(int pid, long fd, int link) {
+int cng_held_hidden(int pid, long fd) {
     unsigned w = word_of(pid);
     int n = (int)(w & 0x1fff) - 1;
     if (n < 0 || fd < n - HELD_BAND || fd > n)
         return 0;
     if (fd == n)
         return (int)(w >> 13 & 1);
-    return !link && (w >> 16 >> (fd - (n - HELD_BAND)) & 1);
+    return (int)(w >> 16 >> (fd - (n - HELD_BAND)) & 1);
 }
 
 int cng_held_bound(int pid, long fd) {

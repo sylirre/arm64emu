@@ -34,6 +34,7 @@
 #include "cng/monitor.h"
 #include "cng/path.h"
 #include "cng/pin.h"
+#include "cng/procreg.h"
 #include "cng/rt.h"
 #include "cng/syscall.h"
 #include "cng/tab.h"
@@ -127,14 +128,16 @@ int cng_sun_needed(const void *addr, long alen) {
  * pathname of its own and waits for the answer, is a process the binder never
  * forked.
  *
- * So the spelling is made resolvable by anyone: the pid is the binder's own,
- * and the directory descriptor is kept open in it for as long as the socket
- * is, which makes "/proc/<pid>/fd/<n>" a link any process of the same user
- * can read back to the host directory. The descriptor is held in the band
- * beside the held rootfs (held.h): the guest does not have it, past an exec
+ * So the binder records what the guest bound, and the spelling's pid is the
+ * binder's own and its directory descriptor kept open in it for as long as
+ * the socket is: no other binding of the process is spelled the same while
+ * this one lasts, and "/proc/<pid>/fd/<n>" is a link any process of the same
+ * user can read back to the host directory -- in the host's /proc, not in
+ * the guest's. The descriptor is held in the band beside the held rootfs
+ * (held.h): the guest does not have it, nor its /proc entry, past an exec
  * too, and its number is the one the address spells for good -- a guest
  * that takes the number (dup3) has it given up, and the record is told.
- * Three answers, in the order they are tried on the way out:
+ * Four answers, in the order they are tried on the way out:
  *
  *  - the record this process made as it bound, keyed by the socket's own
  *    identity (its inode in sockfs) for the getsockname of the socket
@@ -146,11 +149,18 @@ int cng_sun_needed(const void *addr, long alen) {
  *    from it. Two live bindings with the same basename could only collide
  *    here on the same descriptor number, which two open descriptors never
  *    share;
- *  - the spelling resolved, for a reader with no record at all: the link is
- *    read back to the host directory and the directory to its guest name,
- *    while the binder lives and holds the descriptor. A stale spelling — a
- *    binder gone, its descriptor closed, or the number one its registry
- *    entry shows it no longer holds (let go, or given up to the guest, whose
+ *  - the registry's names (procreg.h, cng_procreg_sun_get), where the binder
+ *    put a binding held in the band, by the stored spelling: for every other
+ *    process of the registry, what the guest bound, as a kernel answers it
+ *    to anyone -- a relative name, one through a symlink, one whose
+ *    directory's name is too long for sun_path included. A number given up
+ *    leaves the name there: it is still what the socket was bound as;
+ *  - the spelling resolved, for a reader of another registry, which has
+ *    neither: the link is read back to the host directory (by the monitor,
+ *    from the host's /proc) and the directory to its guest name, while the
+ *    binder lives and holds the descriptor. A stale spelling — a binder
+ *    gone, its descriptor closed, or the number one its registry entry
+ *    shows it no longer holds (let go, or given up to the guest, whose
  *    descriptor it names now) — is left as it stands, which is not the
  *    guest's name but is at least nobody's host path.
  *
@@ -159,10 +169,11 @@ int cng_sun_needed(const void *addr, long alen) {
  * taken by a CAS on `state`, and `slen` is written last: a reader either
  * sees an entry whose guest name is already there, or does not match it at
  * all. The name is kept by length rather than as a C string: an abstract name
- * begins with a NUL and may carry more. A kept descriptor is given back when
- * the socket it was kept for is no longer open in this process, which is
- * looked for on every bind (sun_fb_sweep): close(2) is not trapped (but on
- * the held range), so that is the earliest anything here can learn of it.
+ * begins with a NUL and may carry more. A record is given back, with the
+ * descriptor it keeps and its name in the registry, when the socket it was
+ * made for is no longer open in this process, which is looked for on every
+ * bind (sun_fb_sweep): close(2) is not trapped (but on the held range), so
+ * that is the earliest anything here can learn of it.
  * A bind's record is taken before the bind is made (sun_fb_take), so that
  * the band can hold the directory for its `pfd`. */
 struct sun_fb {
@@ -190,20 +201,21 @@ static unsigned long long sock_ino(int fd) {
     return *(unsigned long long *)(st + 8); /* st_ino */
 }
 
-/* Give back the kept descriptors of bindings whose socket this process no
- * longer holds. The open sockets are read off /proc/self/fd once (a socket
- * is S_IFSOCK by fstat) into a bounded set; a process with more sockets open
- * than the set holds keeps everything this time, and asks again on its next
- * bind. Only run when there is a descriptor to give back. */
+/* Give back the records of bindings whose socket this process no longer
+ * holds, and the descriptors they keep: every one, a record that keeps none
+ * (a digest's, one whose number was given up) included, so that its name
+ * leaves the registry (cng_procreg_sun_drop) and the table does not grow
+ * with sockets long closed. The open sockets are read off /proc/self/fd once
+ * (a socket is S_IFSOCK by fstat) into a bounded set; a process with more
+ * sockets open than the set holds keeps everything this time, and asks again
+ * on its next bind. Only run when there is a record to give back. */
 #define SUN_SWEEP_MAX 256
 static void sun_fb_sweep(void) {
     int kept = 0;
     struct cng_tab_iter it;
-    for (struct sun_fb *e = cng_tab_first(&g_sun_fb, &it); e;
+    for (struct sun_fb *e = cng_tab_first(&g_sun_fb, &it); e && !kept;
          e = cng_tab_next(&g_sun_fb, &it))
-        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == 2 &&
-            __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE) >= 0)
-            kept++;
+        kept = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == 2;
     if (!kept)
         return;
     unsigned long long live[SUN_SWEEP_MAX];
@@ -249,8 +261,7 @@ static void sun_fb_sweep(void) {
         return;
     for (struct sun_fb *e = cng_tab_first(&g_sun_fb, &it); e;
          e = cng_tab_next(&g_sun_fb, &it)) {
-        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != 2 ||
-            __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE) < 0)
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != 2)
             continue;
         int open = 0;
         for (int i = 0; i < n && !open; i++)
@@ -284,10 +295,14 @@ static struct sun_fb *sun_fb_take(void) {
     }
 }
 
-/* A record of ours (state 1) given back: its directory let go of the band,
+/* A record of ours (state 1) given back: its name out of the registry (one
+ * a fork child's copy did not put stays), its directory let go of the band,
  * or closed where it was kept outside it -- while it is still the one we
  * opened -- and the slot free. */
 static void sun_fb_free(struct sun_fb *e) {
+    unsigned sl = __atomic_load_n(&e->slen, __ATOMIC_ACQUIRE);
+    if (sl)
+        cng_procreg_sun_drop(e->stored, sl);
     cng_held_let_go(&e->pfd);
     int p = __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE);
     if (p >= 0 && cng_fd_is(p, &e->pid))
@@ -318,7 +333,9 @@ static void sun_fb_drop(struct sun_fb *e, int dfd) {
 
 /* Record in `e` what `fd` was bound as -- `stored` is what the kernel keeps,
  * `guest` what it stands for -- and publish it, with the directory its pfd
- * holds (or none). A name too long to keep gives the record back. */
+ * holds (or none). A binding held in the band goes into the registry's names
+ * as well: a spelling through a number that is not held is one the next bind
+ * can spell again. A name too long to keep gives the record back. */
 static void sun_fb_fill(struct sun_fb *e, int fd, const void *stored,
                         unsigned slen, const void *guest, unsigned glen) {
     if (!slen || slen > SUN_PATH_MAX || glen > SUN_PATH_MAX) {
@@ -341,6 +358,9 @@ static void sun_fb_fill(struct sun_fb *e, int fd, const void *stored,
     }
     __atomic_store_n(&e->slen, slen, __ATOMIC_RELEASE);
     __atomic_store_n(&e->state, 2, __ATOMIC_RELEASE);
+    p = __atomic_load_n(&e->pfd, __ATOMIC_ACQUIRE);
+    if (p >= 0 && cng_held_is(p))
+        cng_procreg_sun_put(stored, slen, guest, glen);
 }
 
 
@@ -641,10 +661,14 @@ void cng_sun_out(int fd, void *addr, long *alen) {
     hostp[n] = '\0';
     size_t link;
     if (sun_pin_form(hostp, &link)) {
-        /* Our own spelling (see the readback note): the record first, then
-         * the spelling resolved through the binder's descriptor. */
+        /* Our own spelling (see the readback note): the record first, the
+         * registry's names next, then the spelling resolved through the
+         * binder's descriptor. */
         char fb[SUN_PATH_MAX], hdir[CNG_PATH_MAX], gdir[CNG_PATH_MAX];
-        int gl = sun_fb_lookup(sock_ino(fd), hostp, (unsigned)strlen(hostp), fb);
+        unsigned hl = (unsigned)strlen(hostp);
+        int gl = sun_fb_lookup(sock_ino(fd), hostp, hl, fb);
+        if (gl < 0)
+            gl = cng_procreg_sun_get(hostp, hl, fb);
         if (gl >= 0) {
             memcpy(guest, fb, (size_t)gl);
             guest[gl] = '\0';

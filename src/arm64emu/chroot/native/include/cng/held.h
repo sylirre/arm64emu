@@ -37,25 +37,27 @@
  *
  * The bindings' directories (unixsock.c: a binding's address names its
  * directory by descriptor, "/proc/<pid>/fd/<n>/<name>", which is kept open
- * for the binding's life so that another process can read the address back)
- * are held in the band of HELD_BAND numbers just below the rootfs's, which
- * the filter traps with it: the same descriptor the guest does not have,
- * past an exec too (an fstat, which the filter lets through, finds the
- * directory the guest bound in, one it has a name for; the number, unlike
- * the rootfs's, can be learnt from an address), but for one thing -- its
- * /proc/<pid>/fd link resolves,
- * to the directory's guest name, for the binder and every other process.
- * The address is a name the kernel hands out (getsockname, getpeername, a
- * datagram's source) and reaches the guest as it stands where the guest's
- * own name will not fit sun_path, or where the reader has no record of the
- * bind and no way to read it back; the link is what gives it a meaning. It
- * is not listed, and its fdinfo entry, which no name hands out, is not
- * there. The number is in the address the kernel stores, so it never moves:
- * one the guest takes (a dup3 onto it) is given up instead, its record told,
- * and a process without the record then leaves the address as the kernel
- * spelled it rather than read whatever the guest put there. A full band
- * leaves a binding's directory where it was opened, an ordinary descriptor
- * of the guest's, as before.
+ * for the binding's life, so that no other binding of the process is
+ * spelled the same while it lasts) are held in the band of HELD_BAND numbers
+ * just below the rootfs's, which the filter traps with it: the same
+ * descriptor the guest does not have, its /proc/<pid>/fd and fdinfo entries
+ * included, past an exec too (an fstat, which the filter lets through, finds
+ * the directory the guest bound in, one it has a name for; the number,
+ * unlike the rootfs's, can be learnt from an address). What reads the
+ * address back is the monitor (unixsock.c, "what a bound pathname socket
+ * reads back as"): the binder's record, or in any other process of the
+ * registry the registry's names (procreg.h), give what the guest bound, and
+ * only a reader of another registry -- whose view hides the binder's
+ * /proc/<pid> anyway -- resolves the address through the link, which the
+ * monitor reads in the host's /proc. The number is in the address the kernel
+ * stores, so it never moves: one the guest takes (a dup3 onto it) is given
+ * up instead, its record told -- the name stays, being still what the socket
+ * was bound as -- and a reader without the name whose registry has the
+ * binder then leaves the address as the kernel spelled it rather than read
+ * whatever the guest put there. A full band leaves a binding's directory
+ * where it was opened, an ordinary descriptor of the guest's, as before, and
+ * its name out of the registry, since its number may spell another binding
+ * in time.
  *
  * The range is there whatever the rootfs: for the identity root, for one
  * whose number was taken already, and under ARM64EMU_ROOTFD_OFF, which names
@@ -101,10 +103,9 @@ int cng_held_is(long fd);
  * has it): up to HELD_BAND + 1 of them into `out`, ascending; their count. */
 int cng_held_list(int pid, int *out);
 
-/* Is `fd` an entry process `pid`'s fd directory (`link`) or fdinfo directory
- * has not got, for the guest: a number it holds -- of the fd directory, the
- * rootfs's alone, a binding's link naming its directory? */
-int cng_held_hidden(int pid, long fd, int link);
+/* Is `fd` an entry process `pid`'s fd and fdinfo directories have not got,
+ * for the guest: a number it holds? */
+int cng_held_hidden(int pid, long fd);
 
 /* Does process `pid` hold `fd` as a binding's directory: 1; 0 for a band
  * number it does not hold (one let go or given up, which an address spelled

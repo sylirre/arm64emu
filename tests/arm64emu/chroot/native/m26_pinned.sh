@@ -240,14 +240,14 @@ after_dupfd_n=kernel" "$out"
     # ...and beside it, the bindings' directories: a bound pathname socket's
     # address names its directory by descriptor, held in the band below the
     # rootfs's number for the binding's life (held.h). heldsock asks that
-    # they sit there, hidden as the rootfs is but for their link; that a
-    # reader without the bind's record reads the names back through them,
-    # and the link of one no name of the guest's fits; that an exec keeps
-    # them, a closed socket's next bind lets its go, close_range passes them
-    # by, and a dup3 onto one gives it up without the reader being told a
-    # name in the guest's directory. With the rootfs held, and named whole
-    # (ARM64EMU_ROOTFD_OFF): the band is there either way. The range is the
-    # one ARM64EMU_NATIVE_DEBUG reports.
+    # they sit there, hidden as the rootfs is, their link included; that a
+    # reader without the bind's record reads the names back as bound (the
+    # registry's names), one whose directory's name does not fit sun_path
+    # included; that an exec keeps them, a closed socket's next bind lets
+    # its go, close_range passes them by, and a dup3 onto one gives it up,
+    # the reader still reading the name bound. With the rootfs held, and
+    # named whole (ARM64EMU_ROOTFD_OFF): the band is there either way. The
+    # range is the one ARM64EMU_NATIVE_DEBUG reports.
     if guest_cc "$M26D/heldsock" tests/arm64emu/chroot/native/guests/heldsock.c; then
         R=$(mktemp -d); mkdir -p "$R/bin" "$R/w"
         cp "$M26D/heldsock" "$R/bin/heldsock"
@@ -264,7 +264,7 @@ after_dupfd_n=kernel" "$out"
                 else
                     out=$(m26run "$R" /bin/heldsock "${hr%-*}" "${hr#*-}" /w 2>&1)
                 fi
-                check "m26 ($_pf) a binding's directory is held in the band, its link all the guest sees of it" \
+                check "m26 ($_pf) a binding's directory is held in the band, hidden, its name read back as bound" \
                     "own=ok
 band=ok
 hidden=ok

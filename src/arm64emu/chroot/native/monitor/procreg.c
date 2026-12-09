@@ -33,6 +33,46 @@ struct proc_ent {
 _Static_assert(CNG_PROCREG_GROUPS == CNG_NGROUPS_MAX,
                "the registry holds every group the fake set can");
 
+/* The names bound pathname sockets were bound as (unixsock.c, "what a bound
+ * pathname socket reads back as"). The kernel keeps a binding's address as
+ * the monitor spelled it, "/proc/<pid>/fd/<n>/<name>" through a descriptor of
+ * the binder's, and hands that to every reader; what the guest bound is in
+ * the binder's record, which no other process has. This is that record for
+ * the whole registry: the binder puts each binding held in the band here, by
+ * its address, and any process of the registry reads the guest's own name
+ * back by it -- what a kernel answers, a relative name or one through a
+ * symlink included, where the address resolved through the binder's
+ * descriptor gives only the directory's name, which need not fit sun_path.
+ * Found by a hash of the address: the entry it gives or one of the
+ * CNG_SUN_NAMES_PROBE - 1 after it. Each entry has a seqlock of its own,
+ * which a change takes (even to odd) -- a put, a drop, a takeover -- and a
+ * reader checks, so no reader pairs one address with another's name. Nobody
+ * waits for one to be even: no one but the process whose address an entry
+ * holds changes it while that lives, so a writer that finds an entry changing
+ * wants another anyway, and a reader answers as though it came before the
+ * change or after it. A writer stopped in the middle holds nobody up, and one
+ * killed there leaves its entry passed over for good. The binder drops a name
+ * once the socket is not open in it any more (the record's sweep). One that
+ * ends with the socket still open leaves its names -- a child it forked may
+ * serve the socket on -- until the room is wanted: an entry whose binder is
+ * gone is taken over where the address's window has no free one, and the
+ * same address put again (only a process of the same pid can spell it)
+ * replaces it. The emulator tier's registry has the same table (proctab.c,
+ * struct SunName). */
+#define CNG_SUN_NAMES 1024
+#define CNG_SUN_NAMES_PROBE 32
+struct sun_name {
+    u32 seq;        /* seqlock: odd while it changes */
+    s32 pid;        /* the binder; 0 = free */
+    u32 hash;       /* of the address (sun_hash) */
+    u8 alen, nlen;  /* the address's bytes, the name's */
+    u8 pad[2];
+    char addr[CNG_SUN_NAME_LEN]; /* what the kernel keeps */
+    char name[CNG_SUN_NAME_LEN]; /* what the guest bound */
+};
+_Static_assert(sizeof(struct proc_ent) % 8 == 0,
+               "the names' words are aligned past the entries");
+
 /* The claim array is kept apart from the payload, because it is what every
  * lookup walks. "Is this pid a guest?" is asked for each numeric name in a
  * /proc listing — `ps` asks it several hundred times — and a miss has to look
@@ -42,6 +82,8 @@ _Static_assert(CNG_PROCREG_GROUPS == CNG_NGROUPS_MAX,
 struct proc_tab {
     s32 pid[CNG_PROCREG_MAX]; /* 0 = free, claimed by CAS */
     struct proc_ent ent[CNG_PROCREG_MAX];
+    struct sun_name names[CNG_SUN_NAMES]; /* the names bound sockets were bound
+                                           * as (cng_procreg_sun_put) */
 };
 
 static struct proc_tab *g_tab; /* MAP_SHARED region, or NULL if unavailable */
@@ -413,9 +455,13 @@ static int open_shared_file(const char *key, unsigned long size) {
     const char *dir = cng_broker_shared_dir();
     if (!dir)
         return 0;
+    /* The name's version moves with the table's layout, as the broker's tag
+     * does (broker.c): a file an older build made is of its size, which
+     * file_ours refuses, and the namespace would be lost to it. (v5 the
+     * names bound sockets were bound as.) */
     char path[CNG_PATH_MAX + 64];
     size_t n = cng_snprintf(path, sizeof path,
-                            "%s/arm64emu-native-procreg.v4.%u.%016llx", dir,
+                            "%s/arm64emu-native-procreg.v5.%u.%016llx", dir,
                             (unsigned)sys_getuid(),
                             (unsigned long long)cng_broker_key_hash(key));
     if (n >= sizeof path)
@@ -859,6 +905,144 @@ int cng_procreg_held(int pid, unsigned *word) {
         return 0;
     *word = h;
     return 1;
+}
+
+/* ---- the names bound sockets were bound as (struct sun_name) ---- */
+
+static u32 sun_hash(const char *a, unsigned n) {
+    u32 h = 2166136261u;
+    for (unsigned i = 0; i < n; i++) {
+        h ^= (u8)a[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Take entry `e` for a change: its seqlock from even to odd, the odd value
+ * returned -- ordered before the change's stores -- or 0 where it is odd
+ * (another change under way, or one whose writer was stopped or killed in
+ * the middle), and the entry is passed over. A CAS lost to a whole change
+ * is tried again. */
+static u32 sun_lock(struct sun_name *e) {
+    u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    for (int t = 0; t < 16 && !(s & 1); t++)
+        if (__atomic_compare_exchange_n(&e->seq, &s, s + 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            return s + 1;
+        }
+    return 0;
+}
+
+static void sun_unlock(struct sun_name *e, u32 odd) {
+    __atomic_store_n(&e->seq, odd + 1, __ATOMIC_RELEASE);
+}
+
+static int sun_is(const struct sun_name *e, u32 h, const char *addr,
+                  unsigned alen) {
+    return __atomic_load_n(&e->pid, __ATOMIC_RELAXED) != 0 &&
+           __atomic_load_n(&e->hash, __ATOMIC_RELAXED) == h &&
+           __atomic_load_n(&e->alen, __ATOMIC_RELAXED) == alen &&
+           memcmp(e->addr, addr, alen) == 0;
+}
+
+void cng_procreg_sun_put(const char *addr, unsigned alen, const char *name,
+                         unsigned nlen) {
+    if (!g_tab || !alen || alen > CNG_SUN_NAME_LEN || nlen > CNG_SUN_NAME_LEN)
+        return;
+    u32 h = sun_hash(addr, alen);
+    s32 me = (s32)sys_getpid();
+    /* The address's own entry first, whoever put it: the pid in the address
+     * is ours, so it was this process or one of the same pid gone since. Then
+     * a free one; then one whose binder is gone. */
+    for (int pass = 0; pass < 3; pass++) {
+        for (u32 k = 0; k < CNG_SUN_NAMES_PROBE; k++) {
+            struct sun_name *e = &g_tab->names[(h + k) % CNG_SUN_NAMES];
+            s32 p = __atomic_load_n(&e->pid, __ATOMIC_RELAXED);
+            int skip;
+            if (pass == 0)
+                skip = !p || __atomic_load_n(&e->hash, __ATOMIC_RELAXED) != h;
+            else if (pass == 1)
+                skip = p != 0;
+            else
+                skip = !p || p == me ||
+                       CNG_SYS(__NR_kill, p, 0, 0, 0, 0, 0) != -ESRCH;
+            if (skip)
+                continue;
+            u32 odd = sun_lock(e);
+            if (!odd)
+                continue;
+            int take = pass == 0
+                           ? sun_is(e, h, addr, alen)
+                           : __atomic_load_n(&e->pid, __ATOMIC_RELAXED) == p;
+            if (take) {
+                __atomic_store_n(&e->pid, me, __ATOMIC_RELAXED);
+                __atomic_store_n(&e->hash, h, __ATOMIC_RELAXED);
+                __atomic_store_n(&e->alen, (u8)alen, __ATOMIC_RELAXED);
+                __atomic_store_n(&e->nlen, (u8)nlen, __ATOMIC_RELAXED);
+                memcpy(e->addr, addr, alen);
+                memcpy(e->name, name, nlen);
+            }
+            sun_unlock(e, odd);
+            if (take)
+                return;
+        }
+    }
+}
+
+void cng_procreg_sun_drop(const char *addr, unsigned alen) {
+    if (!g_tab || !alen || alen > CNG_SUN_NAME_LEN)
+        return;
+    u32 h = sun_hash(addr, alen);
+    s32 me = (s32)sys_getpid();
+    for (u32 k = 0; k < CNG_SUN_NAMES_PROBE; k++) {
+        struct sun_name *e = &g_tab->names[(h + k) % CNG_SUN_NAMES];
+        if (__atomic_load_n(&e->pid, __ATOMIC_RELAXED) != me ||
+            __atomic_load_n(&e->hash, __ATOMIC_RELAXED) != h)
+            continue;
+        u32 odd = sun_lock(e);
+        if (!odd)
+            continue;
+        if (__atomic_load_n(&e->pid, __ATOMIC_RELAXED) == me &&
+            sun_is(e, h, addr, alen)) {
+            __atomic_store_n(&e->pid, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->hash, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->alen, (u8)0, __ATOMIC_RELAXED);
+        }
+        sun_unlock(e, odd);
+    }
+}
+
+int cng_procreg_sun_get(const char *addr, unsigned alen, char *name) {
+    if (!g_tab || !alen || alen > CNG_SUN_NAME_LEN)
+        return -1;
+    u32 h = sun_hash(addr, alen);
+    for (u32 k = 0; k < CNG_SUN_NAMES_PROBE; k++) {
+        const struct sun_name *e = &g_tab->names[(h + k) % CNG_SUN_NAMES];
+        for (int t = 0; t < 16; t++) {
+            u32 s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+            if (s & 1)
+                break; /* changing: as though before it, or after */
+            unsigned nl = __atomic_load_n(&e->nlen, __ATOMIC_RELAXED);
+            char a[CNG_SUN_NAME_LEN], n[CNG_SUN_NAME_LEN];
+            int hit = __atomic_load_n(&e->pid, __ATOMIC_RELAXED) != 0 &&
+                      __atomic_load_n(&e->hash, __ATOMIC_RELAXED) == h &&
+                      __atomic_load_n(&e->alen, __ATOMIC_RELAXED) == alen &&
+                      nl <= CNG_SUN_NAME_LEN;
+            if (hit) {
+                memcpy(a, e->addr, alen);
+                memcpy(n, e->name, nl);
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s)
+                continue; /* changed under us */
+            if (!hit || memcmp(a, addr, alen) != 0)
+                break;
+            memcpy(name, n, nl);
+            return (int)nl;
+        }
+    }
+    return -1;
 }
 
 void cng_procreg_claim(unsigned uid, unsigned gid) {

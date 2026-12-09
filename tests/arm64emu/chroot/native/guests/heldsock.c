@@ -1,8 +1,9 @@
 /* heldsock: a bound pathname socket's directory is held in the band below the
  * held rootfs's number for the binding's life
  * (src/arm64emu/chroot/native/include/cng/held.h): the address the kernel
- * keeps names it, "/proc/<pid>/fd/<n>/<name>", and a process without the
- * bind's record reads the address back to the guest's name through it.
+ * keeps names it, "/proc/<pid>/fd/<n>/<name>", and what the guest bound is
+ * read back by the address -- the binder's record, and in every other
+ * process of the registry the registry's names (procreg.h).
  *
  *   heldsock <lo> <top> <dir>
  *   heldsock cr      "ok", or "nosys" where the host has no close_range
@@ -11,25 +12,28 @@
  * writable directory with a short name. The band is the range but for its
  * top, the rootfs's number, which heldfd asks about; it is left out of the
  * band's questions because a translator below this one may hold a binding's
- * directory of its own there, whose link resolves too -- the emulator tier,
- * which the suite runs this one under off an AArch64 host, places its band
- * from 1024, the top here when the rootfs is not held. One row per
+ * directory of its own there -- the emulator tier, which the suite runs this
+ * one under off an AArch64 host, places its band from 1024, the top here
+ * when the rootfs is not held. Which numbers of the band are held is asked
+ * of fstat, the raw call (glibc's is an fstatat of "", which is EBADF on a
+ * held number): the one descriptor call the filter lets through. One row per
  * question:
  *
  *   own        getsockname answers the name bound, for every socket;
  *   band       the bindings' directories sit in the band: as many numbers of
- *              it as there are bindings resolve their /proc/self/fd link, to
- *              the directory, and no other number of it does;
+ *              it as there are bindings fstat as the directory, and no other
+ *              number of it is open;
  *   hidden     every number of the range answers fcntl, dup and close EBADF,
- *              its fdinfo entry is not there, and neither listing has it;
+ *              its fd and fdinfo entries are not there -- a binding's link
+ *              included -- and neither listing has it;
  *   dirfd      a binding's number as the directory of a relative name, and to
  *              fchdir, is EBADF;
  *   child_list a reader forked before the binds (no record of them) lists the
  *              binder's /proc/<pid>/fd without the range;
  *   cross      that reader reads each name back;
  *   long       a name bound relative to a directory too deep for sun_path to
- *              spell reads back to the reader as the address itself, and its
- *              link, read by the reader, names that directory;
+ *              spell reads back to the reader as bound, "l.sock" -- what a
+ *              kernel keeps -- where the directory's own name would not fit;
  *   exec       a binder that execs keeps its directories held and hidden, and
  *              the reader reads its name back;
  *   sweep      a socket closed, the next bind lets its directory go;
@@ -38,9 +42,8 @@
  *   after_range  the bindings still held, and read back;
  *   gaveup     the guest dup3s a directory of its own onto every number of the
  *              band: the binder still answers its own readback, and the
- *              reader is not told a name in the guest's directory (it gets
- *              the address as it stands -- or the right name, where a
- *              translator below this one still holds its own);
+ *              reader still reads the names bound -- not one in the guest's
+ *              directory;
  *   after_gaveup the numbers are the guest's: open, and listed. */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -111,8 +114,8 @@ static void list_range(const char *path, char *out, size_t on) {
 
 /* The reader: connects to each name it is sent and answers what getpeername
  * says, or "E<errno>"; "ls <pid>" lists that process's fd directory; "L <dir>"
- * connects to "l.sock" in <dir>, through it as the cwd, and answers "ok" when
- * the address read back is the spelling and its link names <dir>. */
+ * connects to "l.sock" in <dir>, through it as the cwd, and answers the
+ * same. */
 static void reader(void) {
     char p[400], out[400];
     while (get(to_rd[0], p, sizeof p) == 0) {
@@ -147,25 +150,10 @@ static void reader(void) {
         }
         if (s >= 0)
             close(s);
-        if (!ok) {
+        if (!ok)
             snprintf(out, sizeof out, "E%d", err);
-        } else if (!lng) {
+        else
             snprintf(out, sizeof out, "%s", pa.sun_path);
-        } else {
-            char *slash = strrchr(pa.sun_path, '/'), tgt[400];
-            if (strncmp(pa.sun_path, "/proc/", 6) || !slash) {
-                snprintf(out, sizeof out, "not the address: %s", pa.sun_path);
-            } else {
-                *slash = 0;
-                ssize_t n = readlink(pa.sun_path, tgt, sizeof tgt - 1);
-                if (n < 0) {
-                    snprintf(out, sizeof out, "readlink %s E%d", pa.sun_path, errno);
-                } else {
-                    tgt[n] = 0;
-                    snprintf(out, sizeof out, "%s", strcmp(tgt, p + 2) ? tgt : "ok");
-                }
-            }
-        }
         put(from_rd[1], out);
     }
     _exit(0);
@@ -201,24 +189,26 @@ static void set_deep(void) {
     snprintf(deep, sizeof deep, "%s/%s", dir, d100);
 }
 
-/* How many numbers of the band link to `want`; -1 for one that links to
- * something else than it or the long binding's directory, once there is
- * one. `first` gets the lowest that links to `want`. */
+/* How many numbers of the band hold `want`, by the raw fstat; -1 for one
+ * open on something else than it or the long binding's directory, once there
+ * is one. `first` gets the lowest that holds `want`. */
 static int deep_made;
-static int links_to(const char *want, int *first) {
-    int k = 0;
+static int same(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+static int holding(const char *want, int *first) {
+    struct stat w, d, st;
+    int k = 0, dd = deep_made && stat(deep, &d) == 0;
     if (first)
         *first = -1;
+    if (stat(want, &w))
+        return -1;
     for (int n = lo; n <= btop; n++) {
-        char lk[64], tgt[256];
-        snprintf(lk, sizeof lk, "/proc/self/fd/%d", n);
-        ssize_t tl = readlink(lk, tgt, sizeof tgt - 1);
-        if (tl < 0)
+        if (syscall(SYS_fstat, n, &st))
             continue;
-        tgt[tl] = 0;
-        if (deep_made && !strcmp(tgt, deep))
+        if (dd && same(&st, &d))
             continue;
-        if (strcmp(tgt, want))
+        if (!same(&st, &w))
             return -1;
         if (first && *first < 0)
             *first = n;
@@ -227,12 +217,16 @@ static int links_to(const char *want, int *first) {
     return k;
 }
 
-/* Every number of the range: EBADF to fcntl, dup and close; no fdinfo entry;
- * in neither listing. NULL, or what failed. */
+/* Every number of the range: EBADF to fcntl, dup and close; no fd or fdinfo
+ * entry; in neither listing. NULL, or what failed. */
 static const char *hidden_check(void) {
     static char why[80];
     for (int n = lo; n <= top; n++) {
-        char p[64];
+        char p[64], tgt[256];
+        snprintf(p, sizeof p, "/proc/self/fd/%d", n);
+        errno = 0;
+        if (readlink(p, tgt, sizeof tgt) >= 0 || errno != ENOENT)
+            return snprintf(why, sizeof why, "fd link %d errno=%d", n, errno), why;
         errno = 0;
         if (fcntl(n, F_GETFD) >= 0 || errno != EBADF)
             return snprintf(why, sizeof why, "fcntl %d", n), why;
@@ -292,9 +286,9 @@ static int after_exec(char **argv) {
     /* The parent's NSOCK and its own, in `dir` (and the long one's). */
     set_deep();
     deep_made = 1;
-    int k = links_to(dir, NULL);
+    int k = holding(dir, NULL);
     if (k != NSOCK + 1)
-        return printf("exec=%d links\n", k), 0;
+        return printf("exec=%d held\n", k), 0;
     const char *why = hidden_check();
     if (why)
         return printf("exec=%s\n", why), 0;
@@ -350,8 +344,8 @@ int main(int argc, char **argv) {
             return row("own", names[i]), ask("q"), cleanup(), 0;
     row("own", NULL);
 
-    int k0, k = links_to(dir, &k0);
-    snprintf(buf, sizeof buf, "%d links", k);
+    int k0, k = holding(dir, &k0);
+    snprintf(buf, sizeof buf, "%d held", k);
     row("band", k == NSOCK ? NULL : buf);
     row("hidden", hidden_check());
 
@@ -389,7 +383,7 @@ int main(int argc, char **argv) {
             (void)!fchdir(back);
             snprintf(buf, sizeof buf, "L %s", deep);
             got = ask(buf);
-            row("long", strcmp(got, "ok") ? got : NULL);
+            row("long", strcmp(got, "l.sock") ? got : NULL);
         }
         if (back >= 0)
             close(back);
@@ -423,9 +417,9 @@ int main(int argc, char **argv) {
     if (!bind_at(&socks[NSOCK], names[NSOCK]) || !own_ok(socks[NSOCK], names[NSOCK])) {
         row("sweep", "bind");
     } else {
-        k = links_to(dir, NULL);
+        k = holding(dir, NULL);
         got = ask(names[NSOCK]);
-        snprintf(buf, sizeof buf, "%d links", k);
+        snprintf(buf, sizeof buf, "%d held", k);
         row("sweep", k != NSOCK ? buf : strcmp(got, names[NSOCK]) ? got : NULL);
     }
 
@@ -439,14 +433,14 @@ int main(int argc, char **argv) {
         snprintf(buf, sizeof buf, "%ld errno %d", cr, errno);
         row("close_range", cr == 0 ? NULL : buf);
     }
-    k = links_to(dir, NULL);
+    k = holding(dir, NULL);
     why = NULL;
     for (int i = 1; i <= NSOCK && !why; i++) {
         got = ask(names[i]);
         if (strcmp(got, names[i]) || !own_ok(socks[i], names[i]))
             why = got;
     }
-    snprintf(buf, sizeof buf, "%d links", k);
+    snprintf(buf, sizeof buf, "%d held", k);
     row("after_range", k != NSOCK ? buf : why);
 
     /* gaveup: a directory of the guest's onto every number of the band. */
@@ -460,11 +454,9 @@ int main(int argc, char **argv) {
     for (int i = 1; i <= NSOCK && !why; i++)
         if (!own_ok(socks[i], names[i]))
             why = "own";
-    char wrong[200];
     for (int i = 1; i <= NSOCK && !why; i++) {
         got = ask(names[i]);
-        snprintf(wrong, sizeof wrong, "%s/s%d.sock", other, i);
-        if (!strcmp(got, wrong) || (strcmp(got, names[i]) && strncmp(got, "/proc/", 6))) {
+        if (strcmp(got, names[i])) {
             snprintf(buf, sizeof buf, "read back %s", got);
             why = buf;
         }

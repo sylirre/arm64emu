@@ -997,20 +997,18 @@ static int proc_pid_visible(const char *canon) {
 }
 
 /* Is `canon` "/proc/<pid|self|thread-self>/fd/<n>" or ".../fdinfo/<n>" (a
- * task's too), with <n> a descriptor held for that process (held.h) -- of
- * the fd directory, the rootfs's alone, a binding's link naming its
- * directory? Then it is an entry that is not there, and so is anything below
- * it: the walk names it under /proc/0, which never exists (the
- * hidden-process view's spelling, path.c). The fd and fdinfo directories are
- * the process's table, which its threads share. */
+ * task's too), with <n> a descriptor held for that process (held.h)? Then it
+ * is an entry that is not there, and so is anything below it: the walk names
+ * it under /proc/0, which never exists (the hidden-process view's spelling,
+ * path.c). The fd and fdinfo directories are the process's table, which its
+ * threads share. */
 static int proc_fd_held(const char *canon) {
     size_t pl = proc_pid_prefix(canon, 0);
     if (!pl)
         return 0;
     const char *q = canon + pl;
-    int link = 0;
     if (strncmp(q, "fd/", 3) == 0)
-        q += 3, link = 1;
+        q += 3;
     else if (strncmp(q, "fdinfo/", 7) == 0)
         q += 7;
     else
@@ -1020,7 +1018,7 @@ static int proc_fd_held(const char *canon) {
         return 0;
     const char *pp = canon + 6;
     long pid = *pp >= '0' && *pp <= '9' ? parse_int_run(&pp) : sys_getpid();
-    return pid > 0 && cng_held_hidden((int)pid, fd, link);
+    return pid > 0 && cng_held_hidden((int)pid, fd);
 }
 
 /* Is `canon` exactly "/proc/<pid|self|thread-self>/fd" — the directory the fd

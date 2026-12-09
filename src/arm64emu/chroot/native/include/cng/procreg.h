@@ -160,6 +160,18 @@ void cng_procreg_set_held(unsigned held1);
  * none, no entry, or a pid the host has reused. */
 int cng_procreg_held(int pid, unsigned *word);
 
+/* The names bound pathname sockets were bound as, for every process of the
+ * registry (procreg.c, struct sun_name; unixsock.c reads them back): `addr`
+ * the address the kernel keeps, `name` what the guest bound, neither
+ * terminated, each at most CNG_SUN_NAME_LEN bytes. Put by the binder,
+ * dropped by it once the socket is not open in it; got by any reader, into
+ * `name` (CNG_SUN_NAME_LEN bytes): its length, or -1. */
+#define CNG_SUN_NAME_LEN 108 /* sun_path */
+void cng_procreg_sun_put(const char *addr, unsigned alen, const char *name,
+                         unsigned nlen);
+void cng_procreg_sun_drop(const char *addr, unsigned alen);
+int cng_procreg_sun_get(const char *addr, unsigned alen, char *name);
+
 /* Republish our own ids and groups from the live fake set (struct
  * cng_procids): called by every committed change of the set, under the
  * writer's lock with signals blocked, so two changes publish in the order
