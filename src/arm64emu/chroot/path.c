@@ -1543,8 +1543,7 @@ unsigned path_host_root(struct Machine *m, const char *canon) {
  *     pidfd_getfd), close, dup3 and fcntl where they act (sys_file.c);
  *     /proc/<pid>/fd and fdinfo neither list it nor resolve it
  *     (proc_held_hidden, proc_held_dirent: another process's set is
- *     published in the registry, proctab_held_set) -- but for a binding's
- *     fd link, which the binding's address names (below); execve's
+ *     published in the registry, proctab_held_set); execve's
  *     close-on-exec sweep passes it by. (fixtures/heldfd.c asks them, at
  *     every number the rootfs passes through; fixtures/bindheld.c of the
  *     bindings'.)
@@ -2061,19 +2060,21 @@ static int rootfd_floor(int cap) {
  * number is in the spelling, so it never moves. A number the guest takes
  * (dup3 onto it) or is owed (held_owed) is given up instead: closed, and the
  * record that held it told so through its slot (*g_bindown[], set to -1).
- * The binder still answers its own readback from the record; another
- * process, told by the registry that the number is no longer held, leaves
- * the spelling as it stands.
+ * The binder still answers its own readback from the record, and any process
+ * of its registry from the registry's names (proctab.c), which the give-up
+ * leaves as they are; a process of another registry, which resolves the
+ * spelling through the descriptor itself, leaves it as it stands where the
+ * registry says the number is no longer held.
  *
- * And one difference to the guest: the spelling is a name the kernel hands
- * out -- getsockname, getpeername, a datagram's source -- and it reaches the
- * guest as it stands wherever the guest's own name will not fit sun_path, or
- * where the reader is a translator of the guest's own (the native tier run
- * under this one, proot) with no record of the bind. There the link is the
- * one thing that gives the spelling a meaning, so a binding's
- * /proc/<pid>/fd/<n> resolves, for the binder and for any other process, to
- * the guest's name of the directory (proc_held_hidden). Listed it is not,
- * and its fdinfo entry, which no name hands out, is not there either. */
+ * Hidden from the guest's /proc as the rootfs is -- not listed, no link, no
+ * fdinfo entry -- though the spelling names the number. The guest is handed
+ * the name its binder bound instead (sys_net.c, "a bound pathname's name,
+ * read back"): from the record or the registry's names, and a translator of
+ * the guest's own run under this one (the native tier, proot) its own
+ * spelling so, which names a descriptor of its own. Only a binding those do
+ * not have -- a reader of another registry, whose view hides the binder's
+ * whole /proc/<pid> anyway, or a full table -- is read back through the
+ * descriptor, by this emulator, from the host's /proc. */
 #define BIND_HELD_MAX 256
 static int g_bindbase = -1;                 /* the band's first number; -1 none */
 static u32 g_bindbits[BIND_HELD_MAX / 32];  /* the numbers held, from it */
@@ -2376,9 +2377,7 @@ void path_held_forget(void) {
 
 /* Is `host`, a path in the passthrough /proc zone, a held number's entry in
  * a process's fd or fdinfo directory, or anything below it? Those are not the
- * guest's (path_walk answers them ENOENT) -- but for the fd link of a
- * binding's directory, which the binding's address names ("the bindings'
- * directories"). */
+ * guest's (path_walk answers them ENOENT). */
 int proc_held_hidden(const char *host) {
     if (strncmp(host, "/proc/", 6) ||
         (!strstr(host + 5, "/fd/") && !strstr(host + 5, "/fdinfo/")))
@@ -2386,8 +2385,7 @@ int proc_held_hidden(const char *host) {
     s32 pid = (s32)getpid();
     const char *tail = proc_self_tail(host);
     if (!tail && !(tail = proc_other_tail(host, &pid))) return 0;
-    int link = 0;
-    if (!strncmp(tail, "fd/", 3)) tail += 3, link = 1;
+    if (!strncmp(tail, "fd/", 3)) tail += 3;
     else if (!strncmp(tail, "fdinfo/", 7)) tail += 7;
     else return 0;
     if (*tail < '0' || *tail > '9' || proc_num_bad(tail)) return 0;
@@ -2396,8 +2394,7 @@ int proc_held_hidden(const char *host) {
         if ((n = n * 10 + (*tail - '0')) > 0x7fffffff) return 0;
     if (*tail && *tail != '/') return 0;
     HeldSnap s;
-    if (path_held_snap(pid, &s) < 0 || !held_snap_has(&s, (int)n)) return 0;
-    return !link || (int)n == s.rootfd;
+    return path_held_snap(pid, &s) == 0 && held_snap_has(&s, (int)n);
 }
 
 /* For a listing of host directory `hdir`: when it is a process's fd or fdinfo

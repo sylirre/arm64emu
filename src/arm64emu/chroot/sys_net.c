@@ -165,23 +165,37 @@ static void abs_tag_out(CPU *c, struct sockaddr_un *un, socklen_t *sl, size_t po
  * bind. (A program comparing the readback with what it bound -- a datagram
  * service replying to its client's address -- is the casualty.)
  *
- * So, as the native tier does: the descriptor named in the spelling is the
- * binder's own, one of its held descriptors (path.c, "the bindings'
- * directories": above every number the guest can hold, hidden, past execve)
- * for as long as the socket is open in this process, which makes the
- * spelling resolvable by any process of the user while the binding lasts;
- * and the binder records what the guest bound. Read back, the record answers
- * first -- by the socket's inode for its own getsockname, by the spelling
- * for a reader that holds no such socket -- then the spelling is resolved
- * through the binder's descriptor to the directory's guest name, if the
- * binder's registry entry says it still holds that number. A stale one, its
- * binder gone or its number given up to the guest (whose it then is), stays
- * as it is: not the guest's name, but nobody's host path either. The record
- * is per process (a fork child inherits it with the socket and the
- * descriptor); it is made before the bind, so the descriptor has an owner to
- * be given up through from the moment it is held, and it gives the
- * descriptor back once its socket is not open here any more, which every
- * bind looks for (sun_sweep) since close(2) tells us nothing. */
+ * So, as the native tier does: the binder records what the guest bound, and
+ * the descriptor named in the spelling is the binder's own, one of its held
+ * descriptors (path.c, "the bindings' directories": hidden, past execve) for
+ * as long as the socket is open in this process, so that no other binding of
+ * the process is spelled the same while this one lasts. The record is per
+ * process (a fork child inherits it with the socket and the descriptor), and
+ * a held binding's is put in the registry as well (proctab.c, the names
+ * bound sockets were bound as), for every other process of it. Read back:
+ *
+ *  - this process's record, by the socket's inode for its own getsockname,
+ *    by the spelling for a reader that holds no such socket;
+ *  - the registry's, by the spelling: what the guest bound, as a kernel
+ *    answers it to anyone -- a relative name, one through a symlink, one
+ *    whose directory's name is too long for sun_path included -- whichever
+ *    process of the registry asks, a translator of the guest's own run under
+ *    this one among them (the native tier, proot), which then reads its own
+ *    spelling back itself;
+ *  - for a reader of another registry, which has neither, the spelling
+ *    resolved through the binder's descriptor, read from the host's /proc
+ *    here (no guest view is asked), to the directory's guest name -- where
+ *    the binder still holds the number, which a registry that knows the
+ *    binder can say (one given up names the guest's own directory now);
+ *  - else the spelling as it is: not the guest's name, but nobody's host
+ *    path either.
+ *
+ * The record is made before the bind, so the descriptor has an owner to be
+ * given up through from the moment it is held, and it gives the descriptor
+ * back, and takes its name out of the registry, once its socket is not open
+ * here any more, which every bind looks for (sun_sweep) since close(2) tells
+ * us nothing. A number given up leaves the name in both: it is still what
+ * the socket was bound as. */
 #define SUN_PATH_LEN 108
 #define SUN_REC_MAX  256
 
@@ -238,6 +252,8 @@ static void sun_sweep(void) {
         if (open || !__atomic_compare_exchange_n(&e->state, &st, 1, 0,
                                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
+        proctab_sun_drop(e->stored, e->slen);   /* ours alone: a fork child's
+                                                 * copy drops nothing */
         path_bind_release(&e->dfd);
         __atomic_store_n(&e->state, 0, __ATOMIC_RELEASE);
     }
@@ -266,7 +282,9 @@ static void sun_unreserve(SunRec *e) {
 }
 
 /* Record what socket `fd` was bound as: `stored` the spelling, `guest` the
- * name. The record keeps the directory it holds (if any) from here on. */
+ * name. The record keeps the directory it holds (if any) from here on, and a
+ * binding held so goes into the registry's names: a spelling through a
+ * number that is not held is one the next bind can spell again. */
 static void sun_publish(SunRec *e, int fd, const char *stored, const char *guest) {
     size_t sl = strlen(stored), gl = strlen(guest);
     if (sl >= SUN_PATH_LEN || gl >= SUN_PATH_LEN) {
@@ -279,6 +297,7 @@ static void sun_publish(SunRec *e, int fd, const char *stored, const char *guest
     e->glen = (unsigned)gl;
     e->ino = sock_ino(fd);
     __atomic_store_n(&e->state, 2, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&e->dfd, __ATOMIC_ACQUIRE) >= 0) proctab_sun_put(stored, sl, guest, gl);
 }
 
 /* The guest name recorded for `stored`, or NULL. `ino` (0: unknown) is the
@@ -314,13 +333,15 @@ static int sun_pin_form(const char *p, size_t *link) {
     return 1;
 }
 
-/* The guest name for a bind spelling read back, into `out` (PATH_MAX): the
- * record's, else the directory the binder's descriptor names. 0, or -1 to
- * leave the spelling as it is. */
+/* The guest name for a bind spelling read back, into `out` (PATH_MAX): this
+ * process's record's, the registry's, else the directory the binder's
+ * descriptor names. 0, or -1 to leave the spelling as it is. */
 static int sun_guest_name(CPU *c, int sockfd, const char *path, size_t link,
                           char *out) {
     const char *g = sun_lookup(sock_ino(sockfd), path);
     if (g) { strcpy(out, g); return 0; }
+    int gl = proctab_sun_get(path, strlen(path), out);
+    if (gl >= 0) { out[gl] = 0; return 0; }
     char lk[SUN_PATH_LEN + 1], dir[PATH_MAX];
     memcpy(lk, path, link);
     lk[link] = 0;

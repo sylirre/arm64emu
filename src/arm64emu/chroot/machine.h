@@ -1416,6 +1416,15 @@ int  proc_held_dirent(const char *hdir, HeldSnap *s);
 void proctab_held_set(const HeldSnap *s);
 int  proctab_held_get(s32 pid, HeldSnap *s);   /* 0, or -1 for unknown */
 
+/* The names bound pathname sockets were bound as, for every process of the
+ * registry (proctab.c, struct SunName; sys_net.c reads them back): `addr`
+ * the address the kernel keeps, `name` what the guest bound, neither
+ * terminated. Put by the binder, dropped by it once the socket is not open in
+ * it; got by any reader, into `name` (108 bytes): its length, or -1. */
+void proctab_sun_put(const char *addr, size_t alen, const char *name, size_t nlen);
+void proctab_sun_drop(const char *addr, size_t alen);
+int  proctab_sun_get(const char *addr, size_t alen, char *name);
+
 /* The emulated-hardlink scheme (--link2symlink) is compiled where the host
  * needs it -- Android, which refuses link(2) -- or with -DA64_LINK2SYMLINK for
  * testing. Both sys_file.c (the scheme) and path.c (the walker's half of

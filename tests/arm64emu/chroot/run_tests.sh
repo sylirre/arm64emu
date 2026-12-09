@@ -3302,15 +3302,19 @@ if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
 fi
 
 # ---- ...and so is a bound socket's directory, for the binding's life: the
-# kernel keeps the address as spelled through it, and another process reads
-# the spelling back to the guest's name by it. bindheld asks the same of it
-# -- hidden, EBADF, past execve; its link resolving all the same, for a
-# spelling read back that no name of the guest's fits -- and what happens
-# when the guest needs its
-# number: given up, the binder still answering its own readback and a reader
-# without the record told nothing wrong; and that a limit past 4096 puts it
+# kernel keeps the address as spelled through it, and what the guest bound is
+# read back by it -- the binder's record, the registry's names for the rest
+# of the registry, the descriptor (from the host's /proc) for a process of
+# another. bindheld asks the same of it -- hidden, EBADF, past execve, its
+# link included -- and what happens when the guest needs its number: given
+# up, the names read back all the same; that a name whose directory is too
+# long for sun_path reads back as bound; and that a limit past 4096 puts it
 # low, not at the top of the table. Self-checking. Rootfs "/" holds no rootfs,
-# Alpine both; the shared registry is another process's view. ----
+# Alpine both; the shared registry is another process's view. Then a reader
+# in another session: of the same registry (--shared-proc), it reads both
+# names back as bound; of another, through the descriptor, the absolute one,
+# and the emulator's own spelling for the one whose directory's name does
+# not fit. ----
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/bindheld.bin \
             tests/arm64emu/chroot/fixtures/bindheld.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -3327,6 +3331,22 @@ if [ -n "$AGCC" ]; then
                 got=$(timeout -k 5 120 "$EMU" chroot $tier -E TMPDIR=/tmp "$ALPINE" \
                           /tmp/ci_bindheld 2>/dev/null)
                 fixture_verdict "bindheld (rootfs held${tier:+, $tier})" "$expect" "$got"
+            done
+            for tier in "" "--shared-proc"; do
+                bx="$ALPINE/tmp/ci_bhx"
+                rm -rf "$bx"
+                timeout -k 5 120 "$EMU" chroot $tier "$ALPINE" /tmp/ci_bindheld serve \
+                    /tmp/ci_bhx >/dev/null 2>&1 &
+                bh_srv=$!
+                for _ in $(seq 1 600); do [ -e "$bx/ready" ] && break; sleep 0.05; done
+                got=$(timeout -k 5 60 "$EMU" chroot $tier "$ALPINE" /tmp/ci_bindheld peer \
+                          /tmp/ci_bhx 2>/dev/null)
+                touch "$bx/done"
+                wait $bh_srv 2>/dev/null
+                if [ -n "$tier" ]; then bx_want=$'abs=/tmp/ci_bhx/v.sock\nlong=l.sock'
+                else bx_want=$'abs=/tmp/ci_bhx/v.sock\nlong=spelling'; fi
+                fixture_verdict "bindheld (another session${tier:+, $tier})" "$bx_want" "$got"
+                rm -rf "$bx"
             done
             rm -f "$ALPINE/tmp/ci_bindheld"
         fi

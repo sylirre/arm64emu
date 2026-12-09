@@ -319,20 +319,63 @@ static struct SigBlk *g_sigblk;
 /* No guest mask: SIGKILL and SIGSTOP are never in one. */
 #define SIGBLK_UNKNOWN (~0ULL)
 
+/* The names bound pathname sockets were bound as (sys_net.c, "a bound
+ * pathname's name, read back"). The kernel keeps a binding's address as the
+ * binder spelled it, "/proc/<pid>/fd/<n>/<name>" through a descriptor of its
+ * own, and hands that to every reader; what the guest bound is in the
+ * binder's record, which no other process has. This is that record for the
+ * whole registry: the binder puts each binding here, by its address, and any
+ * process of the registry reads the guest's own name back by it -- what a
+ * kernel answers, a relative name or one through a symlink included, where
+ * the address resolved through the binder's descriptor gives only the
+ * directory's name, which need not fit sun_path. A table of the same mapping
+ * past the blocked sets, found by a hash of the address: the entry it gives
+ * or one of the SUN_NAMES_PROBE - 1 after it. Each entry has a seqlock of its
+ * own, which a change takes (even to odd) -- a put, a drop, a takeover --
+ * and a reader checks, so no reader pairs one address with another's name.
+ * Nobody waits for one to be even: no one but the process whose address an
+ * entry holds changes it while that lives, so a writer that finds an entry
+ * changing wants another anyway, and a reader answers as though it came
+ * before the change or after it. A writer stopped in the middle holds nobody
+ * up, and one killed there leaves its entry passed over for good. The binder
+ * drops a name once the socket is not open in it any more (the record's
+ * sweep). One that ends with the socket still open leaves its names -- a
+ * child it forked may serve the socket on -- until the room is wanted: an
+ * entry whose binder is gone is taken over where the address's window has no
+ * free one, and the same address put again (only a process of the same pid
+ * can spell it) replaces it. */
+#define SUN_NAMES       1024
+#define SUN_NAMES_PROBE 32
+#define SUN_NAME_LEN    108          /* sun_path */
+struct SunName {
+    u32 seq;                         /* seqlock: odd while it changes */
+    s32 pid;                         /* the binder; 0 = free */
+    u32 hash;                        /* of the address (sun_hash) */
+    u8  alen, nlen;                  /* the address's bytes, the name's */
+    u8  pad[2];
+    char addr[SUN_NAME_LEN];         /* what the kernel keeps */
+    char name[SUN_NAME_LEN];         /* what the guest bound */
+};
+static struct SunName *g_names;
+
 #define PROCTAB_SIZE (sizeof(struct ProcEnt) * PROCTAB_MAX + sizeof(struct ProcGrave) + \
-                      sizeof(struct SigBlk) * SIGBLK_SLOTS)
+                      sizeof(struct SigBlk) * SIGBLK_SLOTS + \
+                      sizeof(struct SunName) * SUN_NAMES)
 _Static_assert(sizeof(struct ProcEnt) % 8 == 0 && sizeof(struct ProcGrave) % 8 == 0,
                "the blocked sets are 8-byte atomics");
+_Static_assert(sizeof(struct SigBlk) % 8 == 0 && sizeof(struct SunName) % 4 == 0,
+               "the names' words are aligned past the blocked sets");
 
 /* The table's layout, as a version both of its shared backings are named by
  * (proctab_open_shared, broker_addr): the history is at the first. */
-#define PROCTAB_LAYOUT "19"
+#define PROCTAB_LAYOUT "20"
 
 static void tab_adopt(void *p) {
     g_tab = p;
     g_tab_n = PROCTAB_MAX;
     g_grave = (struct ProcGrave *)(g_tab + PROCTAB_MAX);
     g_sigblk = (struct SigBlk *)(void *)(g_grave + 1);
+    g_names = (struct SunName *)(void *)(g_sigblk + SIGBLK_SLOTS);
 }
 
 /* How many slots a search for a pid has to look at: all ever used. A slot
@@ -475,7 +518,8 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * the real parent's view of its job control, and the slots ever used;
      * v16 the signal of its host stop; v17 its blocked set, and the other
      * threads' past the graves; v18 the number of its held rootfs; v19 its
-     * bindings' directories.) */
+     * bindings' directories; v20 the names they were bound as, past the
+     * blocked sets.) */
     snprintf(path, sizeof path, "%s/arm64emu-proctab.v" PROCTAB_LAYOUT ".%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
@@ -3536,6 +3580,125 @@ int proctab_held_get(s32 pid, HeldSnap *s) {
         for (int k = 0; k < 8; k++)
             s->bindbits[k] = __atomic_load_n(&e->bindbits[k], __ATOMIC_ACQUIRE);
         return 0;
+    }
+    return -1;
+}
+
+/* ---- the names bound sockets were bound as (struct SunName) ---- */
+
+static u32 sun_hash(const char *a, size_t n) {
+    u32 h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (u8)a[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Take entry `e` for a change: its seqlock from even to odd, the odd value
+ * returned -- ordered before the change's stores, as the entries' writers
+ * order theirs -- or 0 where it is odd (another change under way, or one
+ * whose writer was stopped or killed in the middle), and the entry is passed
+ * over. A CAS lost to a whole change is tried again. */
+static u32 sun_lock(struct SunName *e) {
+    u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    for (int t = 0; t < 16 && !(s & 1); t++)
+        if (__atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE,
+                                        __ATOMIC_RELAXED)) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            return s + 1;
+        }
+    return 0;
+}
+
+static void sun_unlock(struct SunName *e, u32 odd) {
+    __atomic_store_n(&e->seq, odd + 1, __ATOMIC_RELEASE);
+}
+
+static int sun_is(const struct SunName *e, u32 h, const char *addr, size_t alen) {
+    return __atomic_load_n(&e->pid, __ATOMIC_RELAXED) != 0 &&
+           __atomic_load_n(&e->hash, __ATOMIC_RELAXED) == h &&
+           __atomic_load_n(&e->alen, __ATOMIC_RELAXED) == alen &&
+           !memcmp(e->addr, addr, alen);
+}
+
+void proctab_sun_put(const char *addr, size_t alen, const char *name, size_t nlen) {
+    if (!g_names || !alen || alen > SUN_NAME_LEN || nlen > SUN_NAME_LEN) return;
+    u32 h = sun_hash(addr, alen);
+    s32 me = (s32)getpid();
+    /* The address's own entry first, whoever put it: the pid in the address
+     * is ours, so it was this process or one of the same pid gone since. Then
+     * a free one; then one whose binder is gone. */
+    for (int pass = 0; pass < 3; pass++) {
+        for (u32 k = 0; k < SUN_NAMES_PROBE; k++) {
+            struct SunName *e = &g_names[(h + k) % SUN_NAMES];
+            s32 p = __atomic_load_n(&e->pid, __ATOMIC_RELAXED);
+            if (pass == 0 ? !p || __atomic_load_n(&e->hash, __ATOMIC_RELAXED) != h
+                : pass == 1 ? p != 0
+                : !p || p == me || kill(p, 0) == 0 || errno != ESRCH)
+                continue;
+            u32 odd = sun_lock(e);
+            if (!odd) continue;
+            int take = pass == 0 ? sun_is(e, h, addr, alen)
+                                 : __atomic_load_n(&e->pid, __ATOMIC_RELAXED) == p;
+            if (take) {
+                __atomic_store_n(&e->pid, me, __ATOMIC_RELAXED);
+                __atomic_store_n(&e->hash, h, __ATOMIC_RELAXED);
+                __atomic_store_n(&e->alen, (u8)alen, __ATOMIC_RELAXED);
+                __atomic_store_n(&e->nlen, (u8)nlen, __ATOMIC_RELAXED);
+                memcpy(e->addr, addr, alen);
+                memcpy(e->name, name, nlen);
+            }
+            sun_unlock(e, odd);
+            if (take) return;
+        }
+    }
+}
+
+void proctab_sun_drop(const char *addr, size_t alen) {
+    if (!g_names || !alen || alen > SUN_NAME_LEN) return;
+    u32 h = sun_hash(addr, alen);
+    s32 me = (s32)getpid();
+    for (u32 k = 0; k < SUN_NAMES_PROBE; k++) {
+        struct SunName *e = &g_names[(h + k) % SUN_NAMES];
+        if (__atomic_load_n(&e->pid, __ATOMIC_RELAXED) != me ||
+            __atomic_load_n(&e->hash, __ATOMIC_RELAXED) != h)
+            continue;
+        u32 odd = sun_lock(e);
+        if (!odd) continue;
+        if (__atomic_load_n(&e->pid, __ATOMIC_RELAXED) == me && sun_is(e, h, addr, alen)) {
+            __atomic_store_n(&e->pid, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->hash, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->alen, 0, __ATOMIC_RELAXED);
+        }
+        sun_unlock(e, odd);
+    }
+}
+
+int proctab_sun_get(const char *addr, size_t alen, char *name) {
+    if (!g_names || !alen || alen > SUN_NAME_LEN) return -1;
+    u32 h = sun_hash(addr, alen);
+    for (u32 k = 0; k < SUN_NAMES_PROBE; k++) {
+        const struct SunName *e = &g_names[(h + k) % SUN_NAMES];
+        for (int t = 0; t < 16; t++) {
+            u32 s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+            if (s & 1) break;        /* changing: as though before it, or after */
+            u32 nl = __atomic_load_n(&e->nlen, __ATOMIC_RELAXED);
+            char a[SUN_NAME_LEN], n[SUN_NAME_LEN];
+            int hit = __atomic_load_n(&e->pid, __ATOMIC_RELAXED) != 0 &&
+                      __atomic_load_n(&e->hash, __ATOMIC_RELAXED) == h &&
+                      __atomic_load_n(&e->alen, __ATOMIC_RELAXED) == alen &&
+                      nl <= SUN_NAME_LEN;
+            if (hit) {
+                memcpy(a, e->addr, alen);
+                memcpy(n, e->name, nl);
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s) continue;   /* changed */
+            if (!hit || memcmp(a, addr, alen)) break;
+            memcpy(name, n, nl);
+            return (int)nl;
+        }
     }
     return -1;
 }

@@ -1,34 +1,49 @@
 /* A bound pathname socket's directory is held for the binding's life: the
  * kernel keeps the address as the emulator spelled it, "/proc/<pid>/fd/<n>/
- * <name>", and a process that holds no record of the bind reads it back to
- * the guest's name through that descriptor (src/arm64emu/chroot/sys_net.c,
- * sun_reserve). It is one of the emulator's held descriptors (path.c, "the
- * bindings' directories"), and this asks what that promises:
+ * <name>", through that descriptor, and what the guest bound is read back by
+ * the address (src/arm64emu/chroot/sys_net.c, "a bound pathname's name, read
+ * back"): from the binder's record; from the registry's names in any other
+ * process of the binder's registry (proctab.c); through the descriptor, from
+ * the host's /proc, in a process of another registry. The descriptor is one
+ * of the emulator's held ones (path.c, "the bindings' directories"), and this
+ * asks what that promises:
  *
  *   own     getsockname answers the name bound, for every socket;
  *   hidden  no number the guest did not open answers anything -- fcntl,
- *           fstat, dup, close are EBADF -- and /proc/self/fd lists the
- *           guest's own alone; of the entries, only a binding's resolves,
- *           to the directory bound in (its spelling names it), one per
- *           binding;
+ *           fstat, dup, close are EBADF, and its /proc/self/fd entry is not
+ *           there, a binding's included -- and /proc/self/fd lists the
+ *           guest's own alone;
  *   child   a reader forked before the binds (no record of them) lists the
  *           binder's /proc/<pid>/fd the same way;
  *   cross   that reader connects and reads the binder's name back;
  *   long    a name bound relative to a directory too deep for sun_path to
- *           spell reads back to the reader as the spelling itself -- and the
- *           spelling's link, read by the reader, names that directory: what
- *           a translator of the guest's own does with it (the native tier
- *           run under the emulator);
+ *           spell reads back to the reader as the guest bound it, relative,
+ *           as a kernel keeps it -- where the directory's own name would not
+ *           fit;
  *   exec    the binder execs itself: the record and the descriptor are still
  *           there (getsockname; the reader reads the name back again);
  *   gaveup  the guest dup3s a directory of its own onto every number it did
  *           not open: the held ones are given up, the binder still answers
- *           its own readback, and the reader is not told the name of the
- *           guest's directory -- it gets the spelling as it stands;
+ *           its own readback, and the reader still reads the name bound --
+ *           not one in the guest's directory;
  *   placed  with a limit past 4096 raised before the bind, the descriptor
  *           sits low (from 1024), where a table filled up to it is owed its
- *           number: given up, and the reader's answer goes stale. (At the
- *           top of a limit of 2^20 every fork would copy an 8 MB table.)
+ *           number: given up, and the reader's answer the name bound all the
+ *           same. (At the top of a limit of 2^20 every fork would copy an
+ *           8 MB table.)
+ *
+ * And for the harness, which runs the two in sessions of their own:
+ *
+ *   bindheld serve <dir>  binds <dir>/v.sock, and l.sock relative to a
+ *                         directory in <dir> too deep for sun_path, makes
+ *                         <dir>/ready, and holds them until <dir>/done is
+ *                         there (60 s at most);
+ *   bindheld peer <dir>   reads both back: "abs=" and "long=" what
+ *                         getpeername says, "long=spelling" for the
+ *                         emulator's own spelling. With --shared-proc the
+ *                         registry's names answer, both as bound; without,
+ *                         the descriptor does, through the host's /proc, and
+ *                         the long one's directory name does not fit.
  *
  * Self-checking. Needs a writable directory: WANTS-SCRATCH (TMPDIR). */
 #define _GNU_SOURCE
@@ -107,7 +122,7 @@ static void reader(void) {
             put(from_rd[1], out);
             continue;
         }
-        if (!strncmp(p, "L ", 2)) {   /* "l.sock" in that directory, by its link */
+        if (!strncmp(p, "L ", 2)) {   /* "l.sock" in that directory, as the cwd */
             const char *deep = p + 2;
             int back = open(".", O_RDONLY | O_DIRECTORY);
             int s = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -118,20 +133,11 @@ static void reader(void) {
             int ok = back >= 0 && s >= 0 && chdir(deep) == 0 &&
                      connect(s, (struct sockaddr *)&a, sizeof a) == 0 &&
                      getpeername(s, (struct sockaddr *)&pa, &pl) == 0;
+            int err = errno;
             if (back >= 0) { (void)!fchdir(back); close(back); }
             if (s >= 0) close(s);
-            char *slash = ok ? strrchr(pa.sun_path, '/') : NULL;
-            if (!ok) {
-                snprintf(out, sizeof out, "E%d", errno);
-            } else if (strncmp(pa.sun_path, "/proc/", 6) || !slash) {
-                snprintf(out, sizeof out, "not the spelling: %s", pa.sun_path);
-            } else {
-                char tgt[400];
-                *slash = 0;
-                ssize_t n = readlink(pa.sun_path, tgt, sizeof tgt - 1);
-                if (n < 0) snprintf(out, sizeof out, "readlink E%d", errno);
-                else { tgt[n] = 0; snprintf(out, sizeof out, "%s", strcmp(tgt, deep) ? tgt : "ok"); }
-            }
+            if (ok) snprintf(out, sizeof out, "%s", pa.sun_path);
+            else snprintf(out, sizeof out, "E%d", err);
             put(from_rd[1], out);
             continue;
         }
@@ -195,28 +201,23 @@ static int is_guest_fd(int n, const int *mine, int nmine) {
     return 0;
 }
 
-/* Every number below probe_top that is not the guest's answers EBADF, its
- * /proc/self/fd entry ENOENT but for a binding's, which names `dir`, one per
- * binding; and /proc/self/fd lists the guest's alone (and the listing's own). */
+/* Every number below probe_top that is not the guest's answers EBADF, and
+ * its /proc/self/fd entry is not there (ENOENT); /proc/self/fd lists the
+ * guest's alone (and the listing's own). */
 static const char *hidden_check(const int *mine, int nmine) {
     static char why[64];
-    int links = 0;
     for (int n = 0; n < probe_top; n++) {
         int g = is_guest_fd(n, mine, nmine);
         struct stat st;
         char lk[64], tgt[256];
         snprintf(lk, sizeof lk, "/proc/self/fd/%d", n);
+        errno = 0;
         ssize_t tl = readlink(lk, tgt, sizeof tgt - 1);
-        int a = fcntl(n, F_GETFD) >= 0, b = fstat(n, &st) == 0, c = tl >= 0;
-        if (c && !g) {   /* a binding's directory, by its link */
-            tgt[tl] = 0;
-            if (strcmp(tgt, dir)) {
-                snprintf(why, sizeof why, "fd %d links elsewhere", n);
-                return why;
-            }
-            links++;
-            c = 0;
+        if (tl < 0 && !g && errno != ENOENT) {
+            snprintf(why, sizeof why, "fd %d link errno=%d", n, errno);
+            return why;
         }
+        int a = fcntl(n, F_GETFD) >= 0, b = fstat(n, &st) == 0, c = tl >= 0;
         if (a != g || b != g || c != g) {
             snprintf(why, sizeof why, "fd %d fcntl=%d fstat=%d link=%d", n, a, b, c);
             return why;
@@ -244,7 +245,6 @@ static const char *hidden_check(const int *mine, int nmine) {
     }
     closedir(d);
     if (listed != nmine) { snprintf(why, sizeof why, "listed %d of %d", listed, nmine); return why; }
-    if (links != NSOCK) { snprintf(why, sizeof why, "%d binding links", links); return why; }
     return NULL;
 }
 
@@ -276,8 +276,69 @@ static int after_exec(char **argv) {
     return 0;
 }
 
+/* serve/peer's directories: <d>/v.sock, and <d>/<100 d's> for l.sock. */
+static int xs_dirs(const char *d, char *v, char *deepd) {
+    if (strlen(d) > 60) return 0;
+    char d100[101];
+    memset(d100, 'd', 100);
+    d100[100] = 0;
+    snprintf(v, 108, "%s/v.sock", d);
+    snprintf(deepd, 200, "%s/%s", d, d100);
+    return 1;
+}
+
+static int serve(const char *d) {
+    char v[108], deepd[200], p[240];
+    if (!xs_dirs(d, v, deepd)) return printf("serve: %s too long\n", d), 1;
+    struct sockaddr_un a;
+    int vs = socket(AF_UNIX, SOCK_STREAM, 0), ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    int back = open(".", O_RDONLY | O_DIRECTORY);
+    set_sun(&a, v);
+    if (vs < 0 || ls < 0 || back < 0 || (mkdir(d, 0700) && errno != EEXIST) ||
+        mkdir(deepd, 0700) || bind(vs, (struct sockaddr *)&a, sizeof a) || listen(vs, 4))
+        return printf("serve: %s\n", strerror(errno)), 1;
+    set_sun(&a, "l.sock");
+    if (chdir(deepd) || bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 4) ||
+        fchdir(back))
+        return printf("serve: long %s\n", strerror(errno)), 1;
+    snprintf(p, sizeof p, "%s/ready", d);
+    close(open(p, O_CREAT | O_WRONLY | O_CLOEXEC, 0600));
+    snprintf(p, sizeof p, "%s/done", d);
+    for (int t = 0; t < 1200 && access(p, F_OK); t++) usleep(50000);
+    unlink(v);
+    snprintf(p, sizeof p, "%s/l.sock", deepd);
+    unlink(p);
+    rmdir(deepd);
+    return 0;
+}
+
+static int peer(const char *d) {
+    char v[108], deepd[200];
+    if (!xs_dirs(d, v, deepd)) return printf("peer: %s too long\n", d), 1;
+    for (int k = 0; k < 2; k++) {
+        struct sockaddr_un a, pa;
+        socklen_t pl = sizeof pa;
+        memset(&pa, 0, sizeof pa);
+        int s = socket(AF_UNIX, SOCK_STREAM, 0);
+        set_sun(&a, k ? "l.sock" : v);
+        if (s < 0 || (k && chdir(deepd)) || connect(s, (struct sockaddr *)&a, sizeof a) ||
+            getpeername(s, (struct sockaddr *)&pa, &pl)) {
+            printf("%s=E%d\n", k ? "long" : "abs", errno);
+            continue;
+        }
+        size_t l = strlen(pa.sun_path);
+        int ours = !strncmp(pa.sun_path, "/proc/", 6) && l > 7 &&
+                   !strcmp(pa.sun_path + l - 7, "/l.sock");
+        printf("%s=%s\n", k ? "long" : "abs", k && ours ? "spelling" : pa.sun_path);
+        close(s);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 5 && !strcmp(argv[1], "exec")) return after_exec(argv);
+    if (argc == 3 && !strcmp(argv[1], "serve")) return serve(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "peer")) return peer(argv[2]);
     struct rlimit rl0;
     if (getrlimit(RLIMIT_NOFILE, &rl0) == 0 && rl0.rlim_cur != RLIM_INFINITY)
         probe_top = (rl0.rlim_cur <= 4096 ? (int)rl0.rlim_cur : 1024) + 300;
@@ -322,7 +383,7 @@ int main(int argc, char **argv) {
     printf("cross=ok\n");
 
     /* long: bound relative to a directory whose absolute name is past what
-     * sun_path holds, so the binder's guest name cannot be spelled back. */
+     * sun_path holds -- what the reader gets back is the name as bound. */
     {
         char d100[101];
         memset(d100, 'd', 100);
@@ -340,7 +401,7 @@ int main(int argc, char **argv) {
         char cmd2[220];
         snprintf(cmd2, sizeof cmd2, "L %s", deep);
         got = ask(cmd2);
-        if (strcmp(got, "ok")) return fail("long", got);
+        if (strcmp(got, "l.sock")) return fail("long", got);
         printf("long=ok\n");
     }
 
@@ -390,7 +451,7 @@ int main(int argc, char **argv) {
         if (!own_ok(socks[i], names[i])) return fail("gaveup", "own");
     for (int i = 0; i < NSOCK; i++) {
         got = ask(names[i]);
-        if (!strcmp(got, names[i]) || strncmp(got, "/proc/", 6)) return fail("gaveup", got);
+        if (strcmp(got, names[i])) return fail("gaveup", got);
     }
     for (int n = 3; n < top; n++)
         if (n != gd && n != to_rd[1] && n != from_rd[0] && !is_guest_fd(n, socks, NSOCK)) close(n);
@@ -424,7 +485,7 @@ int main(int argc, char **argv) {
             last = f;
         }
         got = ask(pname);
-        if (!strcmp(got, pname) || strncmp(got, "/proc/", 6)) return fail("placed", got);
+        if (strcmp(got, pname)) return fail("placed", got);
         if (!own_ok(ps, pname)) return fail("placed", "own");
         printf("placed=ok\n");
     }

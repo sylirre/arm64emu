@@ -659,8 +659,8 @@ one.
 It is the one descriptor the emulator keeps from startup to the end, and guest fd
 is host fd, so it sits in the guest's table, and is kept out of the guest's way.
 So is the other kind it keeps for long, a bound socket's directory, held for the
-binding's life (see the AF_UNIX section below) — the **held set**, which differs
-in one rule, the last below:
+binding's life (see the AF_UNIX section below) — the **held set**, whose two
+kinds differ in one rule, the last below:
 
 - **Where it sits.** At the guest's soft `RLIMIT_NOFILE`, a number the guest can
   never hold (the host is at its hard limit, below), and a guest that raises its
@@ -703,21 +703,23 @@ in one rule, the last below:
   sit in a band from where the rootfs would (lower, where the host's own limit
   leaves no room for 256 numbers above that), and one whose number the guest
   takes with `dup3` or is owed is closed and its record told: the binder still
-  answers its own readback from the record, and another process, whose
-  registry view no longer shows the number held, leaves the spelling as it
-  stands rather than read whatever the guest put there.
-  And one thing differs to the guest: the spelling is a name the kernel hands
-  out, and it reaches the guest as it stands wherever the guest's own name
-  will not fit `sun_path`, or where the reader is a translator of the guest's
-  own with no record of the bind (the native tier run under this one, which
-  its suite does off an AArch64 host; proot). There the binding's fd link is
-  what gives the spelling a meaning, so `/proc/<pid>/fd/<n>` resolves, for the
-  binder and any other process, to the guest's name of the directory; the
-  listing leaves it out, and its `fdinfo` entry, which no name hands out, is
-  not there.
+  answers its own readback from the record, and every other process of its
+  registry from the registry's names, which keep the name bound (it is still
+  what the socket was bound as); a process of another registry, which can
+  only resolve the spelling through the descriptor, leaves it as it stands
+  where the number is no longer held -- where its registry can tell.
+  Though the spelling names the number, the guest's `/proc` hides a binding's
+  as it does the rootfs's: not listed, no link, no `fdinfo` entry. No guest
+  needs the link: the readback hands it the name its binder bound (below), a
+  translator of the guest's own run under this one (the native tier, which its
+  suite does off an AArch64 host; proot) its own spelling, which names a
+  descriptor of its own; only a reader of another registry, whose view hides
+  the binder's whole `/proc/<pid>` anyway, resolves the spelling through the
+  link -- by the emulator, in the host's `/proc`.
   `tests/arm64emu/chroot/fixtures/bindheld.c` asks the same questions of the
   bindings, across an `execve`, from a reader forked before the binds, and
-  through the give-up.
+  through the give-up, and reads a binding back from another session, of the
+  same registry (`--shared-proc`) and of another.
 
 None is held for a rootfs of `/`, where there is no prefix to save, when there is
 no room for it, or under `ARM64EMU_ROOTFD_OFF`: every host path is then named
@@ -1420,11 +1422,20 @@ the directory descriptor the spelling names -- one of the held set ("The rootfs,
 held" above: hidden, `EBADF` to the guest, kept across `execve`, and placed
 low rather than at the top of a 2²⁰ limit, which made every fork copy an 8 MB
 table) -- for as long as the socket is open in the process (checked at every
-bind). The readback answers from the record, else from the spelling resolved
-through the binder's descriptor, which any process of the user can read while
-the binding lasts and the binder's registry entry shows the number still held;
-a stale one (its binder gone, or the number given up to the guest) is left as
-it stands, which is nobody's host path.
+bind), so that no other binding of the process is spelled the same meanwhile.
+A binding held so is put in the guest-PID registry as well: a table of the
+names its processes' sockets were bound as, by spelling (1024 entries, shared
+like the rest of the registry; the binder takes a name out once the socket is
+not open in it, and one whose binder is gone gives way when room is wanted).
+The readback answers from the record; in any other process of the registry
+from the registry's names -- exactly what the guest bound, as a kernel answers
+it, a relative name and one whose directory's name will not fit `sun_path`
+included; and in a process of another registry (a session without
+`--shared-proc`) from the spelling resolved through the binder's descriptor,
+which the emulator reads in the host's `/proc` while the binding lasts. A
+stale one (its binder gone, or the number given up to the guest where the
+registry can tell), or one whose directory's guest name will not fit, is left
+as it stands, which is nobody's host path.
 
 **Writing back into the guest is part of the call.** A socket call's results
 land in guest memory through `copy_to_guest`, which can fail — and a failure
