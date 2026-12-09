@@ -324,6 +324,10 @@ static struct SigBlk *g_sigblk;
 _Static_assert(sizeof(struct ProcEnt) % 8 == 0 && sizeof(struct ProcGrave) % 8 == 0,
                "the blocked sets are 8-byte atomics");
 
+/* The table's layout, as a version both of its shared backings are named by
+ * (proctab_open_shared, broker_addr): the history is at the first. */
+#define PROCTAB_LAYOUT "19"
+
 static void tab_adopt(void *p) {
     g_tab = p;
     g_tab_n = PROCTAB_MAX;
@@ -456,8 +460,10 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * a full-length dir; a pathological dir near PATH_MAX just yields an overlong
      * name that open() rejects -> degrade. */
     char path[PATH_MAX + 64];
-    /* v10 tags the on-disk layout: bump if struct ProcEnt ever changes so a
-     * stale file from an older build is never reinterpreted. (v2 added the
+    /* PROCTAB_LAYOUT tags the on-disk layout: bump it if the table's layout
+     * ever changes (struct ProcEnt, or a table past it), so that a stale file
+     * from an older build is never reinterpreted -- and a broker of one never
+     * joined (broker_addr). (v2 added the
      * exe/cwd/environ fields to v1's cmdline-only entry; v3 added auxv; v4 the
      * faked user namespace's id maps; v5 the owner's seccomp state; v6 its
      * non-guest host tasks; v7 holds the id maps as extents, all 340 of the
@@ -470,7 +476,7 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * v16 the signal of its host stop; v17 its blocked set, and the other
      * threads' past the graves; v18 the number of its held rootfs; v19 its
      * bindings' directories.) */
-    snprintf(path, sizeof path, "%s/arm64emu-proctab.v19.%u.%08x",
+    snprintf(path, sizeof path, "%s/arm64emu-proctab.v" PROCTAB_LAYOUT ".%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
      * find the same file -- and shared_dir's candidates (/dev/shm, /tmp) are
@@ -529,16 +535,23 @@ static int proctab_memfd(void) {
  * invocation of the same rootfs and uid meets at one broker). The "a64ipc.vN"
  * version tag guarantees a differently-versioned build never joins a daemon
  * speaking an incompatible request protocol -- or, for proctab, one holding a
- * memfd laid out for an older struct ProcEnt, which this build would read the
- * wrong fields out of. Returns the sockaddr length. */
+ * memfd laid out for an older table, which this build would read the wrong
+ * fields out of, and map past the end of: a table grown since is bigger than
+ * the older daemon's memfd, and a touch past its end is SIGBUS. So N is the
+ * layout's own, PROCTAB_LAYOUT, which the named-file tier's name carries too
+ * (proctab_open_shared); it was a number of its own, and stood still at 17
+ * while the layout went on to 19. A change to the request protocol alone
+ * bumps it all the same. Returns the sockaddr length. */
 static socklen_t broker_addr(struct sockaddr_un *a, u32 key_hash, u64 session) {
     memset(a, 0, sizeof *a);
     a->sun_family = AF_UNIX;
     /* a->sun_path[0] stays NUL (abstract); the name follows from index 1. */
     int n = session
-        ? snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "a64ipc.v17.%u.s%016llx",
+        ? snprintf(a->sun_path + 1, sizeof a->sun_path - 1,
+                   "a64ipc.v" PROCTAB_LAYOUT ".%u.s%016llx",
                    (unsigned)getuid(), (unsigned long long)session)
-        : snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "a64ipc.v17.%u.%08x",
+        : snprintf(a->sun_path + 1, sizeof a->sun_path - 1,
+                   "a64ipc.v" PROCTAB_LAYOUT ".%u.%08x",
                    (unsigned)getuid(), key_hash);
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
