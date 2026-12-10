@@ -105,6 +105,19 @@ typedef struct {
     int sc_ret_eintr;
     int sc_shown;             /* the restart has been shown (sc_restart_x0) */
     int sc_restarted;         /* this dispatch re-runs the SVC we rewound to */
+    /* An interruption of the emulator's own is none to a tracer either: the
+     * kernel never left the call, so its tracer sees neither an exit stop for
+     * it nor a new entry (syscall.c, syscall_restart_internal). sc_exit_owed:
+     * the dispatcher held this call's exit stop back (PTRACE_SYSCALL armed,
+     * the EINTR ours), and owes it to the first stop to come before the call
+     * goes on -- on the kernel, the stop that took a task out of a call comes
+     * after the call's exit stop (pt_stop). sc_seen: since the last dispatch
+     * ended, a stop has been published, or a trap or a signal the kernel
+     * takes has been: the interruption is no longer invisible. sc_resume:
+     * the SVC a restart rewound to with nothing seen goes on with the call it
+     * interrupted -- no entry stop, no filter, its number and orig_x0
+     * (syscall_dispatch). */
+    u8  sc_exit_owed, sc_seen, sc_resume;
     u64 sc_wait_t0;           /* CLOCK_MONOTONIC ns this attempt began to wait
                                * (syscall_wait_begin); 0 = not a timed wait */
     u64 sc_waited_ns;         /* how long earlier attempts at this same call

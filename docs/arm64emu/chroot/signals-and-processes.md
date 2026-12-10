@@ -376,6 +376,28 @@ which the `SVC` then made anew and ran to its timeout — where the kernel,
 whose `SEIZE` interrupts nothing, answers the `INTERRUPT`'s stop with `EINTR`
 (`tests/arm64emu/chroot/ptrace/interrupt_blocked.c`, `tests/arm64emu/chroot/ptrace/attachorder.c`).
 
+**Nor may a tracer see it.** Under `PTRACE_SYSCALL` the interrupted call used
+to show its exit stop, the restart code in x0, and the rewound `SVC` a new
+entry stop: a pair the kernel, which never left the call, does not show.
+`strace` printed `read(...) = ? ERESTARTSYS` and the `read` again for the
+`SIGCHLD` of a child whose parent ignores it — a signal no kernel even sends
+that parent — and a filter that traces the call made a second
+`PTRACE_EVENT_SECCOMP` stop for it. So the dispatcher holds such a call's exit stop back
+(`sc_exit_owed`, `thread.h`), and the rewound `SVC`, with nothing seen since
+(`sc_seen`: no stop published, no trap, no signal the kernel takes), goes on
+with the call it interrupted: no entry stop, no seccomp filter, and the number
+and `orig_x0` it was made with, whatever a tracer did to x8 at its entry stop
+(`sc_resume`, `syscall_dispatch`). Unless a stop comes first — a tracer's
+`INTERRUPT`, a signal its tracer is to see, a group stop: the kernel did leave
+the call then, and its tracer sees the held exit stop ahead of that stop
+(`syscall_owed_exit`, `pt_stop`'s first act) and the restart after it as a call
+made anew. For an `INTERRUPT` the exit stop is paid before the trap is decided
+on (`pt_jobctl_trap`), not by the trap's own stop: on the kernel the exit stop
+is itself the trap that answers the `INTERRUPT` (any trap clears a pending
+`JOBCTL_TRAP_STOP`), so its tracer sees the call's exit with `-ERESTARTSYS`
+and no `PTRACE_EVENT_STOP` after it. Paying it to the trap's stop instead
+reported one trap too many (`tests/arm64emu/chroot/ptrace/syscall_unseen.c`).
+
 The mark itself (`g_sig_selfintr`) is claimed only while a syscall dispatch is
 on the thread (`sig_selfintr`): one of the emulator's own signals handled
 anywhere else — parked in a stop, at the boundary, in guest code —

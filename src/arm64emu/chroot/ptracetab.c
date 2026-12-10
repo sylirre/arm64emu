@@ -844,8 +844,13 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
  * by ptrace_signal's own rule when the tracer resumed us with a signal other
  * than the one it names: SI_USER, from the tracer. */
 static int pt_stop(CPU *c, int stop_sig, int event, int syscall_stop, u8 *si) {
+    /* A call the emulator's own signal interrupted owes its exit stop to the
+     * first stop that takes the thread out of it: that one first, as the
+     * kernel's tracer sees it (syscall.c, syscall_owed_exit). */
+    if (UNLIKELY(g_tls.sc_exit_owed)) syscall_owed_exit(c);
     PtLink *e = g_self_link;
     if (!e) return stop_sig;
+    g_tls.sc_seen = 1;   /* the call is no longer one the kernel never left */
     /* Snapshot the mailbox sequence before publishing the stop: a command the
      * tracer posts after it observes STOPPED then always advances past this,
      * so the service loop cannot miss it (the deadlock this closes was a flaky
@@ -1109,6 +1114,14 @@ void ptrace_report_exit_stop(CPU *c, int wstatus) {
  * re-arms JOBCTL_STOP_PENDING). */
 static void pt_jobctl_trap(CPU *c, int participate) {
     for (;;) {
+        /* The exit stop a call the kick took this thread out of still owes
+         * its tracer comes before anything get_signal does -- it is
+         * syscall_exit_work's -- and, a trap like any other, it answers an
+         * INTERRUPT asked for before it (pt_stop): the kernel's tracer sees
+         * the call's exit with -ERESTARTSYS and no PTRACE_EVENT_STOP after
+         * it. Paid here, before the trap is decided on, not by the trap's
+         * own stop: by then it would be one trap too many. */
+        if (UNLIKELY(g_tls.sc_exit_owed)) syscall_owed_exit(c);
         PtLink *e = g_self_link;
         if (!e || !g_ptrace_active) return;
         /* get_signal's order: a SIGCONT's notice before the trap -- one that

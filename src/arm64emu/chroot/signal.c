@@ -4141,8 +4141,10 @@ static int sc_restart_nohandler(void) {
  * interrupted nothing. */
 static void sig_taken_quietly(CPU *c, int traced) {
     /* A traced one, or a stop: the kernel did take it, and its rule settles
-     * the call outright -- whatever mark of ours an EINTR came with. */
+     * the call outright -- whatever mark of ours an EINTR came with -- and
+     * the call it restarts is made anew (thread.h, sc_seen). */
     g_sig_selfintr = !traced || sc_restart_nohandler();
+    if (traced) g_tls.sc_seen = 1;
 }
 
 /* A ptrace trap a tracer's request caused (PTRACE_INTERRUPT's): the call its
@@ -4152,6 +4154,7 @@ static void sig_taken_quietly(CPU *c, int traced) {
 void sig_after_trap(CPU *c) {
     g_sig_selfintr = 0;
     if (sc_restart_nohandler()) g_sig_selfintr = 1;
+    g_tls.sc_seen = 1;   /* a restart of the kernel's: the call made anew */
 }
 
 /* One PendSig as the guest's 128-byte siginfo, into `si` (zeroed here). The

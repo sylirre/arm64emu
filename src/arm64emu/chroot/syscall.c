@@ -518,7 +518,18 @@ void syscall_return(CPU *c, u64 ret) { c->x[0] = ret; }
  * interrupted at 4 s would wait 9 s. syscall_wait_begin lets a timed wait
  * subtract what earlier attempts already spent; g_tls.sc_waited_ns accumulates
  * that across however many times we rewind, and resets on the first dispatch
- * that is not a restart. */
+ * that is not a restart.
+ *
+ * Nor may a tracer see it. Under PTRACE_SYSCALL the interrupted call showed
+ * its exit stop, the restart code in x0, and the rewound SVC a new entry: a
+ * pair the kernel, which never left the call, does not show -- strace printed
+ * `read(...) = ? ERESTARTSYS` and the read again for the SIGCHLD of a child
+ * whose parent ignores it, which no kernel even sends. So the dispatcher holds
+ * that exit stop back (thread.h, sc_exit_owed), and the rewound SVC goes on
+ * with the call: no entry stop, no filter, its number (sc_resume). Unless a
+ * stop comes first -- a tracer's INTERRUPT, a signal it is to see: the kernel
+ * did leave the call then, and its tracer sees the exit stop ahead of that
+ * stop (syscall_owed_exit) and the restart after it as a call made anew. */
 void syscall_restart_internal(CPU *c) {
     g_sig_selfintr = 0;
     if (!g_tls.sc_ret_eintr || c->pc != g_tls.sc_svc_pc + 4) return;
@@ -534,6 +545,11 @@ void syscall_restart_internal(CPU *c) {
     c->x[0] = g_tls.sc_restart_x0;
     g_tls.sc_ret_eintr = 0;
     g_tls.sc_restarted = 1;
+    /* With nothing seen since the call came back -- no stop, no trap, no
+     * signal taken -- the kernel never left it: the SVC goes on with it
+     * (syscall_dispatch, thread.h). Otherwise it is do_signal's restart, a
+     * call made anew: an entry stop, the filter, x8's number. */
+    g_tls.sc_resume = !g_tls.sc_seen;
 }
 
 /* A call syscall_restart_internal rewound is, as far as the guest can tell,
@@ -553,6 +569,70 @@ void syscall_unrewind(CPU *c) {
     c->x[0] = (u64)(s64)-EINTR;
     g_tls.sc_ret_eintr = 1;
     g_sig_selfintr = 1;
+    g_tls.sc_resume = 0;   /* the next rewind decides again */
+}
+
+/* syscall_trace_exit: the exit stop of the call in progress, x0 showing its
+ * result -- an interrupted call's restart code, as the kernel's tracer sees
+ * it -- and then let the tracer inspect or override it. A code left as it
+ * was is the interruption still; another restart code is the one do_signal
+ * goes by; anything else is the call's answer, restarted by nothing.
+ * Returns the result the call now has. */
+static u64 sc_exit_stop(CPU *c, int *intr, s64 *rcode, u64 ret) {
+    c->x[0] = *intr ? (u64)*rcode : ret;
+    ptrace_report_syscall(c, 1);
+    s64 now = (s64)c->x[0];
+    if (*intr && now == *rcode) {
+        ret = (u64)(s64)-EINTR;
+    } else if (*intr && sc_rcode_restarts(now)) {
+        *rcode = now;
+    } else {
+        *intr = 0;
+        ret = (u64)now;
+    }
+    return ret;
+}
+
+/* Out of the call, its exit stop past. do_signal restarts only a call it
+ * finds in progress (in_syscall): one whose number a tracer made -1 at the
+ * exit stop is not, and its code reaches user space as it is. Whatever stops
+ * come on the way back to user space are get_signal's, after do_signal's
+ * forget_syscall. The interruption is noted so a pending signal -- or one of
+ * the emulator's own interruptions (syscall_restart_internal) -- can rewind
+ * the SVC: x0 stays -EINTR, the code (sc_rcode) deciding what the kernel
+ * would do with it, as the exit stop left it. The instruction count marks
+ * the way back to user space, where a stop shows the restart do_signal has
+ * set up (syscall_restart_view). Returns the call's result. */
+static u64 sc_leave(CPU *c, int intr, s64 rcode, u64 ret) {
+    if (UNLIKELY(intr && g_ptrace_scno == -1)) {
+        if (rcode != -EINTR) ret = (u64)rcode;
+        intr = 0;
+    }
+    ptrace_leave_syscall();
+    g_tls.sc_ret_eintr = intr;
+    g_tls.sc_rcode = rcode;
+    g_tls.sc_icount = c->icount;
+    return ret;
+}
+
+/* The exit stop the dispatcher held back from a call the emulator's own
+ * signal interrupted (thread.h, sc_exit_owed), paid to the stop that is
+ * taking the thread out of the call after all (pt_stop): a tracer's
+ * INTERRUPT, a signal it is to see, a group stop. The kernel's tracer sees
+ * the call's exit stop first -- its restart code in x0, the call's number --
+ * and the stop after it. Found back at the SVC a rewind left it at, the call
+ * is the interrupted one still (syscall_unrewind). Nothing is owed to a
+ * tracer that is gone. */
+void syscall_owed_exit(CPU *c) {
+    g_tls.sc_exit_owed = 0;
+    if (!g_ptrace_syscall_armed || g_ptrace_in_call) return;
+    syscall_unrewind(c);
+    if (!g_tls.sc_ret_eintr || c->pc != g_tls.sc_svc_pc + 4) return;
+    int intr = 1;
+    s64 rcode = g_tls.sc_rcode;
+    ptrace_enter_syscall((s32)g_tls.sc_nr);
+    u64 ret = sc_exit_stop(c, &intr, &rcode, (u64)(s64)-EINTR);
+    c->x[0] = sc_leave(c, intr, rcode, ret);
 }
 
 /* do_signal's half of a restart, as a stop on the way back to user space
@@ -647,6 +727,17 @@ void syscall_dispatch(CPU *c) {
 
     struct Machine *m = c->m;
 
+    /* The SVC a rewind of the emulator's own left the thread at, with nothing
+     * seen since (syscall_restart_internal): the call it interrupted, going
+     * on -- the kernel never left it. No entry stop, no filter, and the
+     * number and orig_x0 it was made with, which x8 and x0 need not show (a
+     * tracer may have changed the number at the entry stop). Any other
+     * dispatch is a call of its own, and an exit stop still owed by then has
+     * no stop left to precede (thread.h). */
+    int cont = g_tls.sc_resume && c->pc - 4 == g_tls.sc_svc_pc;
+    g_tls.sc_resume = 0;
+    g_tls.sc_exit_owed = 0;
+
     /* el0_svc_common: the call is x8's low 32 bits as the SVC finds them, an
      * int -- regs->syscallno (g_ptrace_scno), which from here on is the
      * number, x8 never being read again: a tracer changes the call through
@@ -656,13 +747,13 @@ void syscall_dispatch(CPU *c) {
      * holds after it, which is -ENOSYS unless a tracer leaves another, and
      * the tracer sees it at the entry stop; with none, it is an unknown
      * number, -ENOSYS too. */
-    s32 scno = (s32)(u32)c->x[8];
+    s32 scno = cont ? (s32)g_tls.sc_nr : (s32)(u32)c->x[8];
     ptrace_enter_syscall(scno);
     /* ...and regs->orig_x0: x0 as the SVC found it, before anything below
      * changes it -- what seccomp judges as the first argument, what a
      * RET_TRAP puts back, what a restart the kernel shows starts from
      * (thread.h). */
-    g_tls.sc_orig_x0 = c->x[0];
+    if (!cont) g_tls.sc_orig_x0 = c->x[0];
     int scwork = g_ptrace_syscall_armed ||
                  __atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED);
     if (UNLIKELY(scno == -1) && scwork) c->x[0] = (u64)(s64)-ENOSYS;
@@ -672,7 +763,7 @@ void syscall_dispatch(CPU *c) {
      * it), before it runs. Read the register file and the number afterwards
      * so those edits take effect. Gated on a near-always-zero int so the
      * untraced hot path is unchanged. */
-    if (UNLIKELY(g_ptrace_syscall_armed)) {
+    if (UNLIKELY(g_ptrace_syscall_armed) && !cont) {
         ptrace_report_syscall(c, 0);
         /* Left the stop because another thread's execve is dismantling this
          * thread group: the kernel's SIGKILL ends a traced stop too, and the
@@ -727,7 +818,7 @@ void syscall_dispatch(CPU *c) {
     s64 scret = 0;
     u16 sctrap = 0;   /* SECCOMP_RET_DATA of a trapping filter -> si_errno */
     int scskip = 0;   /* 1 = filtered out, 2 = filtered out + SIGSYS to deliver */
-    if (UNLIKELY(__atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED))) {
+    if (UNLIKELY(__atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED)) && !cont) {
         u64 sd[6] = { g_tls.sc_orig_x0, a1, a2, a3, a4, a5 };
         scskip = seccomp_gate(c, nr, sd, &scret, &sctrap, 0);
     }
@@ -803,52 +894,28 @@ void syscall_dispatch(CPU *c) {
     int intr = (s64)ret == -EINTR && !scskip && fn && g_ptrace_scno != -1;
     s64 rcode = intr ? sc_restart_code(c, nr, a0) : 0;
 
-    /* ptrace syscall-exit stop: publish the result in x0 so the tracer's
-     * GETREGSET sees it -- an interrupted call's restart code, as the
-     * kernel's tracer sees it -- then let it inspect or override the return
-     * value. A code left as it was is the interruption still; another
-     * restart code is the one do_signal goes by; anything else is the call's
-     * answer, restarted by nothing. An auto-attached fork child skips one
-     * exit stop (the clone it was born from, which it never entered) to keep
-     * the tracer's entry/exit pairing aligned. */
+    /* ptrace syscall-exit stop (sc_exit_stop): publish the result in x0 so
+     * the tracer's GETREGSET sees it, and let the tracer override it. An
+     * auto-attached fork child skips one exit stop (the clone it was born
+     * from, which it never entered) to keep the tracer's entry/exit pairing
+     * aligned. A call only the emulator's own signal interrupted is one the
+     * kernel never left: no exit stop now, and none at all if it goes on
+     * unseen -- the stop that takes the thread out of it after all is paid
+     * this one first (syscall_owed_exit). */
     if (UNLIKELY(g_ptrace_syscall_armed)) {
         if (g_ptrace_skip_syscall_stop) {
             g_ptrace_skip_syscall_stop = 0;
+        } else if (intr && g_sig_selfintr) {
+            g_tls.sc_exit_owed = 1;
         } else {
-            c->x[0] = intr ? (u64)rcode : ret;
-            ptrace_report_syscall(c, 1);
-            s64 now = (s64)c->x[0];
-            if (intr && now == rcode) {
-                ret = (u64)(s64)-EINTR;
-            } else if (intr && sc_rcode_restarts(now)) {
-                rcode = now;
-            } else {
-                intr = 0;
-                ret = (u64)now;
-            }
+            ret = sc_exit_stop(c, &intr, &rcode, ret);
         }
     }
-    /* do_signal restarts only a call it finds in progress (in_syscall): one
-     * whose number a tracer made -1 at the exit stop is not, and its code
-     * reaches user space as it is. */
-    if (UNLIKELY(intr && g_ptrace_scno == -1)) {
-        if (rcode != -EINTR) ret = (u64)rcode;
-        intr = 0;
-    }
-    /* Out of the call: whatever stops on the way back to user space are
-     * get_signal's, after do_signal's forget_syscall. */
-    ptrace_leave_syscall();
-
-    /* Note the interruption so a pending signal -- or one of the emulator's
-     * own interruptions (syscall_restart_internal) -- can rewind the SVC: x0
-     * stays -EINTR, the code (sc_rcode) deciding what the kernel would do
-     * with it. Settled after the exit stop above, so a tracer that overrode
-     * the return value decides whether this still counts as interrupted. The
-     * instruction count marks the way back to user space, where a stop shows
-     * the restart do_signal has set up (syscall_restart_view). */
-    g_tls.sc_ret_eintr = intr;
-    g_tls.sc_rcode = rcode;
-    g_tls.sc_icount = c->icount;
+    /* Out of the call, and the interruption noted (sc_leave) -- settled
+     * after the exit stop, so a tracer that overrode the return value
+     * decides whether this still counts as interrupted. */
+    ret = sc_leave(c, intr, rcode, ret);
+    g_tls.sc_seen = 0;   /* from here on, what is seen comes after the call */
 
     if (m->strace) {
         char namebuf[32];

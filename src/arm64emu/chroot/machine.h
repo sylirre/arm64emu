@@ -629,6 +629,10 @@ void syscall_dispatch(CPU *c);
  * boundary that has just serviced one of those interruptions. */
 void syscall_restart_internal(CPU *c);
 void syscall_unrewind(CPU *c);
+/* The exit stop held back from a call only the emulator's own signal
+ * interrupted (thread.h, sc_exit_owed), reported ahead of the stop about to
+ * take the thread out of that call after all: pt_stop's first act. */
+void syscall_owed_exit(CPU *c);
 /* One of the four restart codes, which do_signal restarts a call from when
  * no handler runs (thread.h, sc_rcode)? */
 static inline int sc_rcode_restarts(s64 r) {

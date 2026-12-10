@@ -3053,6 +3053,10 @@ static void dethread_join(CPU *c) {
     g_tls.saved_sigmask = 0;
     g_tls.have_saved_sigmask = 0;
     g_tls.sc_ret_eintr = 0;
+    /* The old leader's call is gone with it, unreported: de_thread's SIGKILL
+     * leaves no exit stop to pay (thread.h). */
+    g_tls.sc_exit_owed = 0;
+    g_tls.sc_resume = 0;
     guest_sigmask_set(m->dethread_sigmask);
     /* ...and so is its last fault's record (thread.h), which no execve
      * clears: */
