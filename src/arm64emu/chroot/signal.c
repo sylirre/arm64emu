@@ -499,11 +499,11 @@ static int sigq_push(const PendSig *p, void *uctx) {
          * (sig_gateable) can go on arriving after that. Composed by hand and
          * written with write(2): this is a signal handler. */
         static char warned;
-        if (!warned) {
+        if (!warned && emu_notice_on()) {
             warned = 1;
             static const char msg[] = "arm64emu: pending-signal queue full, "
                                       "dropping signals\n";
-            ssize_t ignored = write(2, msg, sizeof msg - 1); (void)ignored;
+            emu_notice(msg, sizeof msg - 1);
         }
         return 0;
     }
@@ -743,11 +743,11 @@ void sig_kick_timer_init(void) {
     g_kick_timer_ok = timer_create(CLOCK_MONOTONIC, &sev, &g_kick_timer) == 0;
     if (!g_kick_timer_ok) {
         static int warned;
-        if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
-            fprintf(stderr, "arm64emu: no host timer for the signal kick "
-                            "(%s); a guest signal caught as a thread enters a "
-                            "blocking syscall may wait for it\n",
-                    strerror(errno));
+        int e = errno;
+        if (emu_notice_on() && !__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+            emu_noticef("arm64emu: no host timer for the signal kick "
+                        "(%s); a guest signal caught as a thread enters a "
+                        "blocking syscall may wait for it\n", strerror(e));
     }
 }
 
@@ -2504,10 +2504,13 @@ static void sigsys_net(int sig, siginfo_t *si, void *uctx) {
         return;
     }
     /* One-shot notice per host syscall number so gaps surface instead of
-     * hiding. Async-signal-safe: composed by hand, write(2) only. */
+     * hiding -- on the session's stderr, while the guest's fd 2 is still it
+     * (machine.h, "the emulator's own notices"). Async-signal-safe: composed
+     * by hand, write(2) only. */
     int nr = si->si_syscall;
     char *warned = sigsys_warned;
-    if (nr >= 0 && nr < (int)sizeof sigsys_warned && !warned[nr]) {
+    if (nr >= 0 && nr < (int)sizeof sigsys_warned && !warned[nr] &&
+        emu_notice_on()) {
         warned[nr] = 1;
         static const char pre[] = "arm64emu: host syscall ";
         static const char post[] = " blocked by seccomp filter, returning ENOSYS\n";
@@ -2520,7 +2523,7 @@ static void sigsys_net(int sig, siginfo_t *si, void *uctx) {
         while (nd) msg[p++] = dig[--nd];
         memcpy(msg + p, post, sizeof post - 1);
         p += sizeof post - 1;
-        ssize_t ignored = write(2, msg, p); (void)ignored;
+        emu_notice(msg, p);
     }
     ucontext_t *uc = uctx;
 #if defined(__aarch64__)
@@ -2537,6 +2540,40 @@ static void sigsys_net(int sig, siginfo_t *si, void *uctx) {
 }
 
 void sig_install_sigsys_net(void) {
+    /* Calls issued knowing a sandbox may refuse them, each with a fallback the
+     * refusal merely selects: no news -- and, openat2 being past Oreo's
+     * filter, a notice on every session an Android 8 device ran. The one-call
+     * pin walk (path.c; the loop tier), host_statx (sys_file.c; the classic
+     * stat calls) and a 32-bit libc's own stat family, and what glibc tries
+     * before an older call or goes without: faccessat2 and fchmodat2 in
+     * faccessat and fchmodat, clone3 in pthread_create, close_range in
+     * closefrom, rseq at a thread's start. */
+    static const int quiet[] = {
+#ifdef SYS_openat2
+        SYS_openat2,
+#endif
+#ifdef SYS_statx
+        SYS_statx,
+#endif
+#ifdef SYS_faccessat2
+        SYS_faccessat2,
+#endif
+#ifdef SYS_fchmodat2
+        SYS_fchmodat2,
+#endif
+#ifdef SYS_clone3
+        SYS_clone3,
+#endif
+#ifdef SYS_close_range
+        SYS_close_range,
+#endif
+#ifdef SYS_rseq
+        SYS_rseq,
+#endif
+        -1,   /* none of the above: still an array */
+    };
+    for (size_t i = 0; i < sizeof quiet / sizeof quiet[0]; i++)
+        sig_sigsys_expected(quiet[i]);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = sigsys_net;
@@ -3340,10 +3377,10 @@ void sig_chld_watch(void) {
         __atomic_store_n(&cw_tid, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&cw_on, 0, __ATOMIC_SEQ_CST);
         static char warned;
-        if (!__atomic_test_and_set(&warned, __ATOMIC_RELAXED))
-            fprintf(stderr, "arm64emu: no thread to watch SIGCHLD with: a clone "
-                            "child's death goes unreported while the guest blocks "
-                            "SIGCHLD\n");
+        if (emu_notice_on() && !__atomic_test_and_set(&warned, __ATOMIC_RELAXED))
+            emu_noticef("arm64emu: no thread to watch SIGCHLD with: a clone "
+                        "child's death goes unreported while the guest blocks "
+                        "SIGCHLD\n");
     }
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &prev, NULL, (size_t)8);
     pthread_attr_destroy(&a);

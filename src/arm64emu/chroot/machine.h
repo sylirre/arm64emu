@@ -865,7 +865,9 @@ int  sig_chld_reaps(struct Machine *m);
 int  sig_chld_reap_emulated(void);
 /* A host syscall the emulator issues knowing a sandbox may refuse it, where
  * the ENOSYS the SIGSYS net answers IS the guest's answer (the pidfd calls,
- * which the Android app filter blocks): no notice when it is trapped. */
+ * which the Android app filter blocks) or selects a fallback (openat2,
+ * statx, the calls glibc tries first: sig_install_sigsys_net): no notice
+ * when it is trapped. */
 void sig_sigsys_expected(int host_nr);
 int  sig_pgrp_session(int pg);   /* session of a process group, -1 if none is found */
 
@@ -1176,6 +1178,35 @@ _Static_assert(EMU_LK_PF < EMU_LK_EST &&
  * the alternative is a wedged process that absorbs the SIGTERM sent to kill it
  * (see 861e759). `site` describes what was about to fork. */
 void emu_fork_check(const char *site);
+
+/* ---- the emulator's own notices -------------------------------------------
+ *
+ * Guest fd == host fd, so the emulator's stderr is the guest's fd 2 -- and a
+ * notice written there lands in whatever the guest has made of it: the file
+ * a `2>log` opened, the pipe a `$(...)` reads, the log a configure check
+ * judges a compiler by. A kernel's own messages never reach a process's
+ * descriptors, and an interposer's stream is its own (proot's is a separate
+ * process's). So what the emulator volunteers while the guest runs -- a host
+ * call a sandbox refused (the SIGSYS net), an unimplemented syscall or
+ * ioctl, a clone flag it cannot honour, a guest's fatal fault -- goes to
+ * fd 2 only while fd 2 still names the file the session was started with
+ * (the terminal, or wherever its caller sent the session's stderr), and is
+ * dropped once the guest has closed or replaced it. Holding a copy of the
+ * original instead would keep a pipe's writer open past the guest's own
+ * close of it: its reader would wait for an EOF that never came. What the
+ * user asks for (--strace, the step diagnostics) and the internal-error
+ * reports an abort follows are written as they always were.
+ *
+ * emu_notice_init takes fd 2's identity (chroot_main, before any guest code
+ * and before the SIGSYS net); fd_track_close / fd_track_dup (sys_file.c)
+ * keep track of number 2 from there. emu_notice_on and emu_notice are
+ * async-signal-safe; emu_noticef formats one line (one write) and is not.
+ * None of them changes errno. A once-only notice asks emu_notice_on before
+ * it spends its once, so a dropped one can still be said later. */
+void emu_notice_init(void);
+int  emu_notice_on(void);
+void emu_notice(const char *msg, size_t n);
+void emu_noticef(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* elf.c: load the image on `fd` (and, when it names one, the interpreter on
  * `interp_fd`, or -1 to open it by path) into the address space and prepare

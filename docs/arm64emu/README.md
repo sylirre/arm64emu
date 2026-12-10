@@ -419,6 +419,17 @@ mounts, mountinfo, mountstats, loadavg, uptime, version, locks. The /proc/stat a
 Emulator can't be escaped and guest programs can't see processes running
 on the host.
 
+The emulator's own messages while the guest runs (a host call a sandbox
+refused, an unimplemented system call or ioctl, a guest's fatal fault, ...) go
+to the stderr the session was started with, and only for as long as the guest
+leaves its fd 2 naming that: a guest descriptor *is* the host descriptor of the
+same number, so they would otherwise land in whatever the guest made of fd 2 —
+the file a `2>log` opened, the pipe a `$(...)` reads. A guest that closes or
+replaces its fd 2 hears nothing more from the emulator there (restoring it
+brings the messages back), and a session started with fd 2 closed hears
+nothing at all. What you ask for — `--strace`, the diagnostics below — is
+written to fd 2 as it stands.
+
 #### Host directory bindings
 
 Command line option `--bind src:dst` exposes host directory `src` at guest

@@ -786,10 +786,10 @@ void syscall_dispatch(CPU *c) {
              * the same line is the harmless outcome, one losing the other's
              * mark is the one that makes the trace repeat forever. */
             static char warned[G_NR_MAX];
-            if (nr < G_NR_MAX &&
+            if (nr < G_NR_MAX && emu_notice_on() &&
                 !__atomic_test_and_set(&warned[nr], __ATOMIC_RELAXED)) {
-                fprintf(stderr, "arm64emu: unimplemented syscall %llu at pc=0x%llx\n",
-                        (unsigned long long)nr, (unsigned long long)c->pc);
+                emu_noticef("arm64emu: unimplemented syscall %llu at pc=0x%llx\n",
+                            (unsigned long long)nr, (unsigned long long)c->pc);
             }
         }
         ret = (u64)(s64)-ENOSYS;

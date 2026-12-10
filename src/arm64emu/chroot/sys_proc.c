@@ -757,7 +757,7 @@ static void clone_unshareable_warn(u64 flags, u64 pc) {
     if ((flags & G_CLONE_VM) && !(flags & G_CLONE_VFORK)) lie |= G_CLONE_VM;
     if (!lie) return;
     static char warned;   /* one line per process (a fork child inherits the mark) */
-    if (__atomic_test_and_set(&warned, __ATOMIC_RELAXED)) return;
+    if (!emu_notice_on() || __atomic_test_and_set(&warned, __ATOMIC_RELAXED)) return;
     char buf[256];
     int n = snprintf(buf, sizeof buf, "arm64emu: clone flags 0x%llx at pc=0x%llx:",
                      (unsigned long long)flags, (unsigned long long)pc);
@@ -769,7 +769,7 @@ static void clone_unshareable_warn(u64 flags, u64 pc) {
     if (named)
         n += snprintf(buf + n, sizeof buf - (size_t)n,
                       " not shared with a forked child (it gets copies)");
-    fprintf(stderr, "%s\n", buf);
+    emu_noticef("%s\n", buf);
 }
 
 /* A spawned guest thread: its own CPU, sharing the Machine (address space,
@@ -1322,7 +1322,7 @@ static void clonekid_enter(struct Machine *m, int exitsig) {
         }
         static const char msg[] = "arm64emu: too many clone children at once; "
                                   "one reports its death with SIGCHLD\n";
-        (void)!write(2, msg, sizeof msg - 1);
+        emu_notice(msg, sizeof msg - 1);
         return;
     }
     t->e[slot].pid = (s32)getpid();
@@ -1524,11 +1524,11 @@ static void clonekid_wait_note(struct Machine *m, u32 opts) {
         !__atomic_load_n(&t->lost, __ATOMIC_ACQUIRE))
         return;
     static char warned;
-    if (__atomic_test_and_set(&warned, __ATOMIC_RELAXED)) return;
-    fprintf(stderr, "arm64emu: more children than can be told apart: a wait "
-                    "for any child or a process group finds a clone child (exit "
-                    "signal other than SIGCHLD) %s __WCLONE\n",
-            (opts & G_WCLONE) ? "only without" : "without");
+    if (!emu_notice_on() || __atomic_test_and_set(&warned, __ATOMIC_RELAXED)) return;
+    emu_noticef("arm64emu: more children than can be told apart: a wait "
+                "for any child or a process group finds a clone child (exit "
+                "signal other than SIGCHLD) %s __WCLONE\n",
+                (opts & G_WCLONE) ? "only without" : "without");
 }
 
 /* Is `pid` no child of ours at all any more (reaped where no wait saw it)? A
@@ -2957,6 +2957,7 @@ static void dethread_die_if_fatal(CPU *c) {
 
 /* Say, once, which threads a long rendezvous is waiting for. */
 static void dethread_notice(const char *gpath, s32 self) {
+    if (!emu_notice_on()) return;
     char buf[256];
     int n = snprintf(buf, sizeof buf, "arm64emu: execve(%s) is still "
                      "waiting for guest thread", gpath);
@@ -2967,7 +2968,7 @@ static void dethread_notice(const char *gpath, s32 self) {
             n += snprintf(buf + n, sizeof buf - (size_t)n, "%s %d",
                           named++ ? "," : "", (int)thr_tab[i].tid);
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
-    fprintf(stderr, "%s to leave a host call the kick cannot interrupt\n", buf);
+    emu_noticef("%s to leave a host call the kick cannot interrupt\n", buf);
 }
 
 /* Sibling side of the rendezvous: park until the exec'ing thread commits.
@@ -3146,9 +3147,9 @@ static int dethread_begin(CPU *c, const char *gpath, int *carrier_is_me) {
      * a future change that breaks the invariant refuses instead of hanging. */
     if (!*carrier_is_me &&
         syscall(SYS_tgkill, (pid_t)leader, (pid_t)leader, 0) != 0) {
-        fprintf(stderr, "arm64emu: execve(%s) from thread %d: the main "
-                "thread is gone, so there is nothing to land the new image "
-                "on; refusing with ENOSYS\n", gpath, (int)self);
+        emu_noticef("arm64emu: execve(%s) from thread %d: the main "
+                    "thread is gone, so there is nothing to land the new image "
+                    "on; refusing with ENOSYS\n", gpath, (int)self);
         return -ENOSYS;
     }
 
@@ -3634,7 +3635,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
          * process has to see the WIFSIGNALED status, and the guest-PID
          * registry slot, SEM_UNDO adjustments and tmpfs backing have to be
          * given back exactly as they are for any other fatal signal. */
-        fprintf(stderr, "arm64emu: execve reload of %s failed (%d)\n", pathbuf, r);
+        emu_noticef("arm64emu: execve reload of %s failed (%d)\n", pathbuf, r);
         guest_terminate_by_signal(c, SIGSEGV);
     }
     exec_close_cloexec(m);   /* CLOEXEC fds die here, as on a real execve */

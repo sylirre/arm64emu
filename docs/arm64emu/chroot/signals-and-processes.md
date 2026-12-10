@@ -1374,8 +1374,8 @@ kernel makes a share: bare `CLONE_VM` (without `CLONE_THREAD` or
 `CLONE_VFORK` — with `CLONE_VFORK` the parent waits and the child's writes are
 carried back, below), `CLONE_FILES`, `CLONE_FS`, `CLONE_SIGHAND` and
 `CLONE_PARENT` without `CLONE_THREAD`. The child proceeds as a fork and the
-process is told once, on stderr, which flags it did not get — the way an
-unimplemented syscall is reported — rather than refused (qemu-user's answer,
+process is told once, on the session's stderr, which flags it did not get — the
+way an unimplemented syscall is reported — rather than refused (qemu-user's answer,
 which would break the `CLONE_FILES` child that only execs). LinuxThreads is the
 program that wanted these; nothing current does. An exit signal other than
 `SIGCHLD` is kept instead (*Clone children, and pidfds*, below).

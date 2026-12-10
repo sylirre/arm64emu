@@ -124,13 +124,11 @@ void force_sig_fault(CPU *c, int sig, int code, u64 addr) {
      * mem_ifetch is non-faulting: it reports failure instead of aborting. */
     u32 insn = 0;
     if (mem_ifetch(c, c->pc, &insn))
-        fprintf(stderr,
-                "arm64emu: guest fatal signal %d at pc=0x%llx addr=0x%llx insn=0x%08x\n",
-                sig, (unsigned long long)c->pc, (unsigned long long)addr, insn);
+        emu_noticef("arm64emu: guest fatal signal %d at pc=0x%llx addr=0x%llx insn=0x%08x\n",
+                    sig, (unsigned long long)c->pc, (unsigned long long)addr, insn);
     else
-        fprintf(stderr,
-                "arm64emu: guest fatal signal %d at pc=0x%llx addr=0x%llx\n",
-                sig, (unsigned long long)c->pc, (unsigned long long)addr);
+        emu_noticef("arm64emu: guest fatal signal %d at pc=0x%llx addr=0x%llx\n",
+                    sig, (unsigned long long)c->pc, (unsigned long long)addr);
     if (c->m->strace) cpu_dump(c);
     /* Report the WIFSIGNALED death to our tracer, drop the /proc slot, restore the
      * host default and re-raise so the real parent sees the status. Shared with

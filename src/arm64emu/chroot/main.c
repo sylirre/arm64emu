@@ -1087,6 +1087,11 @@ int chroot_main(int argc, char **argv)
     as_cpu_attach(&m->cpu);   /* this thread runs the main CPU: its caches */
     g_tls.tid = getpid();     /* main thread tid == pid */
 
+    /* What fd 2 is now -- the session's stderr, which the emulator's notices
+     * go to for as long as the guest leaves fd 2 naming it (machine.h, "the
+     * emulator's own notices") -- taken before the net below can have one to
+     * give. */
+    emu_notice_init();
     /* Arm the SIGSYS net (seccomp trap -> -ENOSYS) before any guest work:
      * the ELF loader below already forwards host syscalls. */
     sig_install_sigsys_net();

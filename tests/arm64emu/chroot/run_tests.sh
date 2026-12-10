@@ -687,6 +687,32 @@ setxattrat=ENOSYS"
     fx_rm build/tests/arm64emu/chroot/fixtures/handleat.bin build/tests/arm64emu/chroot/fixtures/handleat.err
 fi
 
+# ---- the emulator's own notices and the guest's fd 2 (self-checking: a kernel
+# has no notices). A guest descriptor is the host's, so a notice goes to the
+# session's stderr only while the guest's fd 2 still names it: never into a
+# file the guest opened at fd 2 of a session started without one, nor into one
+# it dup2'd there -- and again once the saved stderr is put back. ----
+if [ -x "$ALPINE/bin/busybox" ]; then
+    "$AGCC" -O1 -static -o build/tests/arm64emu/chroot/fixtures/noticefd.bin tests/arm64emu/chroot/fixtures/noticefd.c 2>/dev/null &&
+        cp build/tests/arm64emu/chroot/fixtures/noticefd.bin "$ALPINE/tmp/ci_noticefd" && {
+        nerr=build/tests/arm64emu/chroot/fixtures/noticefd.err
+        "$EMU" chroot "$ALPINE" /tmp/ci_noticefd 2>"$nerr"; rc_a=$?
+        case "$(cat "$nerr")" in *"unimplemented syscall 244 "*) ok_a=1 ;; *) ok_a=0 ;; esac
+        got_b=$("$EMU" chroot "$ALPINE" /tmp/ci_noticefd closed /tmp/ci_noticefd.f 2>&-)
+        got_c=$("$EMU" chroot "$ALPINE" /tmp/ci_noticefd moved /tmp/ci_noticefd.f 2>"$nerr")
+        err_c=$(cat "$nerr")
+        case "$err_c" in *"syscall 244 "*) ok_c=0 ;; *"unimplemented syscall 245 "*) ok_c=1 ;; *) ok_c=0 ;; esac
+        if [ "$rc_a" = 0 ] && [ "$ok_a" = 1 ] && [ "$got_b" = "fd=2 size=0" ] &&
+           [ "$got_c" = "size=0" ] && [ "$ok_c" = 1 ]; then
+            pass=$((pass+1)); echo "PASS noticefd: notices on the session's stderr, never in the guest's fd 2"
+        else
+            fail=$((fail+1)); echo "FAIL noticefd: plain rc=$rc_a seen=$ok_a; closed '$got_b'; moved '$got_c' stderr '$err_c'"
+        fi
+    }
+    rm -f "$ALPINE/tmp/ci_noticefd" "$ALPINE/tmp/ci_noticefd.f"
+    fx_rm build/tests/arm64emu/chroot/fixtures/noticefd.bin build/tests/arm64emu/chroot/fixtures/noticefd.err
+fi
+
 # ---- abstract AF_UNIX socket isolation (self-checking; qemu has no rootfs, so
 # it can't model per-rootfs abstract-namespace tagging). By default a guest's
 # abstract name is tagged per rootfs on the host; --share-abstract-sockets
@@ -4595,6 +4621,22 @@ if [ "$wrap_ok" = 1 ]; then
             echo "$out" | head -4 | sed 's/^/     /'
         fi
         fx_rm build/tests/arm64emu/chroot/fixtures/keyring_enosys.bin
+    fi
+    # A refusal that merely selects a fallback is no news: the one-call pin
+    # walk's openat2, glibc's faccessat2 before faccessat, statx. A session
+    # under the filter says it is filtered and nothing else -- an Android 8
+    # device used to be told about openat2 every session (signal.c,
+    # sig_install_sigsys_net).
+    if [ -x "$ALPINE/bin/busybox" ]; then
+        err=$("$WRAP" "$EMU" chroot "$ALPINE" /bin/busybox sh -c \
+                'ls -la / /etc >/dev/null; stat /etc/passwd >/dev/null; test -x /bin/busybox && cat /etc/hostname' \
+                2>&1 >/dev/null)
+        case "$err" in
+            *"blocked by seccomp"*)
+                fail=$((fail+1)); echo "FAIL seccomp: a fallback's refusal is reported"
+                echo "$err" | head -4 | sed 's/^/     /' ;;
+            *) pass=$((pass+1)); echo "PASS seccomp: a fallback's refusal is no news" ;;
+        esac
     fi
 else
     echo "SKIP seccomp-mimic (needs LP64 build, host cc, seccomp)"

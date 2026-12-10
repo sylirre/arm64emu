@@ -36,8 +36,12 @@ unfiltered:
   the handler above it takes its ordinary fallback path instead of dying. The
   first trap of each syscall number prints a one-shot notice
   (`arm64emu: host syscall N blocked by seccomp filter, returning ENOSYS`)
-  -- except for a call where that `ENOSYS` is itself the guest's answer
-  (`sig_sigsys_expected`): the pidfd calls, which Oreo's filter refuses.
+  on the session's stderr -- while the guest's fd 2 still names it, never
+  into a file or pipe the guest put there (the README's chroot-mode usage) --
+  except for a call where that `ENOSYS` is itself the guest's answer or
+  selects a fallback (`sig_sigsys_expected`): the pidfd calls, which Oreo's
+  filter refuses, and `openat2`, `statx` and the calls glibc tries before an
+  older one (`faccessat2`, `fchmodat2`, `clone3`, `close_range`, `rseq`).
 * **pidfds**: a guest pidfd is the host's, so on a filtered device the
   guest's `pidfd_open` answers `ENOSYS` (as it would on a pre-5.3 kernel),
   which every user of it probes for -- Go, systemd, Python -- and falls back

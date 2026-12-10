@@ -2818,10 +2818,10 @@ static void pt_wd_start(void) {
         __atomic_store_n(&pt_wd_made, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&pt_wd_on, 0, __ATOMIC_SEQ_CST);
         static char warned;
-        if (!__atomic_test_and_set(&warned, __ATOMIC_RELAXED))
-            fprintf(stderr, "arm64emu: no thread to watch this process's tracer "
-                            "with: a tracer killed outright leaves it traced until "
-                            "it next stops, and PTRACE_O_EXITKILL unkept\n");
+        if (emu_notice_on() && !__atomic_test_and_set(&warned, __ATOMIC_RELAXED))
+            emu_noticef("arm64emu: no thread to watch this process's tracer "
+                        "with: a tracer killed outright leaves it traced until "
+                        "it next stops, and PTRACE_O_EXITKILL unkept\n");
     }
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &prev, NULL, (size_t)8);
     pthread_attr_destroy(&a);
