@@ -432,8 +432,17 @@ struct Machine {
                                * ftruncate at whatever file opened next. */
         char name[64];        /* the /proc path it was opened as, which its fd
                                * link reads back as ("" if it did not fit) */
+        /* PF_MEM (/proc/<pid>/mem): the address space it was opened on --
+         * `pid`'s registered starttime and image generation then (0: not
+         * known), or none at all, a zombie's (sys_procfs.c). */
+        u64 mm_start;
+        u32 mm_image;
+        u8 mm_none;
     } *pf_fds;
     int pf_fds_count, pf_fds_cap;
+    /* A PF_MEM descriptor was ever opened here: until then the read and
+     * write families do not look for one (sys_procfs.c, procfs_mem_rw). */
+    u8 pf_mem_seen;
 
     /* System V shared-memory attachments held by this process (shmat). The
      * segments themselves live in the IPC broker daemon (proctab.c); this is
@@ -1847,6 +1856,12 @@ int  proctab_setgroups_write(s32 pid, int deny, int *err);
 void proctab_mem_publish(const ProcMem *pm);          /* the owner, on change */
 void proctab_mem_seed(int slot, const ProcMem *pm);   /* pre-fork, as seccomp */
 int  proctab_mem_get(s32 pid, ProcMem *out);          /* a reader; 0 = unknown */
+/* The image generation (proctab.c): each exec counts one more before it
+ * registers (elf.c), and the registration publishes it with the starttime,
+ * the pair a /proc/<pid>/mem descriptor knows its address space by. */
+void proctab_image_new(void);
+u32  proctab_image_gen(void);
+int  proctab_image_of(s32 pid, u64 *start, u32 *image);   /* 0: not a live one */
 
 /* The rusage layout the *kernel* fills, which is not always the libc's: a
  * 32-bit host built with 64-bit time_t (-D_TIME_BITS=64 here, and 32-bit musl

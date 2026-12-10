@@ -609,7 +609,10 @@ int proc_own_fd_denied(const char *host) {
  * following one of those hands the guest a host descriptor for whatever the
  * emulator has mapped, rootfs or not. "maps" is on the list because it is
  * refused for another process too; for this process it never reaches here,
- * procfs_open synthesizes it from the guest address space first. */
+ * procfs_open synthesizes it from the guest address space first. "mem" is
+ * the guest's own address space where procfs_open serves it -- this
+ * process's, and a tracee's to its tracer (sys_procfs.c, "/proc/<pid>/mem")
+ * -- and refused where it does not. */
 int proc_addrspace_leaf(const char *t) {
     static const char *n[] = {
         "maps", "smaps", "smaps_rollup", "numa_maps", "pagemap",

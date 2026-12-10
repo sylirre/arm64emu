@@ -112,6 +112,8 @@ enum {
     PT_CMD_DETACH,      /* addr = inject sig */
     PT_CMD_SCINFO,      /* -> what PTRACE_GET_SYSCALL_INFO reads, in data[]
                          * (pt_scinfo) */
+    PT_CMD_FREAD,       /* PT_CMD_READ forced (FOLL_FORCE): /proc/<pid>/mem */
+    PT_CMD_FWRITE,      /* PT_CMD_WRITE forced: /proc/<pid>/mem */
 };
 
 /* Resume submodes. */
@@ -740,17 +742,20 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
         int leave = 0;
         switch (e->cmd) {
         case PT_CMD_PEEK: {
+            /* ptrace_access_vm with FOLL_FORCE: the guest's protection does
+             * not stop it (mem.c, copy_from_guest_force) -- all eight bytes,
+             * or EIO. */
             u64 w = 0;
-            e->result = copy_from_guest(c, &w, e->addr, 8) < 0 ? -EIO : 0;
+            e->result = copy_from_guest_force(c, &w, e->addr, 8) == 8 ? 0 : -EIO;
             memcpy(e->data, &w, 8);
             e->rlen = 8;
             break;
         }
         case PT_CMD_POKE:
             /* POKETEXT/POKEDATA write regardless of page write-permission (real
-             * ptrace copies-on-write); the code path also patches a read-only
-             * code page for a software breakpoint and invalidates JIT blocks. */
-            e->result = copy_to_guest_code(c, e->addr, &e->arg, 8) < 0 ? -EIO : 0;
+             * ptrace copies-on-write): a software breakpoint in a read-only
+             * code page, with the JIT's blocks over it dropped. */
+            e->result = copy_to_guest_force(c, e->addr, &e->arg, 8) == 8 ? 0 : -EIO;
             break;
         case PT_CMD_READ: {
             /* process_vm_readv remote side: copy up to arg bytes of our own guest
@@ -773,6 +778,18 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
             g_tls.nogrow = 1;
             e->rlen = (u32)copy_to_guest_partial(c, e->addr, e->data, n);
             g_tls.nogrow = 0;
+            e->result = (s64)e->rlen;
+            break;
+        }
+        case PT_CMD_FREAD:
+        case PT_CMD_FWRITE: {
+            /* /proc/<pid>/mem's remote side (sys_procfs.c): access_remote_vm
+             * with FOLL_FORCE, as PEEK and POKE -- past the guest's protection,
+             * the hole under a stack grown -- where READ and WRITE are GUP's. */
+            u32 n = e->arg > PT_MBOX ? PT_MBOX : (u32)e->arg;
+            e->rlen = (u32)(e->cmd == PT_CMD_FREAD
+                                ? copy_from_guest_force(c, e->data, e->addr, n)
+                                : copy_to_guest_force(c, e->addr, e->data, n));
             e->result = (s64)e->rlen;
             break;
         }
@@ -1777,20 +1794,15 @@ void ptrace_kick_thread(s32 tid) {
     pt_send_kick((s32)getpid(), tid);
 }
 
-/* process_vm_readv/writev remote side: transfer up to len bytes between the host
- * buffer `buf` and a STOPPED tracee `pid`'s guest memory at guest VA `rva`.
- * write != 0 sends host -> tracee, else tracee -> host. Returns the byte count
- * transferred (0..len; short if the tracee memory faults partway), or a negative
- * errno if `pid` is not a stopped tracee of the caller. Chunks through the
- * fixed-size mailbox; the tracee stays parked in its service loop across chunks
- * (each PT_CMD_READ/WRITE is answered without resuming it). */
-long ptrace_vm_block(s32 pid, u64 rva, u8 *buf, size_t len, int write) {
-    if (!g_tab) return -EPERM;
-    PtLink *e = pt_find(pid);
-    if (!e || __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != (s32)getpid())
-        return -ESRCH;
-    if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_STOPPED)
-        return -ESRCH;                       /* only a parked tracee can answer */
+/* The chunk loop of both remote sides below: up to len bytes between the host
+ * buffer `buf` and the memory of the tracee parked on link `e` (thread `tid`),
+ * through the fixed-size mailbox with `cmd`, a read or a write -- `write` != 0
+ * sends host -> tracee. The tracee stays in its service loop across chunks
+ * (each command is answered without resuming it). The count moved (0..len,
+ * short where the tracee's memory stops), or a negative errno when nothing
+ * could be. */
+static long pt_vm_loop(PtLink *e, s32 tid, u32 cmd, u64 rva, u8 *buf,
+                       size_t len, int write) {
     size_t done = 0;
     while (done < len) {
         size_t chunk = len - done;
@@ -1798,8 +1810,7 @@ long ptrace_vm_block(s32 pid, u64 rva, u8 *buf, size_t len, int write) {
         /* A staged payload the round-trip below then refuses to post (the link
          * was re-claimed) is inert: nobody reads mailbox data without a command. */
         if (write) memcpy(e->data, buf + done, chunk);
-        if (pt_cmd(e, pid, write ? PT_CMD_WRITE : PT_CMD_READ,
-                   rva + done, chunk) < 0)
+        if (pt_cmd(e, tid, cmd, rva + done, chunk) < 0)
             return done ? (long)done : -ESRCH;   /* e is not ours to read now */
         if (e->result < 0) return done ? (long)done : (long)e->result;
         size_t got = (size_t)e->result;      /* bytes the tracee actually crossed */
@@ -1808,6 +1819,62 @@ long ptrace_vm_block(s32 pid, u64 rva, u8 *buf, size_t len, int write) {
         if (got < chunk) break;              /* tracee-side page fault: stop short */
     }
     return (long)done;
+}
+
+/* process_vm_readv/writev remote side: transfer up to len bytes between the host
+ * buffer `buf` and a STOPPED tracee `pid`'s guest memory at guest VA `rva`,
+ * as GUP does (PT_CMD_READ/WRITE). Returns the byte count transferred (0..len;
+ * short if the tracee memory faults partway), or a negative errno if `pid` is
+ * not a stopped tracee of the caller. */
+long ptrace_vm_block(s32 pid, u64 rva, u8 *buf, size_t len, int write) {
+    if (!g_tab) return -EPERM;
+    PtLink *e = pt_find(pid);
+    if (!e || __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != (s32)getpid())
+        return -ESRCH;
+    if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_STOPPED)
+        return -ESRCH;                       /* only a parked tracee can answer */
+    return pt_vm_loop(e, pid, write ? PT_CMD_WRITE : PT_CMD_READ, rva, buf, len, write);
+}
+
+/* /proc/<pid>/mem's remote side (sys_procfs.c): the same, for thread group
+ * `tgid`'s memory, moved as access_remote_vm moves it with FOLL_FORCE
+ * (PT_CMD_FREAD/FWRITE). The file is the process's, not a thread's, so any
+ * thread of it the caller traces that is parked at a stop can answer -- the
+ * leader by preference; one with none can not (-ESRCH): what a running
+ * tracee's memory holds is out of the emulator's reach. */
+long ptrace_mem_block(s32 tgid, u64 rva, u8 *buf, size_t len, int write) {
+    if (!g_tab || tgid <= 0) return -ESRCH;
+    s32 me = (s32)getpid(), tid = 0;
+    PtLink *pick = NULL;
+    for (int i = 0; i < PTRACE_MAX; i++) {
+        PtLink *e = &g_tab->links[i];
+        s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+        if (t <= 0 || e->tgid != tgid) continue;
+        if (__atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me) continue;
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_STOPPED) continue;
+        pick = e;
+        tid = t;
+        if (t == tgid) break;
+    }
+    if (!pick) return -ESRCH;
+    return pt_vm_loop(pick, tid, write ? PT_CMD_FWRITE : PT_CMD_FREAD, rva, buf, len, write);
+}
+
+/* Does the calling process trace a thread of `tgid` -- one not exited? What
+ * /proc/<pid>/mem asks at its open (sys_procfs.c). */
+int ptrace_tgid_mine(s32 tgid) {
+    if (!g_tab || tgid <= 0 || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
+        return 0;
+    s32 me = (s32)getpid();
+    for (int i = 0; i < PTRACE_MAX; i++) {
+        PtLink *e = &g_tab->links[i];
+        s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+        if (t <= 0 || e->tgid != tgid) continue;
+        if (__atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me) continue;
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_EXITED) continue;
+        return 1;
+    }
+    return 0;
 }
 
 /* check_ptrace_options: what SETOPTIONS takes and SEIZE takes, past the

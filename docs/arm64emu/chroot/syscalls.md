@@ -2182,25 +2182,59 @@ then make the consequences the caller depends on true:
   guest thread's tid used to
   be hidden like a stranger's: `/proc/<tid>` of any thread that was not a main
   one was ENOENT, where a kernel serves it. The **address-space** files of another guest process
-  (`maps`, `smaps`, `smaps_rollup`, `numa_maps`, `pagemap`, `stack`, `mem`,
+  (`maps`, `smaps`, `smaps_rollup`, `numa_maps`, `pagemap`, `stack`,
   `clear_refs`, `syscall`) have no registry answer to give, and the host's
   describes the emulator's own mappings at its own foreign-ISA addresses, so
   they are refused with `EACCES` — the same refusal a host running yama
-  `ptrace_scope=1` already gives between siblings. A guest **zombie** — exited,
+  `ptrace_scope=1` already gives between siblings; `mem`, the address space
+  itself, is served to a tracer (below). A guest **zombie** — exited,
   not yet reaped, which the registry keeps until its reaper's wait
   (`docs/arm64emu/chroot/signals-and-processes.md`, *Target containment*) — is listed and
   answered as a kernel answers one: no `cmdline`, no address space (empty
   `maps`/`smaps`/`numa_maps`, zero sizes, `smaps_rollup` `ESRCH`), `environ`
   and `auxv` root's alone, `mounts` `EINVAL`, its `exe`/`cwd`/`root` `ENOENT`
   (`proctab_zombie`). **This process's own are
-  refused the same way**, `maps` excepted: that one is synthesized from the
-  guest address space, and the rest have no guest answer either, so passing them
-  through handed the guest `/proc/self/mem` — not a description of the
-  emulator's address space but that address space itself, opened read-write by
-  name — and `/proc/self/map_files/`, whose symlinks reopen whatever the
-  emulator has mapped, rootfs or not. The `map_files` links are refused during
+  refused the same way**, `maps` and `mem` excepted: those two are served from
+  the guest address space, and the rest have no guest answer either, so passing
+  them through handed the guest `/proc/self/map_files/`, whose symlinks reopen
+  whatever the emulator has mapped, rootfs or not — as it handed it the
+  emulator's own `/proc/self/mem` before that was served, not a description of
+  the emulator's address space but that address space itself, opened
+  read-write by name. The `map_files` links are refused during
   path resolution (`path_proc_magic`), so `readlink` cannot report the host
-  target either. The **parent** is held to the view too (`proc_ppid_view`):
+  target either. **`/proc/<pid>/mem`** is the guest's address space itself
+  (`sys_procfs.c`, *"/proc/&lt;pid&gt;/mem"*): a process's own, and a tracee's to
+  its tracer. gdb moves every byte of its inferior through
+  `/proc/<pid>/task/<lwp>/mem` once a write to `/proc/self/mem` has shown that
+  works — word-by-word `PTRACE_PEEKDATA` is its fallback for a host where it
+  does not — and gdbserver has no other way. The bytes move a page at a time
+  as a tracer's ptrace moves them, with `FOLL_FORCE` (`copy_*_guest_force`,
+  `mem.c`): a `PROT_NONE` page reads, a read-only private one — code included,
+  the JIT's blocks over it dropped — takes a write, the hole under a stack
+  grows to meet the access, and a shared mapping's protection holds (a
+  `PROT_NONE` shared page, which the kernel would read, stays unread: its host
+  backing carries the guest's protection). The process's own is moved in
+  place; a tracee's through the ptrace mailbox, by one of its threads parked
+  at a stop ([signals-and-processes.md](signals-and-processes.md), *ptrace(2)*) —
+  which is the open's condition too: the caller traces the process, where the
+  kernel's is that it could attach to it (`PTRACE_MODE_ATTACH`). So a
+  transfer no thread is parked to serve is `EIO`, where the kernel would read
+  a running tracee, and a process the caller does not trace is `EACCES`,
+  where the kernel would open a descendant's. The descriptor holds the
+  address space it was opened on, as the kernel's holds the mm: once that
+  process has exited or exec'd it moves nothing (0, end of file — gdb's sign
+  to reopen it), told by the registry's starttime and image generation
+  (`proctab_image_of`); a zombie's is root's, and opens onto nothing. The rest
+  is the kernel's file: the position is any `u64` (`FMODE_UNSIGNED_OFFSET` — a
+  tagged address past 2^63 reads untagged, a transfer past 2^64 is
+  `EOVERFLOW`) and the open description's, shared by its dups and a fork's
+  copies — the first eight bytes of the memfd behind it, which holds nothing
+  else; `lseek` takes `SEEK_SET` and `SEEK_CUR`; a vector call goes segment
+  by segment and keeps the progress where a later one fails, `RWF_HIPRI` the
+  only flag it takes; there is no `mmap` (`ENODEV`), no `splice_read`
+  (`sendfile`, `splice` and `copy_file_range` from it refused as each
+  refuses), no `fallocate`, and an `ftruncate` truncates nothing
+  (`tests/arm64emu/chroot/ptrace/procmem.c`). The **parent** is held to the view too (`proc_ppid_view`):
   `getppid`, the `PPid:` line of `status` and field 4 of `stat` answer 0
   when the parent is not a guest process — the kernel's answer for a parent
   outside the caller's pid namespace — which the top-level guest's parent

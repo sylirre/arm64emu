@@ -614,6 +614,14 @@ size_t copy_to_guest_partial(CPU *c, u64 va, const void *src, size_t len);
  * translations over the range. -EIO on unwritable (MAP_SHARED read-only) host
  * backing. See mem.c. */
 long copy_to_guest_code(CPU *c, u64 va, const void *src, size_t len);
+/* A tracer's reach (FOLL_FORCE): ptrace PEEK/POKE and /proc/<pid>/mem. Past
+ * the guest's protection -- PROT_NONE read, read-only private pages written
+ * copy-on-write -- but not past a shared mapping's, growing the hole under a
+ * stack, the address untagged; the count moved before the first page that
+ * stops it (0..len). The write drops JIT translations over what it wrote.
+ * See mem.c. */
+size_t copy_from_guest_force(CPU *c, void *dst, u64 va, size_t len);
+size_t copy_to_guest_force(CPU *c, u64 va, const void *src, size_t len);
 /* NUL-terminated string copy; returns length (excluding NUL), or -EFAULT /
  * -ENAMETOOLONG if no NUL within max. */
 long copy_str_from_guest(CPU *c, char *dst, u64 va, size_t max);

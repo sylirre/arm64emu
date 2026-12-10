@@ -1764,6 +1764,16 @@ requests about itself**, the same way it already mediates every other syscall:
   (a monitor that reads `ESRCH` as "exited, no memory" showed a live process
   with an empty command line). A partial transfer stops at the first unmapped remote page and
   returns the byte count, matching the kernel.
+- `PEEK` and `POKE` move their word as the kernel's `ptrace_access_vm` does,
+  with `FOLL_FORCE` (`copy_{from,to}_guest_force`): a `PROT_NONE` page reads,
+  a read-only private one takes the write (a software breakpoint in code, the
+  JIT's blocks over it dropped), the hole under a stack grows to meet either,
+  and a shared mapping's protection holds. The same forced access, chunked
+  like `READ`/`WRITE` (`FREAD`/`FWRITE`), backs a tracer's
+  **`/proc/<pid>/mem`** (`ptrace_mem_block`; [syscalls.md](syscalls.md), the
+  synthesized `/proc`): the file is the process's, so any thread of it the
+  caller traces that is parked at a stop serves it, the leader by preference,
+  and with none parked the transfer is `EIO`.
 - The two iovecs are imported **in `process_vm_rw`'s order, and not the same
   way**, which is observable. The local one reaches `import_iovec`'s `unsigned
   nr_segs`, so the guest's 64-bit count is truncated there — `1<<32` segments
@@ -2557,7 +2567,9 @@ privileged tracer — `EPERM` otherwise; any other bit is `EINVAL`, and `EIO` on
 `SEIZE`, as the kernel answers: `tests/arm64emu/chroot/ptrace/options.c`),
 `CONT`/`SYSCALL`/`SINGLESTEP`/`DETACH`/`KILL`,
 `GETREGSET`/`SETREGSET`, `PEEKTEXT`/`PEEKDATA`, `POKETEXT`/`POKEDATA`
-(writable *and* read-only code pages — software breakpoints),
+(writable *and* read-only code pages — software breakpoints — and `PROT_NONE`
+ones, `FOLL_FORCE`), a tracee's `/proc/<pid>/mem` (gdb's way into its
+inferior's memory, above),
 `GETSIGINFO`/`SETSIGINFO` (each stop's own, above), `GETEVENTMSG`, `LISTEN`,
 `GET_SYSCALL_INFO`, and the syscall /
 signal / group / synchronous-fault / execve / fork-clone-thread / attach /

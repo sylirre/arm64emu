@@ -35,22 +35,26 @@
  * and the host kernel's x86_* arch-hook lines describe the host CPU (see
  * put_status); statm and stat carry that same address-space block and are
  * synthesized with it. Another guest process's address-space files (maps,
- * smaps, pagemap, mem, ...) have no guest answer to synthesize and the host's
+ * smaps, pagemap, ...) have no guest answer to synthesize and the host's
  * describes the emulator, so those are refused with EACCES rather than passed
- * through. Everything else under /proc
- * stays host-passthrough. So does stat() of a synthesized name, until the host
+ * through -- but for mem, the address space itself, which is a guest answer:
+ * this process's own, and a tracee's, moved through the ptrace mailbox while
+ * one of its threads is parked at a stop (procfs_mem_rw, "/proc/<pid>/mem").
+ * Everything else under /proc stays host-passthrough. So does stat() of a synthesized name, until the host
  * refuses it: Android's SELinux denies an app getattr and access on the very
  * files it denies the open of (version, stat, loadavg, ...), and a file the
  * guest can cat but not stat is a file `ls -l`, `test -r` and every stat-first
  * tool trips over. procfs_stat_fallback answers from the view then. */
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -68,6 +72,7 @@ enum {
     PF_OVERFLOWID, PF_STATUS, PF_LIMITS, PF_STATM, PF_PIDSTAT, PF_CPUINFO,
     PF_LOCKS, PF_PERS,
     PF_SNAPSHOT,   /* an open-time snapshot with no refresh of its own */
+    PF_MEM,        /* /proc/<pid>/mem: not a view at all (procfs_mem_rw) */
 };
 
 /* put_mounts format selector. */
@@ -1065,6 +1070,11 @@ int procfs_pre_write(CPU *c, int fd, const u8 *head, size_t have, size_t len,
  * record as the name the descriptor's link reads back as. */
 static __thread const char *pf_canon;
 
+/* The address space a PF_MEM descriptor is opened on (mem_open), on this
+ * thread, for pf_track to record with it. */
+struct PfMemId { u64 start; u32 image; u8 none; };
+static __thread const struct PfMemId *pf_memid;
+
 static int pf_track(struct Machine *m, int fd, int kind, s32 pid, int self, int acc) {
     struct stat st;
     if (fstat(fd, &st) != 0) return -errno;
@@ -1082,6 +1092,10 @@ static int pf_track(struct Machine *m, int fd, int kind, s32 pid, int self, int 
         t[m->pf_fds_count].pid = pid;
         t[m->pf_fds_count].dev = (u64)st.st_dev;
         t[m->pf_fds_count].ino = (u64)st.st_ino;
+        const struct PfMemId *id = kind == PF_MEM ? pf_memid : NULL;
+        t[m->pf_fds_count].mm_start = id ? id->start : 0;
+        t[m->pf_fds_count].mm_image = id ? id->image : 0;
+        t[m->pf_fds_count].mm_none = id ? id->none : 0;
         /* The name d_path gives it: the self links resolved, as the walk
          * the kernel's open made resolved them. */
         char *nm = t[m->pf_fds_count].name;
@@ -1487,6 +1501,370 @@ static int synth_memfd(void) {
  * would have hit; anything else reads as a file that is not there. */
 static s64 synth_denied(void) {
     return (errno == EMFILE || errno == ENFILE) ? -errno : -ENOENT;
+}
+
+/* ---- /proc/<pid>/mem ----
+ *
+ * The kernel's mem file (fs/proc/base.c: mem_open, mem_rw, mem_lseek) is the
+ * address space of the process it was opened on, at the address its position
+ * names, moved a page at a time the way a tracer's ptrace moves it
+ * (FOLL_FORCE: the guest's protection does not stop it, the hole under a
+ * stack grows; mem.c, copy_*_guest_force). It is a debugger's way into its
+ * inferior -- gdb moves every byte through it once a write to /proc/self/mem
+ * has shown that works, gdbserver knows no other way -- and a process's way
+ * into its own memory, which the host file is the emulator's.
+ *
+ * This process's own is moved here and now. Another's is out of this
+ * emulator's reach but through the ptrace mailbox (ptracetab.c,
+ * ptrace_mem_block): served by a thread of it the caller traces that is
+ * parked at a stop, which is where a debugger reads it. That is the open's
+ * condition too -- the caller traces the process -- where the kernel's is
+ * that it could attach to it (PTRACE_MODE_ATTACH); and a transfer no thread
+ * is parked to serve fails as a page the kernel cannot reach does, EIO, where
+ * the kernel would have read a running tracee's memory.
+ *
+ * The descriptor holds the address space it was opened on, as the kernel's
+ * holds the mm: once that process has exited, or exec'd another image, it
+ * moves nothing (0, end of file: gdb's sign that the address space is gone).
+ * Which one it was is the registry's starttime and image generation at the
+ * open (proctab_image_of) -- for a zombie's, none at all.
+ *
+ * The position is any u64 (FMODE_UNSIGNED_OFFSET: past 2^63 is a position
+ * too, a tagged address) and the open description's, shared by its dups and
+ * a fork's copies as f_pos is: the first 8 bytes of the memfd behind it,
+ * which holds nothing else. Its own offset would not do -- a memfd's ends at
+ * 2^44 bytes on an ILP32 host, below where the guest's stack is. Hence the
+ * guards where a call would reach the memfd's content (procfs_mem_spliced,
+ * procfs_mem_truncate, procfs_mem_fallocate). Two threads moving through one
+ * description at its position at once race on it, where the kernel's
+ * f_pos_lock orders them. */
+
+static int mem_reads(int acc)  { return acc == O_RDONLY || acc == O_RDWR; }
+static int mem_writes(int acc) { return acc == O_WRONLY || acc == O_RDWR; }
+
+static u64 mem_pos(int fd) {
+    u64 p = 0;
+    if (pread(fd, &p, sizeof p, 0) != (ssize_t)sizeof p) p = 0;
+    return p;
+}
+
+static void mem_pos_set(int fd, u64 p) {
+    ssize_t w = pwrite(fd, &p, sizeof p, 0);
+    (void)w;   /* in place, within the memfd's 8 bytes: nothing to fail */
+}
+
+/* fd's PF_MEM entry, copied out: 1, or 0 when fd is no such descriptor. */
+static int mem_fd(struct Machine *m, int fd, struct PfFd *out) {
+    if (!__atomic_load_n(&m->pf_mem_seen, __ATOMIC_RELAXED)) return 0;
+    EMU_LOCK(&pf_lock, EMU_LK_PF);
+    int i = pf_find_locked(m, fd);
+    int ok = i >= 0 && m->pf_fds[i].kind == PF_MEM;
+    if (ok) *out = m->pf_fds[i];
+    EMU_UNLOCK(&pf_lock, EMU_LK_PF);
+    return ok;
+}
+
+/* The open of /proc/<tgid>/mem, this process's own (`self`) or another's,
+ * in the kernel's order: the walk's ENOTDIR, the inode's permission (0600,
+ * the owner's -- a zombie's root's, task_dump_owner finding no mm), then
+ * mem_open's mm_access. Sets *ret, returns 1, as procfs_open's callers
+ * expect. */
+static int mem_open(CPU *c, s32 tgid, int self, int gflags, s64 *ret) {
+    struct Machine *m = c->m;
+    struct PfMemId id = { 0, 0, 0 };
+    if (gflags & G_O_DIRECTORY) { *ret = -ENOTDIR; return 1; }
+    if (self) {
+        u32 im;
+        if (!proctab_image_of(tgid, &id.start, &im)) id.start = 0;
+        id.image = proctab_image_gen();
+    } else if (proctab_zombie(tgid)) {
+        /* Root opens one onto no address space at all: mm_access finds no
+         * mm, and the file reads and writes nothing. */
+        if (!fake_root(m)) { *ret = -EACCES; return 1; }
+        id.none = 1;
+    } else if (!ptrace_tgid_mine(tgid) ||
+               !proctab_image_of(tgid, &id.start, &id.image)) {
+        *ret = -EACCES;   /* mm_access's refusal: no tracee of ours */
+        return 1;
+    }
+    int fd = synth_memfd();
+    if (fd < 0) { *ret = synth_denied(); return 1; }   /* never the host file */
+    mem_pos_set(fd, 0);
+    if (mem_pos(fd) != 0 || lseek(fd, 0, SEEK_END) != (off_t)sizeof(u64)) {
+        fdheld_close(fd);   /* no room for the position: withheld, as pf_hand's */
+        *ret = -ENOMEM;
+        return 1;
+    }
+    /* Before the descriptor exists for the guest: from here on the read and
+     * write families look for one (procfs_mem_hook, sys.h). */
+    __atomic_store_n(&m->pf_mem_seen, 1, __ATOMIC_RELAXED);
+    const struct PfMemId *outer = pf_memid;
+    pf_memid = &id;
+    int r = pf_hand(m, fd, PF_MEM, tgid, self, gflags, ret);
+    pf_memid = outer;
+    return r;
+}
+
+/* Is the address space the descriptor was opened on still there
+ * (mmget_not_zero)? This process's own while no exec has replaced its
+ * image; another's -- or, in a fork child, the parent's own that the child's
+ * copy of the descriptor still names -- while the registry knows that process
+ * by the same starttime and image. */
+static int mem_alive(const struct PfFd *e) {
+    if (e->mm_none) return 0;
+    if (e->pid == (s32)getpid()) return e->mm_image == proctab_image_gen();
+    u64 st;
+    u32 im;
+    return e->mm_start && proctab_image_of(e->pid, &st, &im) &&
+           st == e->mm_start && im == e->mm_image;
+}
+
+/* mem_rw: `len` bytes between the address space and the guest's buffer at
+ * `buf`, from *pos on, a page at a time -- the count moved, EIO when the
+ * address space gave nothing, EFAULT (the count lost with it) when the
+ * buffer failed, and *pos advanced past what was moved, error or not; but 0
+ * for an address space gone, *pos untouched. */
+static s64 mem_xfer(CPU *c, const struct PfFd *e, int write, u64 buf, u64 len,
+                    u64 *pos) {
+    if (!mem_alive(e)) return 0;
+    int self = e->pid == (s32)getpid();
+    u8 page[GUEST_PAGE_SIZE];
+    u64 addr = *pos;
+    s64 copied = 0;
+    while (len) {
+        size_t n = len < sizeof page ? (size_t)len : sizeof page;
+        if (write && copy_from_guest(c, page, buf, n) < 0) { copied = -EFAULT; break; }
+        long got;
+        if (self)
+            got = (long)(write ? copy_to_guest_force(c, addr, page, n)
+                               : copy_from_guest_force(c, page, addr, n));
+        else if ((got = ptrace_mem_block(e->pid, addr, page, n, write)) < 0)
+            got = 0;   /* no thread parked to serve it: out of reach */
+        if (!got) {
+            if (!copied) copied = -EIO;
+            break;
+        }
+        if (!write && copy_to_guest(c, buf, page, (size_t)got) < 0) {
+            copied = -EFAULT;
+            break;
+        }
+        buf += (u64)got;
+        addr += (u64)got;
+        copied += got;
+        len -= (u64)got;
+    }
+    *pos = addr;
+    return copied;
+}
+
+/* rw_verify_area for a file with unsigned offsets: a position past 2^63 is
+ * one, as long as the transfer does not run past 2^64. */
+static int mem_overflows(u64 pos, u64 count) {
+    return (s64)pos < 0 && count >= (u64)0 - pos;
+}
+
+/* The guest's iovec array, as import_iovec takes it: at most UIO_MAXIOV
+ * segments (the count narrowed to an unsigned, as there), no length negative
+ * as an ssize_t, every segment user memory (access_ok), the total clamped to
+ * MAX_RW_COUNT. The segment count, *v (to free) and *tot, or -errno. */
+static int mem_import(CPU *c, u64 va, u64 cnt, GIovec **v, u64 *tot) {
+    unsigned n = (unsigned)cnt;
+    *v = NULL;
+    *tot = 0;
+    if (n > 1024) return -EINVAL;
+    if (!n) return 0;
+    GIovec *g = malloc((size_t)n * sizeof *g);
+    if (!g) return -ENOMEM;
+    int e = copy_from_guest(c, g, va, (size_t)n * sizeof *g) < 0 ? -EFAULT : 0;
+    for (unsigned i = 0; !e && i < n; i++)
+        if ((s64)g[i].iov_len < 0) e = -EINVAL;
+    u64 t = 0;
+    for (unsigned i = 0; !e && i < n; i++) {
+        if (!guest_access_ok(g[i].iov_base, g[i].iov_len)) { e = -EFAULT; break; }
+        if (g[i].iov_len > A64_MAX_RW_COUNT - t) g[i].iov_len = A64_MAX_RW_COUNT - t;
+        t += g[i].iov_len;
+    }
+    if (e) { free(g); return e; }
+    *v = g;
+    *tot = t;
+    return (int)n;
+}
+
+int procfs_mem_rw(CPU *c, int fd, int write, int vec, u64 buf, u64 len,
+                  int cur, s64 pos, u32 flags, s64 *ret) {
+    struct PfFd e;
+    if (!mem_fd(c->m, fd, &e)) return 0;
+    if (!cur && pos < 0) { *ret = -EINVAL; return 1; }   /* ksys_pread64, do_preadv */
+    if (!(write ? mem_writes(e.acc) : mem_reads(e.acc))) { *ret = -EBADF; return 1; }
+    u64 p;
+    if (!vec) {   /* vfs_read, vfs_write */
+        if (!guest_access_ok(buf, len)) { *ret = -EFAULT; return 1; }
+        p = cur ? mem_pos(fd) : (u64)pos;
+        if (mem_overflows(p, len)) { *ret = -EOVERFLOW; return 1; }
+        *ret = mem_xfer(c, &e, write, buf, rw_count(len), &p);
+    } else {      /* vfs_readv, vfs_writev: do_loop_readv_writev */
+        GIovec *v;
+        u64 tot;
+        int n = mem_import(c, buf, len, &v, &tot);
+        if (n < 0) { *ret = n; return 1; }
+        p = cur ? mem_pos(fd) : (u64)pos;
+        s64 done = 0;
+        if (!tot)
+            done = 0;   /* nothing to move: no question asked of the file */
+        else if (mem_overflows(p, tot))
+            done = -EOVERFLOW;
+        else if (flags & ~1u /* RWF_HIPRI */)
+            done = -EOPNOTSUPP;   /* a file with no read_iter takes no other */
+        else for (int i = 0; i < n; i++) {
+            if (!v[i].iov_len) continue;   /* the kernel's call moves nothing */
+            s64 r = mem_xfer(c, &e, write, v[i].iov_base, v[i].iov_len, &p);
+            if (r < 0) {
+                if (!done) done = r;
+                break;
+            }
+            done += r;
+            if ((u64)r != v[i].iov_len) break;
+        }
+        free(v);
+        *ret = done;
+    }
+    /* ksys_read and the rest: the position moves only with a call that did
+     * not fail, and then as far as mem_rw left it. */
+    if (cur && *ret >= 0) mem_pos_set(fd, p);
+    return 1;
+}
+
+int procfs_mem_lseek(CPU *c, int fd, s64 off, u32 whence, s64 *ret) {
+    struct PfFd e;
+    if (!mem_fd(c->m, fd, &e)) return 0;
+    u64 p;
+    if (whence == SEEK_SET)      p = (u64)off;
+    else if (whence == SEEK_CUR) p = mem_pos(fd) + (u64)off;
+    else { *ret = -EINVAL; return 1; }
+    mem_pos_set(fd, p);
+    *ret = (s64)p;   /* force_successful_syscall_return: whatever it reads as */
+    return 1;
+}
+
+/* procfs's superblock keeps alloc_super's s_maxbytes, MAX_NON_LFS. */
+#define PROC_MAXBYTES 0x7fffffffLL
+
+/* The other end of a splice-family call, as the kernel asks about it:
+ * F_GETFL's access mode writes (FMODE_WRITE), and what kind of file it is. */
+static int mem_out_writes(int out) {
+    int fl = fcntl(out, F_GETFL);
+    return fl >= 0 && mem_writes(fl & O_ACCMODE);
+}
+
+/* Is `out` a pipe (get_pipe_info: an anonymous one or a FIFO)? */
+static int mem_out_pipe(int out) {
+    struct stat st;
+    return fstat(out, &st) == 0 && S_ISFIFO(st.st_mode);
+}
+
+/* The source of the three, which have no splice_read to call, each in its own
+ * order (do_sendfile; __do_splice and do_splice; the copy_file_range
+ * syscall, then generic_copy_file_checks). Short of the splice_read, what the
+ * kernel asks of a pipe at the other end -- wait_for_space: no reader left,
+ * EPIPE; full, EAGAIN, or a wait for room -- is not asked: the answer below
+ * comes at once. */
+int procfs_mem_sendfile(CPU *c, int in, int out, const s64 *pos, u64 count, s64 *ret) {
+    struct PfFd e;
+    if (!mem_fd(c->m, in, &e)) return 0;
+    u64 p = pos ? (u64)*pos : mem_pos(in);
+    int fl = fcntl(out, F_GETFL);
+    if (!mem_reads(e.acc))            *ret = -EBADF;
+    else if ((s64)count < 0)          *ret = -EINVAL;      /* rw_verify_area */
+    else if (mem_overflows(p, count)) *ret = -EOVERFLOW;
+    else if (fl < 0 || !mem_writes(fl & O_ACCMODE)) *ret = -EBADF;
+    /* pos + count past the smaller of the two superblocks' s_maxbytes --
+     * procfs's -- is cut there, and is EOVERFLOW from a position at or past
+     * it; a position past 2^63 (negative as the loff_t this asks it of) is
+     * cut, to a count that is never 0. */
+    else if ((s64)p > PROC_MAXBYTES || ((s64)p == PROC_MAXBYTES && count))
+                                      *ret = -EOVERFLOW;
+    /* do_splice_direct: no appending file takes a splice. */
+    else if (!mem_out_pipe(out) && (fl & O_APPEND)) *ret = -EINVAL;
+    /* do_splice_read: nothing to move is nothing moved, before the
+     * splice_read the file has none of is asked for. */
+    else if (!count && (s64)p >= 0)   *ret = 0;
+    else                              *ret = -EINVAL;
+    return 1;
+}
+
+int procfs_mem_splice(CPU *c, int in, int out, u64 off_in, u64 off_out, u64 len,
+                      s64 *ret) {
+    struct PfFd e;
+    if (!mem_fd(c->m, in, &e)) return 0;
+    int opipe = mem_out_pipe(out);
+    s64 oi = 0, oo;
+    /* __do_splice: an offset for a pipe end, then the offsets' copy-in;
+     * do_splice: both ends' modes, then -- read into a pipe -- the range
+     * (rw_verify_area), and no splice_read; between two files that are no
+     * pipes there is no splice at all. */
+    if (opipe && off_out)                                     *ret = -ESPIPE;
+    else if ((off_out && copy_from_guest(c, &oo, off_out, 8) < 0) ||
+             (off_in && copy_from_guest(c, &oi, off_in, 8) < 0)) *ret = -EFAULT;
+    else if (!mem_reads(e.acc) || !mem_out_writes(out))      *ret = -EBADF;
+    else if (opipe && (s64)len >= 0 &&
+             mem_overflows(off_in ? (u64)oi : mem_pos(in), len)) *ret = -EOVERFLOW;
+    else                                                      *ret = -EINVAL;
+    return 1;
+}
+
+int procfs_mem_copy_range(CPU *c, int in, int out, u32 flags, s64 *ret) {
+    struct PfFd e;
+    if (!mem_fd(c->m, in, &e)) return 0;
+    struct stat st;
+    int fl = fcntl(out, F_GETFL);
+    if (flags)                                          *ret = -EINVAL;
+    else if (fstat(out, &st) != 0)                      *ret = -EBADF;
+    else if (S_ISDIR(st.st_mode))                       *ret = -EISDIR;
+    else if (!S_ISREG(st.st_mode))                      *ret = -EINVAL;
+    else if (!mem_reads(e.acc) || fl < 0 || !mem_writes(fl & O_ACCMODE) ||
+             (fl & O_APPEND))                           *ret = -EBADF;
+    else                                                *ret = -EXDEV;   /* procfs is another superblock */
+    return 1;
+}
+
+int procfs_mem_truncate(CPU *c, int fd, s64 len, s64 *ret) {
+    struct PfFd e;
+    if (!mem_fd(c->m, fd, &e)) return 0;
+    /* do_sys_ftruncate, then proc_setattr's setattr_prepare: a size past the
+     * file's (0) is held to RLIMIT_FSIZE and the superblock's maximum, and
+     * nothing is truncated at all. */
+    struct rlimit rl;
+    if (len < 0 || !mem_writes(e.acc))
+        *ret = -EINVAL;
+    else if (len > 0 && getrlimit(RLIMIT_FSIZE, &rl) == 0 &&
+             rl.rlim_cur != RLIM_INFINITY && (u64)len > (u64)rl.rlim_cur) {
+        syscall(SYS_tgkill, getpid(), g_tls.tid, SIGXFSZ);   /* inode_newsize_ok */
+        *ret = -EFBIG;
+    } else if (len > PROC_MAXBYTES)
+        *ret = -EFBIG;
+    else
+        *ret = 0;
+    return 1;
+}
+
+int procfs_mem_fallocate(CPU *c, int fd, int mode, s64 off, s64 len, s64 *ret) {
+    struct PfFd e;
+    if (!mem_fd(c->m, fd, &e)) return 0;
+    /* vfs_fallocate, 6.1's: the arguments, the mode -- KEEP_SIZE 1, PUNCH_HOLE
+     * 2, COLLAPSE_RANGE 8, ZERO_RANGE 0x10, INSERT_RANGE 0x20, UNSHARE_RANGE
+     * 0x40 --, the descriptor, the size; then a file with no fallocate of its
+     * own. */
+    if (off < 0 || len <= 0)                    *ret = -EINVAL;
+    else if (mode & ~0x7b)                      *ret = -EOPNOTSUPP;
+    else if ((mode & 0x12) == 0x12)             *ret = -EOPNOTSUPP;
+    else if ((mode & 0x02) && !(mode & 0x01))   *ret = -EOPNOTSUPP;
+    else if (((mode & 0x08) && (mode & ~0x08)) ||
+             ((mode & 0x20) && (mode & ~0x20)) ||
+             ((mode & 0x40) && (mode & ~0x41))) *ret = -EINVAL;
+    else if (!mem_writes(e.acc))                *ret = -EBADF;
+    else if ((u64)off + (u64)len > (u64)PROC_MAXBYTES) *ret = -EFBIG;
+    else                                        *ret = -EOPNOTSUPP;
+    return 1;
 }
 
 /* Which spelling of "status" canon names, if any: PS_SELF for this process
@@ -2263,11 +2641,13 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
      * exists -- a non-guest one keeps path.c's ENOENT, so this cannot be used
      * to probe which host pids are real. EACCES is the shape of refusal a host
      * already gives here: reading them needs PTRACE_MODE_READ, which yama's
-     * ptrace_scope=1 denies between siblings. */
+     * ptrace_scope=1 denies between siblings. All but mem, a tracee's address
+     * space itself, which a tracer is served (mem_open). */
     s32 apid;
     const char *atail = proc_other_tail(canon, &apid);
     if (atail && apid != (s32)getpid() && proc_addrspace_leaf(atail) &&
         proctab_has(apid)) {
+        if (!strcmp(atail, "mem")) return mem_open(c, apid, 0, gflags, ret);
         /* A zombie's address space is gone, and with it the ptrace check
          * that refuses another's: its maps, smaps and numa_maps read
          * nothing, its smaps_rollup is ESRCH (no mm to take), and the files
@@ -2428,16 +2808,19 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
         else if (m->fake_userns && !strcmp(tail, "uid_map"))   kind = PF_UIDMAP;
         else if (m->fake_userns && !strcmp(tail, "gid_map"))   kind = PF_GIDMAP;
         else if (m->fake_userns && !strcmp(tail, "setgroups")) kind = PF_SETGROUPS;
+        /* This process's own address space, the guest's (mem_open) -- the
+         * host file is the emulator's. */
+        else if (!strcmp(tail, "mem")) return mem_open(c, (s32)getpid(), 1, gflags, ret);
         /* The address-space files of THIS process. The deny above covered only
          * another guest's, and everything under /proc that is not synthesized
-         * passes through -- so open("/proc/self/mem") handed the guest a
-         * read-write descriptor onto the emulator's own host address space, and
-         * /proc/self/map_files/ handed out host descriptors for everything the
-         * emulator has mapped. Neither is a leak of information the emulator
-         * could have answered differently: there is no guest answer at all for
-         * them, which is exactly why the same refusal is right here. "maps" is
-         * on that list too and never reaches this line -- it is synthesized
-         * above, from the guest address space, which is the whole point. */
+         * passes through -- so /proc/self/map_files/ handed out host
+         * descriptors for everything the emulator has mapped, and the rest
+         * described the emulator's own host address space. None of them is
+         * a leak of information the emulator could have answered differently:
+         * there is no guest answer at all for them, which is exactly why the
+         * same refusal is right here. "maps" and "mem" are on that list too
+         * and never reach this line -- they are served above, from the guest
+         * address space, which is the whole point. */
         else if (proc_addrspace_leaf(tail)) { *ret = -EACCES; return 1; }
         else return 0;
     } else if (!strcmp(canon, "/proc/mounts")) {
@@ -2540,6 +2923,8 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
 /* What a kernel's procfs reports as the mode of each kind of file. */
 static mode_t synth_mode(int kind) {
     switch (kind) {
+    case PF_MEM:
+        return 0600;
     case PF_ENVIRON: case PF_AUXV: case PF_PERS: case PF_MOUNTSTATS:
         return 0400;
     case PF_UIDMAP: case PF_GIDMAP: case PF_SETGROUPS: case PF_OVERFLOWID:

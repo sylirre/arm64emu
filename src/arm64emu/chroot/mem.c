@@ -3779,6 +3779,95 @@ long copy_to_guest_code(CPU *c, u64 va, const void *src, size_t len) {
     return 0;
 }
 
+/* ---- FOLL_FORCE: a tracer's reach into guest memory ----
+ *
+ * access_remote_vm with FOLL_FORCE -- how ptrace's PEEK and POKE and
+ * /proc/<pid>/mem move their bytes -- is not stopped by the guest's
+ * protection: a page mapped PROT_NONE is read, and a read-only private one
+ * written, copy-on-write (check_vma_flags: a COW mapping takes a forced
+ * write); and the hole under a stack grows to take the access, as
+ * __access_remote_vm expands the stack. A shared mapping is no COW one, and a
+ * forced write it would refuse an ordinary write stops at it; so does a
+ * forced read of a shared page the guest may not read, which the kernel
+ * makes and this emulator cannot -- that backing's host protection mirrors
+ * the guest's (Region.shared), where a private one's is always RW. The
+ * address is untagged, whatever the tagged-address ABI says (GUP's
+ * untagged_addr_remote). Page by page, the count moved before the first page
+ * that stops it; a write drops the JIT's translations over what it wrote,
+ * as the kernel's copy_to_user_page keeps the I-cache coherent for one. */
+static void __attribute__((noinline))
+copy_force_walk(CPU *c, u8 *buf, u64 va, size_t len, int write,
+                volatile size_t *done_out, volatile int *locked) {
+    size_t done = 0;
+    while (len) {
+        u64 a = a64_untag(va);
+        size_t chunk = GUEST_PAGE_SIZE - (size_t)(a & GUEST_PAGE_MASK);
+        if (chunk > len) chunk = len;
+        bool perm;
+        u8 *p = translate(c, a, write ? PTE_W : PTE_R, &perm);
+        if (p) {
+            if (write) memcpy(p, buf, chunk); else memcpy(buf, p, chunk);
+        } else {
+            if (!perm) break;   /* nothing there, and no stack to grow over it */
+            /* Mapped, and the guest may not: the backing itself, the host's
+             * RW memory for anything private (a page past a file's end is a
+             * SIGBUS, which the guard below takes). Under the lock, as
+             * copy_to_guest_code reaches it, so no unmap retires it meanwhile
+             * -- and, past the PTE the write bit is kept in, noted first for
+             * a vfork child, whose writes are carried back to its parent
+             * (sys_proc.c), as the carrying back notes its own. */
+            if (write) as_vfork_note_write(cpu_as(c), a, chunk);
+            as_lock();
+            *locked = 1;
+            const Region *r = as_find_region(cpu_as(c), a);
+            if (!r || r->shared) {
+                *locked = 0;
+                as_unlock();
+                break;
+            }
+            u8 *h = r->host + (a - r->start);
+            if (write) memcpy(h, buf, chunk); else memcpy(buf, h, chunk);
+            *locked = 0;
+            as_unlock();
+        }
+        buf += chunk; va += chunk; len -= chunk; done += chunk;
+        *done_out = done;
+    }
+}
+
+/* Bracketed as the partial copies are, releasing the lock a bus error may have
+ * left held: the memcpy under it is the walk's other faulting point. */
+static size_t copy_force(CPU *c, u8 *buf, u64 va, size_t len, int write) {
+    volatile size_t done = 0;
+    volatile int locked = 0;
+    BUS_GUARD_BEGIN(c, (locked ? as_unlock() : (void)0, (size_t)done));
+    copy_force_walk(c, buf, va, len, write, &done, &locked);
+    BUS_GUARD_END();
+    return done;
+}
+
+/* Growing the stack whatever look the thread is inside of (thread.h, nogrow):
+ * a tracee serves these parked in a stop, which may be in the middle of one. */
+size_t copy_from_guest_force(CPU *c, void *dst, u64 va, size_t len) {
+    u8 ng = g_tls.nogrow;
+    g_tls.nogrow = 0;
+    size_t n = copy_force(c, dst, va, len, 0);
+    g_tls.nogrow = ng;
+    return n;
+}
+
+size_t copy_to_guest_force(CPU *c, u64 va, const void *src, size_t len) {
+    u8 ng = g_tls.nogrow;
+    g_tls.nogrow = 0;
+    size_t n = copy_force(c, (u8 *)(uintptr_t)src, va, len, 1);
+    g_tls.nogrow = ng;
+    if (n) {
+        u64 first = a64_untag(va), last = first + n;
+        jit_invalidate_range(first & ~63ULL, ((last + 63) & ~63ULL) - (first & ~63ULL));
+    }
+    return n;
+}
+
 static long __attribute__((noinline))
 copy_str_from_guest_walk(CPU *c, char *dst, u64 va, size_t max) {
     size_t n = 0;

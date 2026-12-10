@@ -735,6 +735,40 @@ int  pidfd_target(int fd, s32 *pid, int procdir_ok);
  * global one (proc_reg_mmap, whose entry has no proc_mmap). `shared` and
  * `prot_write` are the mapping's. */
 int procfs_mmap_denied(struct Machine *m, int fd, int shared, int prot_write);
+/* /proc/<pid>/mem (sys_procfs.c): no file of bytes, the address space itself,
+ * so a descriptor of one is answered whole by these and never reaches its
+ * memfd -- each returns 1 with *ret set (the guest return value) when fd is
+ * one, 0 for any other.
+ *   procfs_mem_rw        the read and write families (`write`), scalar or an
+ *                        iovec array of `len` segments (`vec`), at the file
+ *                        position (`cur`) or at `pos` (EINVAL if negative),
+ *                        with preadv2/pwritev2's RWF_* `flags`;
+ *   procfs_mem_lseek     mem_lseek: SEEK_SET and SEEK_CUR, any u64;
+ *   procfs_mem_sendfile, procfs_mem_splice, procfs_mem_copy_range
+ *                        the descriptor (`in`) as the source of those, which
+ *                        it has no splice_read for: each call's refusal, in
+ *                        its own order, `out` the other end (sendfile's `pos`
+ *                        NULL: at the file position; splice's `off_in` and
+ *                        `off_out`: the guest's pointers to the offsets);
+ *   procfs_mem_truncate  ftruncate, procfs's: nothing truncated;
+ *   procfs_mem_fallocate fallocate, which the file has none of.
+ * procfs_mem_hook is the read and write families' first look, free until the
+ * process has opened one (Machine.pf_mem_seen). */
+int procfs_mem_rw(CPU *c, int fd, int write, int vec, u64 buf, u64 len,
+                  int cur, s64 pos, u32 flags, s64 *ret);
+int procfs_mem_lseek(CPU *c, int fd, s64 off, u32 whence, s64 *ret);
+int procfs_mem_sendfile(CPU *c, int in, int out, const s64 *pos, u64 count, s64 *ret);
+int procfs_mem_splice(CPU *c, int in, int out, u64 off_in, u64 off_out, u64 len,
+                      s64 *ret);
+int procfs_mem_copy_range(CPU *c, int in, int out, u32 flags, s64 *ret);
+int procfs_mem_truncate(CPU *c, int fd, s64 len, s64 *ret);
+int procfs_mem_fallocate(CPU *c, int fd, int mode, s64 off, s64 len, s64 *ret);
+static inline int procfs_mem_hook(CPU *c, int fd, int write, int vec, u64 buf,
+                                  u64 len, int cur, s64 pos, u32 flags,
+                                  s64 *ret) {
+    return __builtin_expect(__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED), 0) &&
+           procfs_mem_rw(c, fd, write, vec, buf, len, cur, pos, flags, ret);
+}
 /* Copy `from`'s recorded id maps into this Machine, for a fork child taking
  * over its parent's user namespace: maps a parent wrote for us went to the
  * shared registry, never to the Machine copy we inherit. */

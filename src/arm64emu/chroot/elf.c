@@ -744,6 +744,10 @@ int load_elf(struct Machine *m, int fd, int interp_fd, const char *canon,
         guest_map_anon(&m->as, 0, GUEST_PAGE_SIZE, PTE_R | PTE_X);
     char cwd[PATH_MAX];
     cwd_get(m, cwd);   /* one thread by now (de_thread), but the copy is the rule */
+    /* A new image: what a /proc/<pid>/mem descriptor opened on the last one
+     * reads from now on is nothing (sys_procfs.c), the registration below
+     * telling the others so. */
+    proctab_image_new();
     proctab_register((s32)getpid(), m->cmdline, m->cmdline_len,
                      m->exec_path, cwd, m->environ, m->environ_len,
                      m->auxv, m->auxv_len);

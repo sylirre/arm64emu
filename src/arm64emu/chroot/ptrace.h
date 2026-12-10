@@ -265,6 +265,12 @@ long ptrace_syscall(CPU *c, long req, s32 pid, u64 addr, u64 data);
  * on a tracee-side fault) or a negative errno when `pid` is not a stopped tracee
  * of the caller (the only cross-process memory the mailbox can reach). */
 long ptrace_vm_block(s32 pid, u64 rva, u8 *buf, size_t len, int write);
+/* /proc/<pid>/mem's remote side: the same for thread group `tgid`, with
+ * FOLL_FORCE (mmu.h, copy_*_guest_force), through any thread of it the caller
+ * traces that is parked at a stop; -ESRCH when there is none. And whether the
+ * caller traces a thread of `tgid` at all, which its open asks. */
+long ptrace_mem_block(s32 tgid, u64 rva, u8 *buf, size_t len, int write);
+int  ptrace_tgid_mine(s32 tgid);
 
 /* ---- wait4/waitid tracer integration ---- */
 /* Resource usage of a stopped/dead tracee, published with its stop event.

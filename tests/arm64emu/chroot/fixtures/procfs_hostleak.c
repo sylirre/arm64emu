@@ -14,6 +14,7 @@
  * The child re-execs itself in a loop so the registry entry is being rewritten
  * throughout, which is what exercises the lookup-miss path; ROUNDS is sized to
  * hit it. Every read is compared against this process's own /proc/self view. */
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -33,6 +34,10 @@ static char shown[NKIND];
 static char self_env[16384], self_auxv[16384], self_exe[4096], self_cwd[4096];
 static size_t self_env_n, self_auxv_n;
 static char argv0[4096];
+
+/* What this process's own mem file must read at the marker's address: the
+ * guest's bytes, which no host mapping at the same address holds. */
+static const char marker[] = "guest-view:7d1e0b4c-procfs_hostleak";
 
 static size_t slurp(const char *path, char *out, size_t cap) {
     int fd = open(path, O_RDONLY);
@@ -107,7 +112,9 @@ int main(int argc, char **argv) {
     /* The address-space files have no guest answer at all, so they must be
      * refused rather than passed through -- the host's describe the emulator's
      * own mappings. EACCES, as a host with yama ptrace_scope=1 already gives
-     * between siblings. Our own stay readable. */
+     * between siblings. "mem" has one, the guest's address space itself, but
+     * only to a tracer (ptrace/procmem.c), which this process is not. Our own
+     * stay readable. */
     static const char *as[] = { "maps", "smaps", "numa_maps", "pagemap",
                                 "stack", "mem", "syscall" };
     int denied = 1;
@@ -135,11 +142,14 @@ int main(int argc, char **argv) {
 
     /* The same files of THIS process. The deny list used to be applied only to
      * another guest, so every one of these fell through to the host file --
-     * and /proc/self/mem is not a description of the emulator's address space,
-     * it IS that address space, opened O_RDWR by a guest that asked for it by
-     * name. Only "maps" has a guest answer (synthesized above); the rest have
-     * none, so they are refused here exactly as they are for a sibling. All
-     * three spellings of "this process" reach the same files. */
+     * and the host's /proc/self/mem is not a description of the emulator's
+     * address space, it IS that address space, opened O_RDWR by a guest that
+     * asked for it by name. "maps" and "mem" have guest answers -- the
+     * guest's mappings (synthesized above), and the guest's address space
+     * itself, which must read as the guest's bytes and never the host's
+     * (sys_procfs.c) -- and the rest have none, so they are refused here
+     * exactly as they are for a sibling. All three spellings of "this
+     * process" reach the same files. */
     char own[64], owntask[80];
     snprintf(own, sizeof own, "/proc/%d", (int)getpid());
     snprintf(owntask, sizeof owntask, "/proc/self/task/%d", (int)getpid());
@@ -151,6 +161,17 @@ int main(int argc, char **argv) {
             snprintf(p, sizeof p, "%s/%s", sdirs[d], as[i]);
             errno = 0;
             int fd = open(p, O_RDONLY);
+            if (!strcmp(as[i], "mem")) {
+                char got[sizeof marker];
+                ssize_t r = fd < 0 ? -1
+                          : pread(fd, got, sizeof got, (off_t)(uintptr_t)marker);
+                if (r != (ssize_t)sizeof got || memcmp(got, marker, sizeof got)) {
+                    printf("NOT THE GUEST'S %s (%zd, errno %d)\n", p, r, errno);
+                    denied = 0;
+                }
+                if (fd >= 0) close(fd);
+                continue;
+            }
             if (fd >= 0) { close(fd); printf("READABLE %s\n", p); denied = 0; }
             else if (errno != EACCES && errno != ENOENT) {
                 printf("UNEXPECTED errno %d for %s\n", errno, p);

@@ -70,6 +70,10 @@ struct ProcEnt {
     u32 seq;                     /* seqlock: odd = write in progress */
     s32 pid;                     /* 0 = free, claimed via __atomic CAS */
     u64 start;                   /* /proc/<pid>/stat starttime (stale guard) */
+    u32 image;                   /* the owner's image generation (proctab_image_new):
+                                  * with `start`, the address space a descriptor
+                                  * of its /proc/<pid>/mem was opened on, which an
+                                  * exec since has taken away (sys_procfs.c) */
     u8  exited;                  /* the owner has exited: a zombie, kept until
                                   * it is reaped (proctab_reaped) -- a kernel's
                                   * task is there for kill(2), getpgid(2) and
@@ -368,7 +372,7 @@ _Static_assert(sizeof(struct SigBlk) % 8 == 0 && sizeof(struct SunName) % 4 == 0
 
 /* The table's layout, as a version both of its shared backings are named by
  * (proctab_open_shared, broker_addr): the history is at the first. */
-#define PROCTAB_LAYOUT "20"
+#define PROCTAB_LAYOUT "21"
 
 static void tab_adopt(void *p) {
     g_tab = p;
@@ -519,7 +523,7 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * v16 the signal of its host stop; v17 its blocked set, and the other
      * threads' past the graves; v18 the number of its held rootfs; v19 its
      * bindings' directories; v20 the names they were bound as, past the
-     * blocked sets.) */
+     * blocked sets; v21 its image generation.) */
     snprintf(path, sizeof path, "%s/arm64emu-proctab.v" PROCTAB_LAYOUT ".%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
@@ -2974,6 +2978,18 @@ void proctab_slot_adopt(int slot) {
 /* Register/refresh this process's entry: use the slot reserved for it, reuse
  * its own (execve), or CAS-claim a free one. `start` is sampled before the
  * seqlock so the critical section is syscall-free (a tiny, kill-safe window). */
+/* The image generation: how many images this process has loaded, the first
+ * included -- a fork child goes on with its parent's count, the address space
+ * it starts with being a copy of the parent's image. Each exec (elf.c) counts
+ * one more before it registers, and the registration publishes it: what tells
+ * a /proc/<pid>/mem descriptor that the address space it was opened on is
+ * gone, as the kernel's holds the mm an exec drops (sys_procfs.c). A process's
+ * own, apart from the table, which a session without one still has. */
+static u32 g_image_gen;
+
+void proctab_image_new(void) { __atomic_add_fetch(&g_image_gen, 1, __ATOMIC_RELAXED); }
+u32  proctab_image_gen(void) { return __atomic_load_n(&g_image_gen, __ATOMIC_RELAXED); }
+
 void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
                          const char *exe, const char *cwd,
                          const char *env, u32 env_len,
@@ -3094,6 +3110,9 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
     __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* odd: write begins */
     __atomic_thread_fence(__ATOMIC_RELEASE);
     e->start = start;
+    /* Ours after an exec, or -- a parent registering its child -- the one the
+     * child forked with, which is ours too. */
+    e->image = __atomic_load_n(&g_image_gen, __ATOMIC_RELAXED);
     __atomic_store_n(&e->exited, 0, __ATOMIC_RELEASE);   /* a live process's */
     e->len = len;
     e->env_len = env_len;
@@ -4066,6 +4085,28 @@ int proctab_mem_get(s32 pid, ProcMem *out) {
         if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s0) continue;
         if (!tmp.size) return 0;
         *out = tmp;
+        return 1;
+    }
+    return 0;
+}
+
+/* What a /proc/<pid>/mem descriptor checks its address space by: `pid`'s
+ * starttime as registered (a pid reused since is another process) and image
+ * generation (an exec since is another image). 0 for a process the registry
+ * does not know as a live one -- exited, a zombie or gone. */
+int proctab_image_of(s32 pid, u64 *start, u32 *image) {
+    struct ProcEnt *e = entry_of(pid);
+    if (!e) return 0;
+    for (int try = 0; try < 8; try++) {
+        u32 s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1) continue;                     /* a write is in progress */
+        u64 st = e->start;
+        u32 im = e->image;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s0) continue;
+        if (__atomic_load_n(&e->exited, __ATOMIC_ACQUIRE)) return 0;
+        *start = st;
+        *image = im;
         return 1;
     }
     return 0;
