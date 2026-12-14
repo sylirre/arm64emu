@@ -293,6 +293,24 @@ ours in one step no thread of the guest can see half done (`cng_fd_lower`,
 `monitor/pin.c`); fake root's lent opens are moved past the lock and the
 lent inodes the same way (`dac_bypass`).
 
+The other way round, a number of ours can be one the call names: the guest
+closes a descriptor and names the number beside a name the monitor opens a
+directory for. A call with two names (`renameat`, `renameat2`, `linkat`)
+resolves and pins both, so the second name's dirfd — or, pinned first, the
+first's — was our directory when the kernel looked: it renamed or linked
+between that directory's entries where it answers `EBADF`, and
+`linkat(AT_EMPTY_PATH)` linked the directory itself, `EPERM` from a kernel
+that looks at the descriptor (6.10 on). So a dirfd of such a call that is not
+open goes on as -1, the same substitution the held number gets, which every
+check and the kernel answer as they answer the closed number. A one-name call
+opens nothing before the kernel has its dirfd. And a datagram's pathname
+address holds the socket file's descriptor over the send, the next number free
+after its directory's: an `SCM_RIGHTS` record that names it (a number the
+guest just closed) goes to the kernel as -1, in a copy of the control data
+(`sendmsg_ours`). The emulator tier holds its pins the same way, and does the
+same (`sys_file.c`, `dirfd_of_two`; `sys_net.c`, `cmsg_g2h`):
+`tests/arm64emu/chroot/c/closednum.c` is both suites' test of it.
+
 Directory descriptors are part of the same containment: a name relative to a
 dirfd is resolved by the kernel with no rootfs in the way, so every directory
 the guest can hold a descriptor on must have a guest name — inside the view,

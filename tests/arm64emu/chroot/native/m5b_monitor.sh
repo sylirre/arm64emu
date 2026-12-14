@@ -114,6 +114,8 @@ elif guest_cc_report "$EPD/emptypath" tests/arm64emu/chroot/native/guests/emptyp
     check_contains "...a number that is no descriptor is still EBADF" \
         "link_negfd=9" "$ep_r"
     check_contains "...a closed one too" "link_closedfd=9" "$ep_r"
+    check_contains "...even beside a new name with no directory to be in" \
+        "link_closedfd_nodir=9" "$ep_r"
     check_contains "...and an unknown flag bit is still EINVAL" \
         "link_badflag=22" "$ep_r"
     check_contains "...and the flag beside a real name links it" \

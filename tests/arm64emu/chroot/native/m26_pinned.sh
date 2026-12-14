@@ -134,6 +134,49 @@ openat2=ok" "$out"
         skip "pinned open numbering leg: could not build tests/arm64emu/chroot/native/guests/pinfdnum.c"
     fi
 
+    # ...and so did the directory the pin holds for a call with two names,
+    # and the socket file a datagram's address holds for its send: a number
+    # the guest had just closed, named beside such a name -- the other
+    # name's dirfd, a descriptor in an SCM_RIGHTS record -- was ours by the
+    # time the kernel looked, and the call renamed or linked in our
+    # directory, or sent our descriptor, where the kernel answers EBADF
+    # (CI's linkat(AT_EMPTY_PATH) row in m5b, on a 6.10+ kernel). The test is
+    # chroot mode's own (tests/arm64emu/chroot/c/closednum.c), byte for byte
+    # against the kernel, over every route the pin takes.
+    if guest_cc "$M26D/closednum" tests/arm64emu/chroot/c/closednum.c; then
+        cn_k=""
+        if [ -n "$ARM64EMU_NATIVE_EMU" ]; then
+            cn_k=$(emu "$M26D/closednum" 2>/dev/null)
+        elif have cc && cc -O1 -o "$M26D/cn_host" tests/arm64emu/chroot/c/closednum.c 2>/dev/null; then
+            cn_k=$(kref "$M26D/cn_host" 2>/dev/null)
+        fi
+        if [ -z "$cn_k" ]; then
+            skip "closed-number leg: no host compiler for the oracle"
+        else
+            for _pf in fast walk whole; do
+                R=$(mktemp -d); mkdir -p "$R/bin" "$R/tmp"
+                cp "$M26D/closednum" "$R/bin/closednum"
+                case $_pf in
+                walk) out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/closednum 2>&1) ;;
+                whole) out=$(ARM64EMU_ROOTFD_OFF=1 m26run "$R" /bin/closednum 2>&1) ;;
+                *) out=$(m26run "$R" /bin/closednum 2>&1) ;;
+                esac
+                if [ "$out" = "$cn_k" ]; then
+                    pass=$((pass + 1))
+                    echo "  ok   m26 ($_pf) a number just closed stays closed beside a name the pin holds"
+                else
+                    fail=$((fail + 1))
+                    echo "  FAIL m26 ($_pf) a number just closed stays closed beside a name the pin holds"
+                    printf '    kernel: %s\n' "$(echo "$cn_k" | tr '\n' '|')"
+                    printf '    cng   : %s\n' "$(echo "$out" | tr '\n' '|')"
+                fi
+                rm -rf "$R"
+            done
+        fi
+    else
+        skip "closed-number leg: could not build tests/arm64emu/chroot/c/closednum.c"
+    fi
+
     # The resolver's optimistic route answers a path with no link and nothing
     # of ours in it by one open of its directory, and leaves every other to
     # the walk (dispatch.c). Names of both kinds, each stat-ed, lstat-ed,

@@ -2402,6 +2402,24 @@ int cng_scope_needs_walk(long dirfd, char *gdir, size_t sz) {
     return scope_overlay(gdir);
 }
 
+/* What path_init() answers about the dirfd of a name that could not be
+ * resolved against it: EBADF for a number that is no descriptor, ENOTDIR for
+ * one on anything but a directory. 0 where the name's failure is its own: the
+ * descriptor is a directory, or the name never looks at one (an absolute
+ * name, one against the working directory). */
+static long dirfd_verdict(long dirfd, const char *gp) {
+    int dfd = (int)dirfd;
+    if (!gp || gp[0] == '/' || dfd == CNG_AT_FDCWD)
+        return 0;
+    char st[STAT_BUF_SIZE];
+    long e = sys_fstat(dfd, st);
+    if (e < 0)
+        return e;
+    return (*(unsigned *)(st + STAT_MODE_OFF) & CNG_S_IFMT) == CNG_S_IFDIR
+               ? 0
+               : -ENOTDIR;
+}
+
 /* A scoped openat2 that has to be walked, against a dirfd cng_scope_needs_walk
  * could not name (`gdir` came back empty): there is no scope to walk from.
  * What the kernel answers there instead, in path_init()'s order — an absolute
@@ -4100,40 +4118,65 @@ static unsigned long mmsg_take(struct cng_mmsghdr *dst,
     return got;
 }
 
-/* The SCM_RIGHTS records of a just-received message's control data, which is
- * in a buffer of ours (recvmsg_bounced): each descriptor they name is handed
- * to `fn`. A record the walk cannot make sense of ends it, as the kernel's
- * own CMSG_NXTHDR would. */
-static void scm_rights_walk(const char *control, unsigned long len,
-                            void (*fn)(int)) {
+/* The SCM_RIGHTS records of control data in a buffer of ours -- a
+ * just-received message's (recvmsg_bounced), or one about to be sent
+ * (sendmsg_ours): each descriptor they name is handed to `fn` with `arg`, and
+ * one it answers 1 for is written back as it left it. A record the walk
+ * cannot make sense of ends it, as the kernel's own CMSG_NXTHDR would.
+ * Whether `fn` answered 1 for any. */
+static int scm_rights_walk(char *control, unsigned long len,
+                           int (*fn)(int *, int), int arg) {
+    int any = 0;
     unsigned long off = 0;
     while (off + sizeof(struct cng_cmsghdr) <= len) {
         struct cng_cmsghdr ch;
         memcpy(&ch, control + off, sizeof ch);
         if (ch.len < sizeof ch || ch.len > len - off)
-            return;
+            break;
         if (ch.level == CNG_SOL_SOCKET && ch.type == CNG_SCM_RIGHTS) {
             unsigned long nfd = (ch.len - sizeof ch) / sizeof(int);
-            const char *fds = control + off + sizeof ch;
+            char *fds = control + off + sizeof ch;
             for (unsigned long i = 0; i < nfd; i++) {
                 int fd;
                 memcpy(&fd, fds + i * sizeof fd, sizeof fd);
-                fn(fd);
+                if (fn(&fd, arg)) {
+                    memcpy(fds + i * sizeof fd, &fd, sizeof fd);
+                    any = 1;
+                }
             }
         }
         off += (ch.len + 7) & ~7UL; /* CMSG_ALIGN */
     }
+    return any;
 }
 
 /* Put a received descriptor through cng_fd_admit. A number closed there stays
  * in the record: the guest sees it and finds it not open, which is the whole
  * of what an import it may not have looks like. */
-static void scm_rights_admit_one(int fd) { cng_fd_admit(fd); }
+static int scm_rights_admit_one(int *fd, int arg) {
+    (void)arg;
+    cng_fd_admit(*fd);
+    return 0;
+}
 
 /* ...and take one back that the guest never learned the number of. */
-static void scm_rights_close_one(int fd) {
-    if (fd >= 0)
-        sys_close(fd);
+static int scm_rights_close_one(int *fd, int arg) {
+    (void)arg;
+    if (*fd >= 0)
+        sys_close(*fd);
+    return 0;
+}
+
+/* ...and, going out, a number that is the descriptor a translated address
+ * holds for the call (`held`, cng_sun_in's): the guest has nothing open there
+ * -- that number was free when the address took it -- so it goes as -1, which
+ * the kernel answers as it answers the number, EBADF in its own place. As it
+ * stood the kernel sent our descriptor on the socket file instead. */
+static int scm_rights_unheld_one(int *fd, int held) {
+    if (*fd != held)
+        return 0;
+    *fd = -1;
+    return 1;
 }
 
 /* ---- SCM_CREDENTIALS under a fake identity ------------------------------
@@ -4313,7 +4356,8 @@ static int ctl_may_carry_creds(const struct cng_msghdr *h) {
 /* Does a recvmsg header ask for control data that could carry descriptors? A
  * buffer shorter than one SCM_RIGHTS record with a single descriptor in it
  * receives none: scm_detach_fds installs nothing into it and reports
- * MSG_CTRUNC, whatever the message carried. */
+ * MSG_CTRUNC, whatever the message carried. (Nor does a sendmsg's of that
+ * size send any.) */
 static int ctl_may_carry_fds(const struct cng_msghdr *h) {
     return h->control &&
            h->controllen >= sizeof(struct cng_cmsghdr) + sizeof(int);
@@ -4398,11 +4442,11 @@ recvmsg_bounced(long fd, struct cng_msghdr *g, const struct cng_msghdr *snap,
          * judgement had closed would be closed here a second time, and by
          * then it could be another thread's. */
         if (cl && cng_user_copyout(snap->control, cb, cl) < 0) {
-            scm_rights_walk(cb, cl, scm_rights_close_one);
+            scm_rights_walk(cb, cl, scm_rights_close_one, 0);
             cl = 0;
             mh.flags |= CNG_MSG_CTRUNC;
         } else {
-            scm_rights_walk(cb, cl, scm_rights_admit_one);
+            scm_rights_walk(cb, cl, scm_rights_admit_one, 0);
         }
         mh.controllen = cl;
     }
@@ -4425,26 +4469,41 @@ recvmsg_bounced(long fd, struct cng_msghdr *g, const struct cng_msghdr *snap,
     return r;
 }
 
-/* One sendmsg whose control data may carry a credentials record under a fake
- * identity (ctl_may_carry_creds): the data is taken into a buffer of ours,
- * each record's claim is judged and spelled for the kernel there
- * (scm_creds_claim), and the kernel is handed our copy when there was one —
- * the guest's own buffer is never written, and what the kernel reads is what
- * was judged. `mh` is our copy of the header, its name already translated.
- * A buffer the copy cannot take is sent as it stands, for the kernel to
- * answer: one that will not come across is its EFAULT, and one longer than
- * CTL_BOUNCE is past anything a sender builds — a message carries SCM_MAX_FD
- * (253) descriptors at most, which with a credentials record is a little over
- * a kilobyte. A function of its own for the buffer, as recvmsg_bounced is. */
-__attribute__((noinline)) static long sendmsg_creds(long fd,
-                                                    struct cng_msghdr *mh,
-                                                    long flags) {
+/* One sendmsg whose control data has something of ours to answer for: a
+ * credentials record under a fake identity (ctl_may_carry_creds), or an
+ * SCM_RIGHTS number that is the descriptor its translated address holds for
+ * the call (`held`, cng_sun_in's; -1 for none), which took the lowest free
+ * number as it was opened, and so is a number the guest may just have
+ * closed. The data is taken into a buffer of ours, each credentials claim is
+ * judged and spelled for the kernel there (scm_creds_claim), and such a
+ * number goes as -1 (scm_rights_unheld_one); the kernel is handed our copy
+ * when there was anything in it to change — the guest's own buffer is never
+ * written, and what the kernel reads is what was judged. `mh` is our copy of
+ * the header, its name already translated. A buffer the copy cannot take is
+ * sent as it stands, for the kernel to answer: one that will not come across
+ * is its EFAULT, and one longer than CTL_BOUNCE is past anything a sender
+ * builds — a message carries SCM_MAX_FD (253) descriptors at most, which with
+ * a credentials record is a little over a kilobyte. A function of its own for
+ * the buffer, as recvmsg_bounced is. */
+__attribute__((noinline)) static long sendmsg_ours(long fd,
+                                                   struct cng_msghdr *mh,
+                                                   long flags, int held) {
     char cb[CTL_BOUNCE];
     unsigned long cl = mh->controllen;
-    if (cl <= sizeof cb && cng_user_copyin(cb, mh->control, cl) == 0 &&
-        scm_creds_walk(cb, cl, scm_creds_claim))
-        mh->control = cb;
+    if (cl <= sizeof cb && cng_user_copyin(cb, mh->control, cl) == 0) {
+        int ours = ctl_may_carry_creds(mh) && scm_creds_walk(cb, cl, scm_creds_claim);
+        if (held >= 0 && scm_rights_walk(cb, cl, scm_rights_unheld_one, held))
+            ours = 1;
+        if (ours)
+            mh->control = cb;
+    }
     return reissue(fd, (long)mh, flags, 0, 0, 0, __NR_sendmsg);
+}
+
+/* Is there anything in a sendmsg's control data for sendmsg_ours to answer
+ * for, with `held` the descriptor its address holds (-1 for none)? */
+static int ctl_send_ours(const struct cng_msghdr *mh, int held) {
+    return ctl_may_carry_creds(mh) || (held >= 0 && ctl_may_carry_fds(mh));
 }
 
 /* Run the readback translation over an address the kernel just wrote into our
@@ -4835,6 +4894,32 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             *arg[pa.i1 - 1] = -1;
         }
         if (pa.p2 && pa.i2 > 0 && pa.p2[0] != '/' && cng_held_is(pa.d2)) {
+            pa.d2 = -1;
+            *arg[pa.i2 - 1] = -1;
+        }
+    }
+
+    /* So is a number the guest has no descriptor at, in a call with two
+     * names (renameat, renameat2, linkat). Each name's directory is opened
+     * for the call -- the optimistic route's, kept for the pin, or the pin's
+     * own -- at the lowest free number, which is the other name's dirfd
+     * where the guest has just closed it; the kernel then took that name in
+     * our directory: a rename or a link between its entries where it answers
+     * EBADF, and AT_EMPTY_PATH's source our directory itself, EPERM (no link
+     * to a directory) on a kernel that looks at the descriptor (6.10 on). -1
+     * is a number nothing of ours can take, and every check below and the
+     * kernel answer it as they answer the closed one. A one-name call opens
+     * nothing before the kernel has its dirfd: a name relative to it is
+     * pinned as it stands. */
+    if (pa.i2 > 0) {
+        long *arg[6] = {&a0, &a1, &a2, &a3, &a4, &a5};
+        if (pa.p1 && pa.p1[0] != '/' && (int)pa.d1 >= 0 &&
+            sys_fcntl((int)pa.d1, CNG_F_GETFD, 0) == -EBADF) {
+            pa.d1 = -1;
+            *arg[pa.i1 - 1] = -1;
+        }
+        if (pa.p2 && pa.p2[0] != '/' && (int)pa.d2 >= 0 &&
+            sys_fcntl((int)pa.d2, CNG_F_GETFD, 0) == -EBADF) {
             pa.d2 = -1;
             *arg[pa.i2 - 1] = -1;
         }
@@ -5947,7 +6032,18 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                 if (cng_resolve_at(a2, dp, 0, dsth, sizeof dsth) != 0) {
                     if (cng_g_debug)
                         cng_dprintf(2, "[cng] linkat: dst unresolved (%s)\n", dp);
-                    return -ENOENT;
+                    /* The source has its verdict first, asked as for a
+                     * source under a :ro bind below: "/" for the new name,
+                     * EEXIST once the source has passed. Fake root's is
+                     * root's, which the by-link route gives in its order. */
+                    r = reissue(a0, sp ? (long)"" : 0, CNG_AT_FDCWD, (long)"/",
+                                fl, 0, __NR_linkat);
+                    if (r == -ENOENT && cng_fake_root())
+                        goto by_link;
+                    if (r != -EEXIST && r != -ENOSYS)
+                        return r;
+                    long e = dirfd_verdict(a2, dp);
+                    return e ? e : -ENOENT;
                 }
                 if (ro_denied(dsth))
                     return -EROFS;
@@ -6026,14 +6122,19 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             if ((int)a0 != CNG_AT_FDCWD && sys_fcntl((int)a0, CNG_F_GETFD, 0) < 0)
                 return -EBADF;
         } else if (cng_resolve_at(a0, sp, follow, srch, sizeof srch) != 0) {
+            /* The dirfd's own refusal where it has one -- EBADF, ENOTDIR,
+             * the kernel's before anything the name says -- and otherwise
+             * the name's. */
             if (cng_g_debug)
                 cng_dprintf(2, "[cng] linkat: src unresolved (%s)\n", sp);
-            return -ENOENT;
+            long e = dirfd_verdict(a0, sp);
+            return e ? e : -ENOENT;
         }
         if (cng_resolve_at(a2, dp, 0, dsth, sizeof dsth) != 0) {
             if (cng_g_debug)
                 cng_dprintf(2, "[cng] linkat: dst unresolved (%s)\n", dp);
-            return -ENOENT;
+            long e = dirfd_verdict(a2, dp);
+            return e ? e : -ENOENT;
         }
         /* The new name is created, so a destination under a :ro bind is
          * EROFS. Checked after both ends resolve so a bad source still reports
@@ -6245,8 +6346,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         }
         if (sx < 0)
             r = sx;
-        else if (a1 && ctl_may_carry_creds(&mh))
-            r = sendmsg_creds(a0, &mh, a2); /* the fake ids a claim names */
+        else if (a1 && ctl_send_ours(&mh, x.dirfd))
+            r = sendmsg_ours(a0, &mh, a2, x.dirfd);
         else if (sx > 0)
             r = reissue(a0, (long)&mh, a2, a3, a4, a5, nr);
         else
@@ -6261,12 +6362,11 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * whole and costs a scan. Only when a message really does carry one (or,
      * under a fake identity, control data with room for a credentials record
      * on AF_UNIX or AF_NETLINK, the families whose sendmsg judges one: see
-     * sendmsg_creds) is the
-     * array taken apart into per-message sendmsg calls, which is what the
-     * kernel's own loop does anyway: send until one fails, write each msg_len
-     * back as it goes, report the count if any went out and the error only if
-     * none did. The guest's array is never rewritten — each translated header is
-     * a copy, exactly as in sendmsg above.
+     * sendmsg_ours) is the array taken apart into per-message sendmsg calls,
+     * which is what the kernel's own loop does anyway: send until one fails,
+     * write each msg_len back as it goes, report the count if any went out
+     * and the error only if none did. The guest's array is never rewritten —
+     * each translated header is a copy, exactly as in sendmsg above.
      *
      * An emulated netlink socket is re-issued whole as well: the batch goes
      * into the stand-in pair, whose sequenced-packet end ignores the addresses
@@ -6342,8 +6442,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                 }
                 if (sx < 0)
                     r = sx;
-                else if (ctl_may_carry_creds(&mh))
-                    r = sendmsg_creds(a0, &mh, a3);
+                else if (ctl_send_ours(&mh, x.dirfd))
+                    r = sendmsg_ours(a0, &mh, a3, x.dirfd);
                 else
                     r = reissue(a0, (long)&mh, a3, 0, 0, 0, __NR_sendmsg);
                 cng_sun_done(&x, r);

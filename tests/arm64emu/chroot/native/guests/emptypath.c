@@ -141,7 +141,10 @@ int main(int argc, char **argv) {
      *    so the guest's own stdin was linked into the filesystem instead;
      *  - every other negative number, and every number that is not open, is
      *    EBADF, where a /proc/self/fd name that happens not to exist is
-     *    ENOENT;
+     *    ENOENT -- and a number just closed was the one the directory pinned
+     *    for the new name took, so the kernel linked OUR directory: EPERM.
+     *    The source has its say before the new name: one with no directory
+     *    to be made in is still EBADF (ENOENT before 6.10, the flag's);
      *  - a flag bit the call does not know is EINVAL, judged before either
      *    name — and it used to be dropped on the way to the host, so the link
      *    was made where the kernel refuses it;
@@ -166,6 +169,7 @@ int main(int argc, char **argv) {
     linkprobe("link_badflag", lf, "lk_bad", AT_EMPTY_PATH | 0x8);
     close(lf);
     linkprobe("link_closedfd", lf, "lk_closed", AT_EMPTY_PATH);
+    linkprobe("link_closedfd_nodir", lf, "nodir/lk_closed", AT_EMPTY_PATH);
     /* What a plain link of the same file is worth on this host: 0 where its
      * filesystem allows a hardlink, its errno where it does not (Android's
      * SELinux policy refuses every one, EACCES). The fake-root legs of the
