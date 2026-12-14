@@ -4255,11 +4255,26 @@ static int rename_last_err(CPU *c, u64 oldp, u64 newp, unsigned flags) {
     return 0;
 }
 
+/* A dirfd of a call with two names (renameat, renameat2, linkat) as the call
+ * is to see it: -1 where the guest has no descriptor at the number. The names
+ * are pinned one after the other, and the first one's pin takes the lowest
+ * free number -- the second's dirfd, where the guest has just closed it -- so
+ * the second name was resolved in our directory, and the call renamed or
+ * linked between its entries where the kernel answers EBADF. -1 is a number
+ * no pin can take, and the resolver answers it as the kernel answers the
+ * closed one: EBADF for a relative name, in its own order, and nothing for an
+ * absolute one, which ignores its dirfd. A one-name call holds nothing of
+ * ours when its dirfd is looked at. */
+static int dirfd_of_two(int dirfd) {
+    return dirfd >= 0 && fcntl(dirfd, F_GETFD) < 0 && errno == EBADF ? -1 : dirfd;
+}
+
 SYSDEF(renameat) {
     PathPin p1, p2;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
+    int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
+    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
+    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
     if ((r = rename_last_err(c, a1, a3, 0)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
@@ -4296,9 +4311,10 @@ SYSDEF(renameat2) {
     unsigned fl = (unsigned)a4;
     if ((fl & ~7u) || ((fl & 5u) && (fl & 2u))) return (u64)(s64)-EINVAL;
     PathPin p1, p2;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
+    int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
+    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
+    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
     if ((r = rename_last_err(c, a1, a3, fl)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
@@ -4367,9 +4383,10 @@ SYSDEF(linkat) {
     if (gf & ~(G_AT_SYMLINK_FOLLOW | G_AT_EMPTY_PATH)) return (u64)(s64)-EINVAL;
     unsigned rf = (gf & G_AT_SYMLINK_FOLLOW) ? 0 : PATH_NOFOLLOW_LAST;
     char canon1[PATH_MAX], canon2[PATH_MAX];
-    int r = resolve_pin(c, (int)(s32)a0, a1, rf, &p1, canon1);
+    int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
+    int r = resolve_pin(c, d1, a1, rf, &p1, canon1);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
+    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
     const char *h2 = p2.host;
     if (host_ro(c->m, h2)) {                          /* new name on a :ro bind */

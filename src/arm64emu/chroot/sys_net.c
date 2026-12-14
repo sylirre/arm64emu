@@ -1194,7 +1194,7 @@ static void cred_g2h(const struct Machine *m, u8 *ucred /* {pid,uid,gid} */) {
 }
 
 static ssize_t cmsg_g2h(const struct Machine *m, const u8 *gb, size_t glen,
-                        u8 *hb, size_t hcap) {
+                        u8 *hb, size_t hcap, int named) {
     size_t goff = 0, hoff = 0;
     while (goff + GCMSG_HDRLEN <= glen) {
         u64 clen;
@@ -1220,12 +1220,21 @@ static ssize_t cmsg_g2h(const struct Machine *m, const u8 *gb, size_t glen,
             cred_g2h(m, hb + hoff + CMSG_ALIGN(sizeof ch));
         /* The emulator's held descriptors are not open, to the guest: ones
          * scm_fp_copy cannot find, EBADF (-2). Element by element, as the
-         * kernel walks them. */
+         * kernel walks them. In a message with a destination, a number
+         * nothing is open at goes to the host as -1, which it answers as it
+         * answers that number: the pin of the destination (unix_path_in,
+         * after this) takes the lowest free number, which is this one where
+         * the guest has just closed it, and the host sent our directory in
+         * its place. */
         if (level == SOL_SOCKET && type == SCM_RIGHTS) {
             for (size_t k = 0; k + 4 <= dlen; k += 4) {
                 s32 f;
                 memcpy(&f, gb + goff + GCMSG_HDRLEN + k, 4);
                 if (path_held(f)) return -2;
+                if (named && f >= 0 && fcntl(f, F_GETFD) < 0 && errno == EBADF) {
+                    const s32 none = -1;
+                    memcpy(hb + hoff + CMSG_ALIGN(sizeof ch) + k, &none, 4);
+                }
             }
         }
         hoff += hstep;
@@ -1621,7 +1630,7 @@ static int msg_import(CPU *c, int fd, u64 va, GMsghdr *g, struct msghdr *h,
             if (copy_from_guest(c, gctrl, g->msg_control, cl) < 0) {
                 free(gctrl); free(hctrl); return -EFAULT;
             }
-            ssize_t hl = cmsg_g2h(c->m, gctrl, cl, hctrl, hcap);
+            ssize_t hl = cmsg_g2h(c->m, gctrl, cl, hctrl, hcap, h->msg_name != NULL);
             free(gctrl);
             if (hl < 0) { free(hctrl); return hl == -2 ? -EBADF : -EINVAL; }
             mi->ctrl = hctrl;

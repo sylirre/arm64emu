@@ -583,7 +583,18 @@ race test over both.
 The other cost is one descriptor held across the syscall, which is why `openat`
 hands its result back down to the lowest free number afterwards (`fd_relower`):
 the guest's fd numbers *are* the host's, and `open(2)` promises the lowest free
-one.
+one. The same number can also be one the call names: a guest that closes a
+descriptor and then names it beside a pinned name found our directory there.
+`renameat`, `renameat2` and `linkat` pin their names one after the other, so
+the second name's dirfd, just closed, was the first one's pin — and the call
+renamed or linked between that directory's entries where the kernel answers
+`EBADF`. A dirfd of those three that is not open is taken as -1, which the
+resolver and the kernel answer as they answer the closed number
+(`dirfd_of_two`). A datagram's pathname address is pinned after its control
+data is read, so an `SCM_RIGHTS` number that is not open goes to the host as
+-1 in a message with a destination (`cmsg_g2h`): the host sent our directory
+in its place. `tests/arm64emu/chroot/c/closednum.c` asks both, as does the
+native tier's suite (M26), whose pins do the same.
 
 ### Resolving optimistically
 
