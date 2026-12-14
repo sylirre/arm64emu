@@ -13,11 +13,31 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
+/* A mapping of fd that does not start at the program break. qemu-user, the
+ * suite's oracle, names whatever mapping starts at the guest's initial break
+ * "[heap]" (open_self_maps_4: start == info->brk), a file's as well, where
+ * the kernel names a file mapping by its path wherever it lies
+ * (show_map_vma). Under qemu 10 a dynamic (PIE) guest's break never grows --
+ * the hole after the executable is too short -- so that address stays free,
+ * and in about one run in ten a mapping below landed on it: the oracle then
+ * said named=0 and escaped=0. The first mapping is held while a second is
+ * made, so the second cannot take the same address. Elsewhere the remap is
+ * not expected to run, and changes nothing that is printed if it does. */
+static void *map_off_brk(size_t len, int prot, int flags, int fd) {
+    void *p = mmap(NULL, len, prot, flags, fd, 0);
+    if (p != MAP_FAILED && p == sbrk(0)) {
+        void *q = mmap(NULL, len, prot, flags, fd, 0);
+        munmap(p, len);
+        p = q;
+    }
+    return p;
+}
+
 static void check(const char *label, const char *path) {
     int fd = open(path, O_RDONLY);
     struct stat st;
     fstat(fd, &st);
-    char *p = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    char *p = map_off_brk(4096, PROT_READ, MAP_PRIVATE, fd);
     close(fd);
     char key[32];
     snprintf(key, sizeof key, "%lx-", (unsigned long)p);
@@ -57,7 +77,7 @@ int main(void) {
     fputs("z", f);
     fclose(f);
     int fd = open(nl, O_RDONLY);
-    char *np = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    char *np = map_off_brk(4096, PROT_READ, MAP_PRIVATE, fd);
     close(fd);
     FILE *mf = fopen("/proc/self/maps", "r");
     static char line[16384];

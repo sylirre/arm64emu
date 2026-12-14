@@ -33,6 +33,20 @@
 #define F_SEAL_FUTURE_WRITE 0x0010
 #endif
 
+/* A mapping of fd that does not start at the program break: qemu-user, the
+ * oracle, names whatever mapping starts at the guest's initial break "[heap]",
+ * a memfd's as well, and under qemu 10 a dynamic guest's mapping can land
+ * there (see mapname.c). The first is held while a second is made. */
+static void *map_off_brk(size_t len, int prot, int flags, int fd) {
+    void *p = mmap(NULL, len, prot, flags, fd, 0);
+    if (p != MAP_FAILED && p == sbrk(0)) {
+        void *q = mmap(NULL, len, prot, flags, fd, 0);
+        munmap(p, len);
+        p = q;
+    }
+    return p;
+}
+
 static int mfd(const char *name, unsigned flags) {
     return (int)syscall(279 /* memfd_create */, name, flags);
 }
@@ -152,7 +166,7 @@ int main(int argc, char **argv) {
     ssize_t ln = readlink(link, tgt, sizeof tgt - 1);
     printf("fdlink=%s\n", ln > 0 ? tgt : "?");
     /* and the mapping shows as memfd in maps */
-    void *m0 = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    void *m0 = map_off_brk(4096, PROT_READ, MAP_SHARED, fd);
     (void)m0;
     int found = 0;
     char perms[8] = "?";
