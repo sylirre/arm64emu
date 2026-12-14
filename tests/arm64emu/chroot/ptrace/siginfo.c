@@ -54,6 +54,15 @@ static pid_t child(void) {
         memset(&sa, 0, sizeof sa);
         sa.sa_sigaction = on_sig;
         sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        /* Each handler holds both signals off, so a signal the tracer sends
+         * right after reading a report waits for the handler to return. One
+         * that stopped the child inside a SIGUSR1 handler would be resumed
+         * with a SIGUSR1 blocked there, which ptrace_signal requeues: a
+         * second signal-delivery stop after the handler, that nobody here
+         * waits for -- the tracer, in its read of the report, hung (a
+         * kernel's too, the child under load only a little late). */
+        sigaddset(&sa.sa_mask, SIGUSR1);
+        sigaddset(&sa.sa_mask, SIGUSR2);
         sigaction(SIGUSR1, &sa, NULL);
         sigaction(SIGUSR2, &sa, NULL);
         for (;;) nap(5);
