@@ -1332,8 +1332,11 @@ static int l2s_first_link(const char *src, const char *dst, const char *ddir,
 
 int l2s_link(const char *src, const char *dst) {
     struct l2s_stat st;
-    if (l2s_lstat(dst, &st) == 0)
-        return -EEXIST; /* link(2): dst must not exist */
+    if (l2s_lstat(dst, &st) == 0) {
+        /* link(2): dst must not exist -- once src, looked up first, does. */
+        long e = l2s_lstat(src, &st);
+        return e < 0 ? (int)e : -EEXIST;
+    }
 
     char data[L2S_PATH_MAX], sdir[L2S_PATH_MAX], ddir[L2S_PATH_MAX];
     unsigned long count = 0;
