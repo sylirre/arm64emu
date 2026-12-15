@@ -478,9 +478,16 @@ int cng_shebang(char *hdr, long n, char *interp, char *arg, int *hasarg);
 /* Resolve (dirfd, path) to a HOST path: absolute names and AT_FDCWD through the
  * rootfs, a real dirfd through the guest path it names — so a relative name is
  * contained exactly as an absolute one is. `deref` follows the final component's
- * own symlink. Returns 0/-1. */
+ * own symlink. Returns 0, or negative: -ELOOP for a name that runs into a
+ * loop, -1 otherwise. */
 int cng_resolve_at(long dirfd, const char *path, int deref, char *out,
                    size_t sz);
+
+/* The same for a name to be made, against the cwd: the directory it is in is
+ * resolved, and it stands in `out` as the kernel is to judge it, unfollowed,
+ * with the slash the guest put after it, or as "." where it is no name at all
+ * (cng_path_last; dispatch.c has the story). Returns 0 or negative. */
+int cng_resolve_parent(const char *path, char *out, size_t sz);
 
 /* The fd behind a host path that names one of this process's own descriptors
  * ("/proc/self/fd/<n>" and its thread-self / own-pid spellings), else -1. */

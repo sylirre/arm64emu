@@ -144,6 +144,26 @@ int cng_path_canon(const char *abs, char *out, size_t outsz);
  * the host path the kernel is finally handed. */
 int cng_path_wants_dir(const char *path);
 
+/* What the last component of a name is to a call that makes, removes or
+ * renames it. Such a call looks up the directory the component is in and not
+ * the component (fs/namei.c, filename_parentat): a name, which is not followed
+ * even with a slash after it, or none at all -- ".", "..", the root -- which
+ * every one of them refuses, each with an errno of its own, whatever the
+ * directory holds. Canonicalized, "d/." is d and "link/" what the link leads
+ * to, and the call is made on those.
+ *
+ * Returns the kind. *len is how much of `path` is left to resolve: the name
+ * without its slashes, the spelling of the directory a "." or ".." is in (0
+ * where that is the directory the name is relative to), or the root's. */
+enum {
+    CNG_LAST_NAME,   /* a name */
+    CNG_LAST_SLASH,  /* a name with a slash after it */
+    CNG_LAST_DOT,    /* "."; the kinds from here on are no names */
+    CNG_LAST_DOTDOT, /* ".." */
+    CNG_LAST_ROOT,   /* "/", "//" */
+};
+int cng_path_last(const char *path, size_t *len);
+
 /* Resolve a guest path (absolute or relative to fs->cwd) to a canonical guest
  * absolute path (no host rootfs applied). Returns 0/-1. */
 int cng_fs_abscanon(const struct cng_fs *fs, const char *path, char *out,

@@ -779,6 +779,25 @@ int cng_path_wants_dir(const char *path) {
     return want;
 }
 
+int cng_path_last(const char *path, size_t *len) {
+    size_t n = strlen(path), e = n;
+    while (e && path[e - 1] == '/')
+        e--;
+    size_t b = e;
+    while (b && path[b - 1] != '/')
+        b--;
+    if (n && !e) {
+        *len = 1;
+        return CNG_LAST_ROOT;
+    }
+    if (path[b] == '.' && (e - b == 1 || (e - b == 2 && path[b + 1] == '.'))) {
+        *len = b;
+        return e - b == 1 ? CNG_LAST_DOT : CNG_LAST_DOTDOT;
+    }
+    *len = e;
+    return e < n ? CNG_LAST_SLASH : CNG_LAST_NAME;
+}
+
 static int abscanon_1(const struct cng_fs *fs, const char *path, char *out,
                       size_t outsz) {
     /* Every copy here is checked, because a cut path is a different path — the

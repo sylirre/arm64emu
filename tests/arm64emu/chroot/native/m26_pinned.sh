@@ -149,24 +149,38 @@ openat2=ok" "$out"
     # "nodir/b") was ENOENT for its EBADF, and so was AT_EMPTY_PATH's source
     # on a 6.10+ kernel (m5b's link_closedfd_nodir). c/nameorder.c crosses
     # every way for the one to fail with every way for the other; with -l too,
-    # whose rename looks at both names first.
-    for _ct in closednum nameorder; do
+    # whose rename looks at both names first. The names the dispatcher refuses
+    # itself had no turn at all: an overlong, empty or NULL second name was
+    # answered for before the flags and the first one (fixtures/nullname.c has
+    # the NULL ones, of which qemu-user cannot be asked).
+    #
+    # And a name to be made, removed or renamed is not one to be followed or
+    # folded: rename("d/.", "x") moved d for the kernel's EBUSY, rmdir("link/")
+    # removed the directory behind the link, mkdir("nope/.") made nope
+    # (c/dotlast.c, c/lastname.c: the tree is looked at too).
+    for _ct in closednum nameorder nullname dotlast lastname; do
+        _cs=tests/arm64emu/chroot/c/$_ct.c
         case $_ct in
         closednum) _cd="a number just closed stays closed beside a name the pin holds" ;;
         nameorder) _cd="the first of two names has its refusal before the second" ;;
+        nullname)
+            _cd="a NULL one of two names has its EFAULT in its turn"
+            _cs=tests/arm64emu/chroot/fixtures/$_ct.c ;;
+        dotlast) _cd="a name ending in . or .. is no name to make, remove or rename" ;;
+        lastname) _cd="a name to make, remove or rename is judged as it is written" ;;
         esac
-        if ! guest_cc "$M26D/$_ct" "tests/arm64emu/chroot/c/$_ct.c"; then
-            skip "m26 c/$_ct: could not build tests/arm64emu/chroot/c/$_ct.c"
+        if ! guest_cc "$M26D/$_ct" "$_cs"; then
+            skip "m26 $_ct: could not build $_cs"
             continue
         fi
         cn_k=""
         if [ -n "$ARM64EMU_NATIVE_EMU" ]; then
             cn_k=$(emu "$M26D/$_ct" 2>/dev/null)
-        elif have cc && cc -O1 -o "$M26D/cn_host" "tests/arm64emu/chroot/c/$_ct.c" 2>/dev/null; then
+        elif have cc && cc -O1 -o "$M26D/cn_host" "$_cs" 2>/dev/null; then
             cn_k=$(kref "$M26D/cn_host" 2>/dev/null)
         fi
         if [ -z "$cn_k" ]; then
-            skip "m26 c/$_ct: no host compiler for the oracle"
+            skip "m26 $_ct: no host compiler for the oracle"
             continue
         fi
         for _pf in fast walk whole l2s; do

@@ -465,6 +465,21 @@ static long pin_errno(long nr, const long *a, long err) {
     return r == want ? err : r;
 }
 
+/* The errno of a name the dispatcher refuses itself, before the call has got
+ * anywhere: one that cannot be read, an empty one, one of the l2s machinery's,
+ * a ".." through what is no directory. The kernel's order is the same there,
+ * so it is asked the same way; one that has no such call has no say. */
+static long name_errno(long nr, const long *a, long err) {
+    if (nr < 0 || nr >= CNG_NR_MAX || cng_blocked[nr])
+        return err;
+    long b[6];
+    memcpy(b, a, sizeof b);
+    if (nr == __NR_linkat && cng_fake_root())
+        b[4] &= ~(long)CNG_AT_EMPTY_PATH; /* its capability is faked */
+    long r = pin_errno(nr, b, err);
+    return r == -ENOSYS ? err : r;
+}
+
 /* Did the first name of a two-name call (rename, link) pass, by the kernel's
  * answer `r` to the call made with "/" for the second? That is a name nothing
  * can be renamed or linked to, and it is refused only once the first has had
@@ -1245,6 +1260,7 @@ static int host_dir_guest(const char *hdir, char *gdir, size_t sz);
  * looping link itself, and the re-issue pins its last component with NOFOLLOW,
  * so a following stat described that symlink instead of failing. */
 #define XLATE_LOOP ((const char *)24)
+#define XLATE_AT_LOOP (-4) /* xlate_at's spelling of the same verdict */
 
 /* The refusals a translation can come back as, and the errno each earns.
  * Every caller asks these of what xlate() handed it before using it as a path. */
@@ -1576,6 +1592,14 @@ static int resolve_fast(const char *path, int deref_final, char *out,
     return 1;
 }
 
+/* More links on the way than a walk follows: ELOOP, and the verdict of a
+ * cng_dotdot_verdict walk with it. */
+static int walk_loop(struct cng_res_limit *lim) {
+    if (lim && lim->check_dotdot)
+        lim->dotdot_err = -ELOOP;
+    return -ELOOP;
+}
+
 /* Resolve a guest path to a host path, following symlinks *within the guest*:
  * an absolute symlink target is re-rooted into the rootfs rather than resolved
  * against the host root (which is what breaks Alpine's busybox symlinks).
@@ -1791,7 +1815,7 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
                             return -EACCES;
                         if (!last) {
                             if (++nlinks > 40)
-                                return -ELOOP;
+                                return walk_loop(lim);
                             if (splice_rest(rest, sizeof rest, gdir, p) < 0)
                                 return -ENAMETOOLONG;
                             p = rest;
@@ -1812,7 +1836,7 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
              * is a symlink expansion in everything but name. (A scoped lookup
              * never arrives here — the refusal above covers every magic link.) */
             if (++nlinks > 40)
-                return -ELOOP;
+                return walk_loop(lim);
             if (splice_rest(rest, sizeof rest, canon, p) < 0)
                 return -ENAMETOOLONG;
             p = rest;
@@ -1862,7 +1886,7 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
                 cng_strlcpy(link, dg, sizeof link);
         }
         if (++nlinks > 40)
-            return -ELOOP;
+            return walk_loop(lim);
         canon_pop(canon); /* the link itself is replaced by its target */
         if (link[0] == '/') {
             /* An absolute target is re-rooted — except one naming an l2s data
@@ -2200,11 +2224,10 @@ static int xlate_at_lim(int dfd, const char *path, char *out, size_t sz,
      * resolve it against the dirfd with no rootfs in the way, which is what
      * the walk above exists to prevent. Neither may one the walk refused for
      * leading through a directory the guest has no name for (an fd link to
-     * one, on the way). Every other failure (ELOOP) is one the kernel
-     * reproduces for itself on the guest's own name. */
+     * one, on the way), nor one it found looping. */
     if (r == -ENAMETOOLONG)
         return XLATE_AT_LONG;
-    return r == -EACCES ? XLATE_AT_OUTSIDE : -1;
+    return r == -EACCES ? XLATE_AT_OUTSIDE : r == -ELOOP ? XLATE_AT_LOOP : -1;
 }
 
 static int xlate_at(int dfd, const char *path, char *out, size_t sz, int deref) {
@@ -2325,7 +2348,9 @@ static int at_needs_xlate(int dfd, const char *path, int deref) {
  * (through the rootfs, re-rooting guest symlinks — except the /proc magic
  * links, which cng_resolve keeps in the host namespace), and real dirfds (via
  * xlate_at, so a relative name is contained the same way an absolute one is).
- * `deref` follows the final component's symlink. Returns 0/-1. */
+ * `deref` follows the final component's symlink. Returns 0/-1, or -ELOOP for a
+ * name that runs into a loop: not one to spell out for the kernel to refuse,
+ * since what it spells is the looping link, which can be linked (XLATE_LOOP). */
 int cng_resolve_at(long dirfd, const char *path, int deref, char *out,
                    size_t sz) {
     int dfd = (int)dirfd; /* int arg: the x-register's top half may be dirty */
@@ -2335,6 +2360,8 @@ int cng_resolve_at(long dirfd, const char *path, int deref, char *out,
         long r = resolve_1(path, deref, out, sz, 0, 1);
         if (r == 0)
             return 0;
+        if (r == -ELOOP)
+            return -ELOOP;
         if (r == -EACCES)
             return -1; /* through a directory the guest has no name for */
         return cng_fs_translate(cng_g_fs, path, out, sz) == 0 ? 0 : -1;
@@ -2347,7 +2374,8 @@ int cng_resolve_at(long dirfd, const char *path, int deref, char *out,
      * the grounds that a /proc dirfd wants the host namespace — which the walk
      * now reaches through the zone's own guest spelling — and that join was
      * the host path of a name the guest had never been allowed to spell. */
-    return xlate_at(dfd, path, out, sz, deref) == 0 ? 0 : -1;
+    int r = xlate_at(dfd, path, out, sz, deref);
+    return r == 0 ? 0 : r == XLATE_AT_LOOP ? -ELOOP : -1;
 }
 
 /* Is guest path `x` at or below the directory `base`? Both canonical, `base`
@@ -2448,6 +2476,14 @@ static long dirfd_verdict(long dirfd, const char *gp) {
     return (*(unsigned *)(st + STAT_MODE_OFF) & CNG_S_IFMT) == CNG_S_IFDIR
                ? 0
                : -ENOTDIR;
+}
+
+/* The errno of a name cng_resolve_at answered `r` for: the dirfd's own refusal
+ * where it has one, the kernel's before anything the name says, and otherwise
+ * the name's. */
+static long unresolved(int r, long dirfd, const char *gp) {
+    long e = dirfd_verdict(dirfd, gp);
+    return e ? e : r == -ELOOP ? -ELOOP : -ENOENT;
 }
 
 /* A scoped openat2 that has to be walked, against a dirfd cng_scope_needs_walk
@@ -2598,6 +2634,15 @@ static int link_src_ro(long fd, const char *srch, int by_fd, int followed) {
 static int link_src_l2s(const char *srch) {
     char st[STAT_BUF_SIZE];
     return cng_g_l2s && cng_l2s_stat(srch, st) == 1;
+}
+
+/* What the kernel says of the directory a name is in, before it goes on to
+ * the name: 0 for one that is there. */
+static long entry_dir_verdict(long dirfd, const char *host) {
+    struct cng_pin p;
+    long e = cng_pin_at((int)dirfd, host, &p);
+    cng_unpin(&p);
+    return e;
 }
 
 /* What the kernel's filename_create says of a link's new name before the
@@ -2852,6 +2897,8 @@ static const char *xlate_lim(long dirfd, const char *gp, char *buf,
          * "1/status")` the same way it does to "/proc/1/status".) */
         if (r == XLATE_AT_OUTSIDE)
             return XLATE_OUTSIDE;
+        if (r == XLATE_AT_LOOP)
+            return XLATE_LOOP;
     }
     /* A plain name against a dirfd already inside the guest view: the kernel
      * resolves it there, which is the containment. */
@@ -2861,6 +2908,99 @@ static const char *xlate_lim(long dirfd, const char *gp, char *buf,
 static const char *xlate(long dirfd, const char *gp, char *buf, size_t bufsz,
                          int deref_final) {
     return xlate_lim(dirfd, gp, buf, bufsz, deref_final, 0);
+}
+
+/* ---- a name to be made, removed or renamed --------------------------------
+ *
+ * The calls that make, remove or rename a name (mkdir, mknod, symlink, a
+ * link's new name, unlink and rmdir, both ends of a rename, an O_CREAT open, a
+ * bind) look up the directory it is in and not the name (cng_path_last). The
+ * walk is for names to be reached: it folds a final "." or ".." into the
+ * directory it stands for, and follows a final link with a slash after it. The
+ * host was then asked for another thing than the guest had: rmdir("d/.")
+ * removed d, rename("d/.", x) and rename("link/", x) moved the directory, and
+ * mkdir("nope/.") made nope.
+ *
+ * So the name goes to the host as it stands: in the directory the walk finds,
+ * a name with the slash the guest put after it, unfollowed, and no name as
+ * ".". Each verdict is then the kernel's, in its own order. ".." and the root
+ * go as "." because no ".." of a guest's ever reaches the kernel, and the
+ * host's root is not the guest's; the three are refused alike, but for rmdir,
+ * whose caller tells them apart. */
+
+/* The end of such a name, put after the directory or the name in `host`. */
+static int last_put(char *host, size_t sz, int last) {
+    size_t n = strlen(host);
+    if (n + 3 > sz)
+        return -1;
+    if (n && host[n - 1] != '/')
+        host[n++] = '/';
+    if (last != CNG_LAST_SLASH)
+        host[n++] = '.';
+    host[n] = '\0';
+    return 0;
+}
+
+/* xlate() for such a name; its kind in *last. `lim` as xlate_lim's. Its own
+ * frame: one more path on the stack, for the length of the walk alone. */
+__attribute__((noinline)) static const char *
+xlate_parent(long dirfd, const char *gp, char *buf, size_t bufsz, int *last,
+             struct cng_res_limit *lim) {
+    size_t n = 0;
+    *last = gp ? cng_path_last(gp, &n) : CNG_LAST_NAME;
+    if (*last == CNG_LAST_NAME)
+        return xlate_lim(dirfd, gp, buf, bufsz, 0, lim);
+    /* A scope has a say in a "..", which at its top leaves it. */
+    if (lim && *last == CNG_LAST_DOTDOT) {
+        const char *p = xlate_lim(dirfd, gp, buf, bufsz, 1, lim);
+        if (lim->err || xlate_bad(p))
+            return p;
+    }
+    /* In the directory the call starts in: nothing to look up. */
+    if (!n && !lim)
+        return ".";
+    char head[CNG_PATH_MAX];
+    if (n >= sizeof head)
+        return XLATE_TOOLONG;
+    memcpy(head, gp, n);
+    cng_strlcpy(head + n, n ? "" : ".", sizeof head - n);
+    const char *p =
+        xlate_lim(dirfd, head, buf, bufsz, *last != CNG_LAST_SLASH, lim);
+    if (xlate_bad(p) || (lim && lim->err))
+        return p;
+    if (p != buf && cng_strlcpy(buf, p, bufsz) >= bufsz)
+        return XLATE_TOOLONG;
+    return last_put(buf, bufsz, *last) == 0 ? buf : XLATE_TOOLONG;
+}
+
+/* cng_resolve_at() for such a name: always a host path. */
+__attribute__((noinline)) static int resolve_parent_at(long dirfd,
+                                                       const char *path,
+                                                       char *out, size_t sz,
+                                                       int *last) {
+    size_t n = 0;
+    *last = path ? cng_path_last(path, &n) : CNG_LAST_NAME;
+    if (*last == CNG_LAST_NAME)
+        return cng_resolve_at(dirfd, path, 0, out, sz);
+    char head[CNG_PATH_MAX];
+    if (n >= sizeof head)
+        return -1;
+    memcpy(head, path, n);
+    cng_strlcpy(head + n, n ? "" : ".", sizeof head - n);
+    int r = cng_resolve_at(dirfd, head, *last != CNG_LAST_SLASH, out, sz);
+    return r ? r : last_put(out, sz, *last);
+}
+
+/* The name without the slash after it. */
+static void host_unslash(char *host) {
+    size_t n = strlen(host);
+    if (n > 1 && host[n - 1] == '/')
+        host[n - 1] = '\0';
+}
+
+int cng_resolve_parent(const char *path, char *out, size_t sz) {
+    int last;
+    return resolve_parent_at(CNG_AT_FDCWD, path, out, sz, &last);
 }
 
 /* /proc/<pid>/{exe,cwd,root} -> guest-visible link target. Our own process
@@ -3483,14 +3623,16 @@ static void path_args_of(long nr, long a0, long a1, long a2, long a3,
     }
 }
 
-/* Is there a ".." component in this path at all? A string test, so the walk
- * below is paid for only by the paths that have one — which is very few. */
-static int has_dotdot(const char *p) {
+/* How much of this path its last ".." component ends, 0 where it has none. A
+ * string test, so the walk below is paid for only by the paths that have one —
+ * which is very few. */
+static size_t dotdot_end(const char *p) {
+    size_t n = 0;
     for (const char *q = p; *q; q++)
         if (q[0] == '.' && q[1] == '.' && (q == p || q[-1] == '/') &&
             (q[2] == '/' || q[2] == '\0'))
-            return 1;
-    return 0;
+            n = (size_t)(q - p) + 2;
+    return n;
 }
 
 /* ".." is walked THROUGH the directory it leaves, and the kernel requires that
@@ -3509,12 +3651,15 @@ static int has_dotdot(const char *p) {
  * a thousand walks of a thousand components each, for one syscall.
  *
  * A second walk, though. The verdict cannot ride out of cng_resolve_lim on its
- * return value, because that value is advisory — xlate falls back to the
- * lexical translation for a walk that fails, on the grounds that the kernel
+ * return value, because that value is advisory — cng_resolve_at falls back to
+ * the lexical translation for a walk that fails, on the grounds that the kernel
  * re-derives an ELOOP or an ENAMETOOLONG for itself on the guest's own name,
  * which it cannot do for this one: the name it is handed no longer has the ".."
  * in it. So the check runs as its own pass, once, on the copy of the guest's
- * own spelling, and every path-bearing syscall gets it from one place.
+ * own spelling, and every path-bearing syscall gets it from one place. It goes
+ * as far as the last ".." and no further, so a walk that meets a loop has met
+ * it on the way to one, and that is a verdict too: "loop/../f" is ELOOP, and
+ * the collapse made it f.
  *
  * What it deliberately does not do is stop the collapse. The host path handed
  * over still has no ".." in it, so a race that turned the component into a
@@ -3525,21 +3670,21 @@ static int has_dotdot(const char *p) {
  * the dispatcher's argument table: cng_emulate_execve goes straight to the
  * emulation, and it asks this for itself. */
 long cng_dotdot_verdict(long dirfd, const char *path) {
-    if (!path || !has_dotdot(path))
+    size_t n = path ? dotdot_end(path) : 0;
+    char head[CNG_PATH_MAX];
+    if (!n || n >= sizeof head)
         return 0;
+    memcpy(head, path, n);
+    head[n] = '\0';
     struct cng_res_limit lim;
     memset(&lim, 0, sizeof lim);
     lim.check_dotdot = 1;
     char out[CNG_PATH_MAX];
     int dfd = (int)dirfd;
-    /* deref_final=0: every ".." here is preceded by a component the walk treats
-     * as non-final and therefore expands anyway, so nothing is gained by
-     * following the last one — and a dangling final link is not this check's
-     * business. */
     if (path[0] == '/' || dfd == CNG_AT_FDCWD)
-        cng_resolve_lim(path, 0, out, sizeof out, &lim);
+        cng_resolve_lim(head, 0, out, sizeof out, &lim);
     else if (dfd >= 0)
-        xlate_at_lim(dfd, path, out, sizeof out, 0, &lim);
+        xlate_at_lim(dfd, head, out, sizeof out, 0, &lim);
     /* Only the ".." verdict is acted on. Every other way the walk can fail is
      * one the ordinary translation already absorbs or the kernel reproduces. */
     return lim.dotdot_err;
@@ -4880,16 +5025,23 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * So take the copy here, in one act, and put it back where the guest's
      * pointer was: pa.p1/p2 and the argument slot itself now name bytes only we
      * can reach, and nothing downstream needs to know. -E2BIG from the copy is
-     * a path with no terminator inside PATH_MAX, which is -ENAMETOOLONG. */
+     * a path with no terminator inside PATH_MAX, which is -ENAMETOOLONG.
+     *
+     * A refusal here, and in the checks of a name below, is given in the
+     * kernel's order: after the call's flags (name_errno), and for the second
+     * of two names after the first has been looked up, which only the call's
+     * own case can ask. So the second's is owed (`e2`), and the name goes no
+     * further than this. */
     char pb1[CNG_PATH_MAX], pb2[CNG_PATH_MAX];
+    long e1 = 0, e2 = 0;
     if (pa.p1 || pa.p2) {
         long *arg[6] = {&a0, &a1, &a2, &a3, &a4, &a5};
         long n1 = pa.p1 ? cng_user_strcopyin(pb1, pa.p1, CNG_PATH_MAX) : 0;
         long n2 = pa.p2 ? cng_user_strcopyin(pb2, pa.p2, CNG_PATH_MAX) : 0;
-        if (n1 < 0 || n2 < 0) {
-            long e = n1 < 0 ? n1 : n2;
-            return e == -E2BIG ? -ENAMETOOLONG : e;
-        }
+        if (n1 < 0)
+            e1 = n1 == -E2BIG ? -ENAMETOOLONG : n1;
+        if (n2 < 0)
+            e2 = n2 == -E2BIG ? -ENAMETOOLONG : n2;
         if (pa.p1) {
             pa.p1 = pb1;
             *arg[pa.i1] = (long)pb1;
@@ -4907,9 +5059,16 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * `[ -x "" ]` came back true: that is how every dpkg maintainer script
      * generated by dh_installmenu (`[ -x "$(command -v update-menus)" ]`) went
      * on to run a program that is not installed, and exited 127. */
-    if ((pa.p1 && !pa.p1[0] && !empty_path_ok(nr, a0, a2, a3, a4)) ||
-        (pa.p2 && !pa.p2[0]))
-        return -ENOENT;
+    if (!e1 && pa.p1 && !pa.p1[0] && !empty_path_ok(nr, a0, a2, a3, a4))
+        e1 = -ENOENT;
+    if (!e2 && pa.p2 && !pa.p2[0])
+        e2 = -ENOENT;
+    if (e1) {
+        long a[6] = {a0, a1, a2, a3, a4, a5};
+        return name_errno(nr, a, e1);
+    }
+    if (e2)
+        pa.p2 = 0;
 
     /* A held number (held.h) as the directory of a relative name, or the
      * subject of an empty one, is a descriptor the guest does not have: the
@@ -4960,29 +5119,34 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * Checked on the guest's own path argument, before any resolution, so the
      * resolver's internal symlink-target expansion is unaffected. */
     if (cng_g_l2s) {
-        if ((pa.p1 && cng_l2s_deny(pa.d1, pa.p1)) ||
-            (pa.p2 && cng_l2s_deny(pa.d2, pa.p2))) {
-            if (cng_g_debug)
-                cng_dprintf(2, "[cng] l2s deny nr=%ld (%s)\n", nr,
-                            pa.p1 ? pa.p1 : "");
-            return -ENOENT;
-        }
+        if (pa.p1 && cng_l2s_deny(pa.d1, pa.p1))
+            e1 = -ENOENT;
+        else if (pa.p2 && cng_l2s_deny(pa.d2, pa.p2))
+            e2 = -ENOENT;
+        if (cng_g_debug && (e1 || (e2 && pa.p2)))
+            cng_dprintf(2, "[cng] l2s deny nr=%ld (%s)\n", nr,
+                        e1 ? pa.p1 : pa.p2);
+        if (e2)
+            pa.p2 = 0;
     }
 
     /* ...and every ".." in them goes through a directory that has to be one.
      * After the l2s refusal above, which has to stay absolute: a name the store
      * hides must look like nothing at all, not like something with a file in
      * front of it. */
-    if (pa.p1 || pa.p2) {
-        long e = pa.p1 ? cng_dotdot_verdict(pa.d1, pa.p1) : 0;
-        if (!e && pa.p2)
-            e = cng_dotdot_verdict(pa.d2, pa.p2);
-        if (e) {
-            if (cng_g_debug)
-                cng_dprintf(2, "[cng] nr=%ld \"..\" through a non-directory "
-                               "-> errno=%ld\n", nr, -e);
-            return e;
-        }
+    if (!e1 && pa.p1)
+        e1 = cng_dotdot_verdict(pa.d1, pa.p1);
+    if (!e1 && pa.p2) {
+        e2 = cng_dotdot_verdict(pa.d2, pa.p2);
+        if (e2)
+            pa.p2 = 0;
+    }
+    if (e1) {
+        if (cng_g_debug)
+            cng_dprintf(2, "[cng] nr=%ld no name to go by -> errno=%ld\n", nr,
+                        -e1);
+        long a[6] = {a0, a1, a2, a3, a4, a5};
+        return name_errno(nr, a, e1);
     }
 
     /* The designed-ENOSYS set. The base filter answers these with RET_ERRNO,
@@ -5093,6 +5257,17 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
          * the guest believes that name IS the file.) */
         int deref = !(nr == __NR_mkdirat || nr == __NR_mknodat) &&
                     !(is_open && (oflags & CNG_O_NOFOLLOW));
+        /* A name to be made is looked up as one (xlate_parent), and an open
+         * that makes it follows it like any other: except under O_EXCL, where
+         * the name has to be new and a link there is EEXIST wherever it leads.
+         * Followed, a dangling one had its target made, which is what O_EXCL
+         * is there to refuse. (O_PATH drops an openat's O_CREAT, and an
+         * openat2's with it is refused, as O_TMPFILE's is.) */
+        int creat = is_open && (oflags & CNG_O_CREAT) && !(oflags & CNG_O_PATH) &&
+                    !(oflags & CNG___O_TMPFILE);
+        int makes = creat || nr == __NR_mkdirat || nr == __NR_mknodat;
+        if (creat && (oflags & CNG_O_EXCL))
+            deref = 0;
         /* ...except this one, whose flag runs the other way: it does NOT follow
          * a final symlink unless AT_SYMLINK_FOLLOW is given, where every other
          * *at() call follows unless told not to. Taken as a follower, it
@@ -5160,9 +5335,15 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             lim.no_magiclinks = (resolve & CNG_RESOLVE_NO_MAGICLINKS) != 0;
             lim.no_xdev = (resolve & CNG_RESOLVE_NO_XDEV) != 0;
         }
+        struct cng_res_limit *limp =
+            (resolve && nr == __NR_openat2) ? &lim : 0;
+        size_t ln;
+        int last = makes && a1 ? cng_path_last((const char *)a1, &ln)
+                               : CNG_LAST_NAME;
         const char *p =
-            xlate_lim(a0, (const char *)a1, b1, sizeof b1, deref,
-                      (resolve && nr == __NR_openat2) ? &lim : 0);
+            last == CNG_LAST_NAME
+                ? xlate_lim(a0, (const char *)a1, b1, sizeof b1, deref, limp)
+                : xlate_parent(a0, (const char *)a1, b1, sizeof b1, &last, limp);
         if (lim.err)
             return lim.err;
         if (xlate_bad(p))
@@ -5170,8 +5351,10 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         /* :ro bind — mkdirat/mknodat always create; an open only offends with
          * write intent (non-RDONLY, or O_CREAT/O_TRUNC). name_to_handle_at also
          * lands here and never writes, so its a2 (a handle pointer) is never
-         * read as flags. */
-        if (ro_denied(p) || ro_denied_l2s(rkd, rkp)) {
+         * read as flags. No name, and an open's with a slash after it, are
+         * refused before the mount is asked about, by the kernel. */
+        if ((last == CNG_LAST_NAME || (last == CNG_LAST_SLASH && !creat)) &&
+            (ro_denied(p) || ro_denied_l2s(rkd, rkp))) {
             if (nr == __NR_mkdirat || nr == __NR_mknodat)
                 return -EROFS;
             if (is_open && ((oflags & 3) != CNG_O_RDONLY ||
@@ -5393,16 +5576,27 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     case __NR_unlinkat: {
         char data[CNG_PATH_MAX];
         unsigned long cnt;
-        int dec = 0;
-        if (cng_g_l2s && !((int)a2 & CNG_AT_REMOVEDIR)) {
+        int dec = 0, last;
+        const char *p =
+            xlate_parent(a0, (const char *)a1, b1, sizeof b1, &last, 0);
+        if (xlate_bad(p))
+            return xlate_errno(p);
+        if (last >= CNG_LAST_DOT) {
+            /* EISDIR from an unlink, EINVAL from an rmdir of "." -- which is
+             * what the host was handed for all three. */
+            long r = reissue(a0, (long)p, a2, a3, a4, a5, __NR_unlinkat);
+            return r != -EINVAL || (int)a2 != CNG_AT_REMOVEDIR ? r
+                   : last == CNG_LAST_DOTDOT                   ? -ENOTEMPTY
+                   : last == CNG_LAST_ROOT                     ? -EBUSY
+                                                               : r;
+        }
+        /* (A name of a group with a slash after it is ENOTDIR.) */
+        if (cng_g_l2s && last == CNG_LAST_NAME && !((int)a2 & CNG_AT_REMOVEDIR)) {
             char hnf[CNG_PATH_MAX];
             if (cng_resolve_at(a0, (const char *)a1, 0, hnf, sizeof hnf) == 0 &&
                 l2s_resolve(hnf, data, sizeof data, &cnt) == 1)
                 dec = 1;
         }
-        const char *p = xlate(a0, (const char *)a1, b1, sizeof b1, 0);
-        if (xlate_bad(p))
-            return xlate_errno(p);
         if (ro_denied(p))
             return -EROFS;
         long r = reissue(a0, (long)p, a2, a3, a4, a5, __NR_unlinkat);
@@ -5711,10 +5905,12 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             }
             tgt = (long)b1;
         }
-        const char *lp = xlate(a1, (const char *)a2, b2, sizeof b2, 0);
+        int last;
+        const char *lp =
+            xlate_parent(a1, (const char *)a2, b2, sizeof b2, &last, 0);
         if (xlate_bad(lp))
             return xlate_errno(lp);
-        if (ro_denied(lp))
+        if (last < CNG_LAST_DOT && ro_denied(lp))
             return -EROFS;
         return reissue(tgt, a1, (long)lp, a3, a4, a5, __NR_symlinkat);
     }
@@ -5934,32 +6130,57 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * goes to the host for its own verdict. */
     case __NR_renameat:
     case __NR_renameat2: {
-        const char *op = xlate(a0, (const char *)a1, b1, sizeof b1, 0);
-        if (xlate_bad(op))
-            return xlate_errno(op);
-        const char *np = xlate(a2, (const char *)a3, b2, sizeof b2, 0);
-        if (xlate_bad(np)) {
+        int ol, nl = CNG_LAST_NAME;
+        const char *op =
+            xlate_parent(a0, (const char *)a1, b1, sizeof b1, &ol, 0);
+        if (xlate_bad(op)) {
+            long a[6] = {a0, a1, a2, a3, a4, a5};
+            return name_errno(nr, a, xlate_errno(op));
+        }
+        const char *np =
+            e2 ? 0 : xlate_parent(a2, (const char *)a3, b2, sizeof b2, &nl, 0);
+        if (e2 || xlate_bad(np)) {
             /* The old name has its verdict first (pin_errno_second). */
             long e = reissue(a0, (long)op, CNG_AT_FDCWD, (long)"/", a4, a5, nr);
-            return first_passed(nr, e) ? xlate_errno(np) : e;
+            return !first_passed(nr, e) ? e : e2 ? e2 : xlate_errno(np);
         }
-        /* A rename unlinks the old name and creates the new one, so either end
-         * under a :ro bind is EROFS. */
-        if (ro_denied(op) || ro_denied(np))
-            return -EROFS;
+        /* An end that is no name is the kernel's EBUSY (EEXIST for the new
+         * one under RENAME_NOREPLACE), before the mount is asked about. */
+        if (ol >= CNG_LAST_DOT || nl >= CNG_LAST_DOT)
+            return reissue(a0, (long)op, a2, (long)np, a4, a5, nr);
+        /* A rename unlinks the old name and creates the new one, so both ends
+         * under a :ro bind are EROFS. One of them alone is on another mount
+         * than the other, and that is EXDEV, which mv(1) copies after. Both
+         * come after the flags and the two directories, which are asked about
+         * as above. */
+        int ro1 = ro_denied(op), ro2 = ro_denied(np);
+        if (ro1 || ro2) {
+            long e = reissue(a0, (long)op, CNG_AT_FDCWD, (long)"/", a4, a5, nr);
+            if (!first_passed(nr, e))
+                return e;
+            e = entry_dir_verdict(a2, np);
+            return e ? e : ro1 && ro2 ? -EROFS : -EXDEV;
+        }
         unsigned rfl = nr == __NR_renameat2 ? (unsigned)a4 : 0;
         int exch = (rfl & CNG_RENAME_EXCHANGE) != 0;
         char data[CNG_PATH_MAX], absdata[CNG_PATH_MAX], dsth[CNG_PATH_MAX];
         char hnf[CNG_PATH_MAX], sdata[CNG_PATH_MAX];
         unsigned long cnt;
         int dec = 0, fix = 0, fix_back = 0;
-        /* (A NULL name is the kernel's to refuse, EFAULT.) */
-        if (cng_g_l2s && op && np && strcmp(op, np) != 0 &&
-            cng_resolve_at(a2, (const char *)a3, 0, dsth, sizeof dsth) == 0) {
+        /* (A NULL name is the kernel's to refuse, EFAULT. So is a slash after
+         * either name of a rename of a file, ENOTDIR, and a directory is
+         * nothing of a group's: only an exchange has a file opposite one.) */
+        int slash = ol == CNG_LAST_SLASH || nl == CNG_LAST_SLASH, k;
+        if (cng_g_l2s && op && np && strcmp(op, np) != 0 && (!slash || exch) &&
+            resolve_parent_at(a2, (const char *)a3, dsth, sizeof dsth, &k) == 0) {
+            host_unslash(dsth);
             int dst_l2s = l2s_resolve(dsth, data, sizeof data, &cnt) == 1;
-            int src_ok =
-                cng_resolve_at(a0, (const char *)a1, 0, hnf, sizeof hnf) == 0;
-            if (dst_l2s && src_ok && !(rfl & ~(unsigned)CNG_RENAME_EXCHANGE) &&
+            int src_ok = resolve_parent_at(a0, (const char *)a1, hnf, sizeof hnf,
+                                           &k) == 0;
+            if (src_ok)
+                host_unslash(hnf);
+            if (dst_l2s && src_ok && !slash &&
+                !(rfl & ~(unsigned)CNG_RENAME_EXCHANGE) &&
                 l2s_resolve(hnf, sdata, sizeof sdata, 0) == 1 &&
                 strcmp(sdata, data) == 0)
                 return 0;
@@ -6000,8 +6221,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * shared inode. Without -l the host's refusal reaches the guest unchanged. */
     case __NR_linkat: {
         const char *sp = (const char *)a1;
-        const char *dp = (const char *)a3;
-        int fl = (int)a4;
+        const char *dp = e2 ? 0 : (const char *)a3;
+        int fl = (int)a4, dlast = CNG_LAST_NAME;
         /* The flags word is judged before either name is read: a bit outside
          * the two the call knows is EINVAL ahead of a NULL name's EFAULT
          * (measured). Dropped on the way to the re-issue, as it was, such a
@@ -6062,10 +6283,13 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
              * destination too — its EFAULT comes after the source's verdict,
              * and the kernel never looks at the dirfd beside it. */
             long ddfd = a2, dst = 0;
-            if (dp) {
-                if (cng_resolve_at(a2, dp, 0, dsth, sizeof dsth) != 0) {
+            if (dp || e2) {
+                int bad = e2 ? -1
+                             : resolve_parent_at(a2, dp, dsth, sizeof dsth, &dlast);
+                if (bad) {
                     if (cng_g_debug)
-                        cng_dprintf(2, "[cng] linkat: dst unresolved (%s)\n", dp);
+                        cng_dprintf(2, "[cng] linkat: dst unresolved (%s)\n",
+                                    dp ? dp : "");
                     /* The source has its verdict first, asked as for a
                      * source under a :ro bind below: "/" for the new name,
                      * EEXIST once the source has passed. Fake root's is
@@ -6076,11 +6300,18 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                         goto by_link;
                     if (!first_passed(__NR_linkat, r))
                         return r;
-                    long e = dirfd_verdict(a2, dp);
-                    return e ? e : -ENOENT;
+                    return e2 ? e2 : unresolved(bad, a2, dp);
                 }
-                if (ro_denied(dsth))
-                    return -EROFS;
+                if (dlast != CNG_LAST_NAME) {
+                    /* No name, or one with a slash after it: the kernel makes
+                     * no link there, and says why after the source's verdict
+                     * and before it asks about the mount. */
+                    r = reissue(a0, sp ? (long)"" : 0, CNG_AT_FDCWD,
+                                (long)dsth, fl, 0, __NR_linkat);
+                    if (r == -ENOENT && cng_fake_root())
+                        goto by_link;
+                    return r;
+                }
                 ddfd = CNG_AT_FDCWD;
                 dst = (long)dsth;
             }
@@ -6092,13 +6323,16 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
              * passed (measured); nothing can be created by that. A host that
              * does not let linkat be issued at all (ENOSYS) cannot be asked,
              * and has nothing to refuse the source with either. The new
-             * name's own verdict follows, then EXDEV. */
-            if (dp && link_src_ro(a0, srch, (int)a0 != CNG_AT_FDCWD, 1)) {
+             * name's own verdict follows, then EXDEV -- or EROFS, which is
+             * that of a new name under a :ro bind, whatever the source. */
+            int ro2 = dp && ro_denied(dsth);
+            if (ro2 ||
+                (dp && link_src_ro(a0, srch, (int)a0 != CNG_AT_FDCWD, 1))) {
                 r = reissue(a0, sp ? (long)"" : 0, CNG_AT_FDCWD, (long)"/", fl,
                             0, __NR_linkat);
                 if (r == -EEXIST || r == -ENOSYS) {
                     long e = link_dst_verdict(dsth);
-                    return e ? e : -EXDEV;
+                    return e ? e : ro2 ? -EROFS : -EXDEV;
                 }
                 if (r == -ENOENT && cng_fake_root())
                     goto by_link;
@@ -6140,56 +6374,61 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             goto fallback;
         }
     by_link:
-        /* The kernel copies both names in before it looks at either, so a NULL
-         * one is -EFAULT: not an empty name, and not the -ENOENT the
+        /* A NULL name is -EFAULT: not an empty name, and not the -ENOENT the
          * unresolvable arm below would otherwise have answered for it. Every
          * other path-bearing call gets that for free by handing the NULL to
          * the kernel — xlate_lim passes one straight through, and the re-issue
          * lets the kernel say what it says, which is also how utimensat and
          * statx keep the two spellings where a NULL pathname is legitimate.
-         * This route resolves both ends itself and re-issues neither. */
-        if (!sp || !dp)
+         * This route resolves both ends itself and re-issues neither. The new
+         * name's is owed like any refusal of its own: the old one is looked up
+         * before it. */
+        if (!sp)
             return -EFAULT;
+        if (!dp && !e2)
+            e2 = -EFAULT;
         if (empty) {
             /* Every negative but AT_FDCWD, and every number that is not open,
              * is EBADF, the same test execveat's own AT_EMPTY_PATH makes. */
             if ((int)a0 != CNG_AT_FDCWD && sys_fcntl((int)a0, CNG_F_GETFD, 0) < 0)
                 return -EBADF;
-        } else if (cng_resolve_at(a0, sp, follow, srch, sizeof srch) != 0) {
-            /* The dirfd's own refusal where it has one -- EBADF, ENOTDIR,
-             * the kernel's before anything the name says -- and otherwise
-             * the name's. */
+        } else if ((r = cng_resolve_at(a0, sp, follow, srch, sizeof srch)) != 0) {
             if (cng_g_debug)
                 cng_dprintf(2, "[cng] linkat: src unresolved (%s)\n", sp);
-            long e = dirfd_verdict(a0, sp);
-            return e ? e : -ENOENT;
+            return unresolved(r, a0, sp);
         }
-        if (cng_resolve_at(a2, dp, 0, dsth, sizeof dsth) != 0) {
-            if (cng_g_debug)
-                cng_dprintf(2, "[cng] linkat: dst unresolved (%s)\n", dp);
+        int bad =
+            e2 ? -1 : resolve_parent_at(a2, dp, dsth, sizeof dsth, &dlast);
+        /* The new name is created, so one under a :ro bind is EROFS. A source
+         * under one is a link across mounts (see link_src_ro), EXDEV -- never
+         * a refusal for the fallback below to paper over. */
+        int named = !bad && dlast == CNG_LAST_NAME;
+        int ro2 = named && ro_denied(dsth);
+        int xdev = named && !ro2 &&
+                   link_src_ro(a0, srch, empty && (int)a0 != CNG_AT_FDCWD,
+                               follow || empty);
+        if (!named || ro2 || xdev) {
+            if (cng_g_debug && bad)
+                cng_dprintf(2, "[cng] linkat: dst unresolved (%s)\n",
+                            dp ? dp : "");
             /* The source has its verdict first here too, its last component
-             * included: the kernel has looked it up by now. */
-            r = reissue(CNG_AT_FDCWD, (long)srch, CNG_AT_FDCWD, (long)"/",
+             * included: the kernel has looked it up by now. And where the new
+             * one is no name, or has a slash after it, the next is the
+             * kernel's as well: it makes no link there, and says so before it
+             * asks about the mount. */
+            int slash = !bad && !named;
+            r = reissue(CNG_AT_FDCWD, (long)srch, CNG_AT_FDCWD,
+                        slash ? (long)dsth : (long)"/",
                         empty ? CNG_AT_SYMLINK_FOLLOW
                         : flagged ? CNG_AT_EMPTY_PATH
                                   : 0,
                         0, __NR_linkat);
-            if (!first_passed(__NR_linkat, r))
+            if (slash || !first_passed(__NR_linkat, r))
                 return r;
-            long e = dirfd_verdict(a2, dp);
-            return e ? e : -ENOENT;
-        }
-        /* The new name is created, so a destination under a :ro bind is
-         * EROFS. Checked after both ends resolve so a bad source still reports
-         * ENOENT. A source under one is a link across mounts (see
-         * link_src_ro), EXDEV once the new name has had its verdict — never a
-         * refusal for the fallback below to paper over. */
-        if (ro_denied(dsth))
-            return -EROFS;
-        if (link_src_ro(a0, srch, empty && (int)a0 != CNG_AT_FDCWD,
-                        follow || empty)) {
+            if (bad)
+                return e2 ? e2 : unresolved(bad, a2, dp);
             long e = link_dst_verdict(dsth);
-            return e ? e : -EXDEV;
+            return e ? e : ro2 ? -EROFS : -EXDEV;
         }
         /* The emulation's own file is linked by the emulation, whatever the
          * host would allow (see link_src_l2s); -EPERM sends it there. */
@@ -6209,13 +6448,13 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         if (cng_g_debug && r != 0)
             cng_dprintf(2, "[cng] linkat %s -> %s real=%ld\n", srch, dsth, r);
         /* Some Android builds deny app-data hardlinks with ENOENT rather
-         * than EACCES/EPERM. ENOENT is only believable when the source is
-         * really absent — if it exists, treat the refusal like any other
-         * denial. (A genuinely missing dst parent still surfaces as ENOENT
-         * from the fallback's own symlink step.) */
+         * than EACCES/EPERM. ENOENT is only believable when the source or
+         * the new name's directory is really absent — if both exist, treat the
+         * refusal like any other denial. */
         if (cng_g_l2s && r == -ENOENT) {
             char stt[144];
-            if (cng_pin_fstatat(srch, stt, CNG_AT_SYMLINK_NOFOLLOW) == 0)
+            if (cng_pin_fstatat(srch, stt, CNG_AT_SYMLINK_NOFOLLOW) == 0 &&
+                entry_dir_verdict(CNG_AT_FDCWD, dsth) != -ENOENT)
                 r = -EPERM;
         }
     fallback:
@@ -7604,6 +7843,7 @@ struct dac_arg {
     long dirfd;
     const char *path;
     int deref; /* the last component is followed */
+    int entry; /* it is a name to be made or removed (xlate_parent) */
     struct cng_dac_need need;
 };
 
@@ -7644,8 +7884,10 @@ static int dac_args(long nr, const long *a, struct dac_arg *v) {
                                                    : 0600u;
             if (fl & CNG_O_TRUNC)
                 v[0].need.leaf |= 0200u;
-            if (fl & CNG_O_CREAT)
+            if (fl & CNG_O_CREAT) {
                 v[0].need.parent_new = DAC_ENTRY;
+                v[0].entry = 1;
+            }
         }
         return 1;
     }
@@ -7653,11 +7895,13 @@ static int dac_args(long nr, const long *a, struct dac_arg *v) {
     case __NR_mknodat:
     case __NR_unlinkat:
         v[0].dirfd = a[0];
+        v[0].entry = 1;
         v[0].need.parent = v[0].need.parent_new = DAC_ENTRY;
         return 1;
     case __NR_symlinkat:
         v[0].dirfd = a[1];
         v[0].path = (const char *)a[2];
+        v[0].entry = 1;
         v[0].need.parent = v[0].need.parent_new = DAC_ENTRY;
         return 1;
     case __NR_renameat:
@@ -7667,6 +7911,7 @@ static int dac_args(long nr, const long *a, struct dac_arg *v) {
          * the one moving the other way too. Asked last, so a rename within
          * one directory never gets that far. */
         v[0].dirfd = a[0];
+        v[0].entry = v[1].entry = 1;
         v[0].need.parent = v[0].need.parent_new = DAC_ENTRY;
         v[0].need.leaf = 0200u;
         v[0].need.leaf_dir = 1;
@@ -7689,6 +7934,7 @@ static int dac_args(long nr, const long *a, struct dac_arg *v) {
             v[0].need.parent = DAC_ENTRY;
         v[1].dirfd = a[2];
         v[1].path = (const char *)a[3];
+        v[1].entry = 1;
         v[1].need.parent = v[1].need.parent_new = DAC_ENTRY;
         return 2;
     case __NR_truncate:
@@ -7783,10 +8029,17 @@ __attribute__((noinline)) static int dac_next(long nr, const long *a,
         if (!v[i].path || !v[i].path[0])
             continue;
         char buf[CNG_PATH_MAX];
+        size_t ln;
+        int last = v[i].entry ? cng_path_last(v[i].path, &ln) : CNG_LAST_NAME;
         const char *p =
-            xlate(v[i].dirfd, v[i].path, buf, sizeof buf, v[i].deref);
+            last == CNG_LAST_NAME
+                ? xlate(v[i].dirfd, v[i].path, buf, sizeof buf, v[i].deref)
+                : xlate_parent(v[i].dirfd, v[i].path, buf, sizeof buf, &last, 0);
         if (xlate_bad(p))
             continue;
+        /* No name: all the call asks is the way to the directory it is in. */
+        if (last >= CNG_LAST_DOT)
+            memset(&v[i].need, 0, sizeof v[i].need);
         unsigned mode, lack;
         int fd = cng_pin_dac_find((int)v[i].dirfd, p, &v[i].need, &mode, &lack);
         if (fd < 0)

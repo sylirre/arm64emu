@@ -316,8 +316,32 @@ first name, the second. A directory that cannot be pinned ends the call before
 the kernel has it, so where that is the second name's the kernel is first asked
 about the first one, by the same call with `/` for the second: a name nothing
 can be renamed or linked to, refused only once the first has passed
-(`pin_errno_second`, `first_passed`). Both suites run
-`tests/arm64emu/chroot/c/nameorder.c`, which crosses the ways for each to fail.
+(`pin_errno_second`, `first_passed`). A second name the dispatcher refuses
+itself — one it cannot read, an overlong or an empty one, a `..` through what
+is no directory, one of the l2s machinery's — waits for its turn the same way
+(`e2` in `dispatch_1`), and a first one for the flags' (`name_errno`). Both
+suites run `tests/arm64emu/chroot/c/nameorder.c`, which crosses the ways for
+each to fail, and `fixtures/nullname.c`, a NULL name's. A `:ro` bind, a mount
+the host knows nothing of, is asked about after all of that, as the kernel asks
+about its mounts: `EROFS` for two names under it, and `EXDEV` for one alone
+(`mv` copies after that, and gives up at an `EROFS`), a link's only once its
+new name is found free (`fixtures/roorder.c`).
+
+A name to be made, removed or renamed — by `mkdir`, `mknod`, `symlink`, a
+link's new name, `unlink` and `rmdir`, either end of a rename, an `O_CREAT`
+open, a bind — is not one the walk is for: the kernel looks up the directory
+it is in, and judges the rest as it is written. The walk follows a link with a
+slash after it and folds a final `.` or `..` into the directory it stands for,
+and the host was then asked about that: `rename("d/.", "x")` moved `d` for the
+kernel's `EBUSY`, `rmdir("link/")` removed the directory behind the link, and
+`mkdir("nope/.")` made `nope`. So such a name is told apart first
+(`cng_path_last`), only its directory is walked to, and the host is handed the
+rest as it stands, `name/` or `.`, to refuse in its own order
+(`xlate_parent`, `monitor/dispatch.c`). `..` and the root are handed over as
+`.` too, no `..` of the guest's ever reaching the host: the three are refused
+alike but by `rmdir`, whose errno the dispatcher puts right. `O_CREAT|O_EXCL`
+follows no final link. Both suites run `tests/arm64emu/chroot/c/dotlast.c` and
+`lastname.c`, which look at the tree afterwards as well.
 
 Directory descriptors are part of the same containment: a name relative to a
 dirfd is resolved by the kernel with no rootfs in the way, so every directory

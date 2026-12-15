@@ -15,17 +15,30 @@
  * The emulator's linkat had held the old name's directory and not looked for
  * the name in it.
  *
+ * A name that is refused before any lookup has no turn of its own either: one
+ * past PATH_MAX, an empty one, one with a ".." through a directory that is not
+ * there. The kernel keeps what reading it in came to until the name's turn;
+ * the native tier answered for it at once, before the flags and the old name.
+ *
  * Every way for the old name to fail is crossed with every way for the new
- * one: a row an old name, a column a new one. */
+ * one: a row an old name, a column a new one; and each with flags no call has,
+ * which are refused before either. (A NULL name's turn is fixtures/nullname's:
+ * qemu-user reads both names itself, and answers EFAULT before the kernel is
+ * asked.) */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-enum how { ABS, CLOSED, FILEFD, NEGATIVE, DIRFD };
+#define PLEN 8192
+static char longname[5000]; /* past PATH_MAX */
+static char longcomp[301];  /* past NAME_MAX */
+
+enum how { ABS, CLOSED, FILEFD, NEGATIVE, DIRFD, EMPTY };
 static const struct name {
     const char *tag;
     enum how how;
@@ -36,6 +49,9 @@ static const struct name {
     {"negative", NEGATIVE, "a"}, {"fd_missing", DIRFD, "none"},
     {"fd_nodir", DIRFD, "nodir/a"}, {"nodir", ABS, "nodir/a"},
     {"notdir", ABS, "a/x"},     {"loop", ABS, "loop/a"},
+    {"long", ABS, longname},    {"long_fd", CLOSED, longname},
+    {"comp", ABS, longcomp},    {"empty", EMPTY, ""},
+    {"dotdot", ABS, "nodir/../a"}, {"dotdot_fd", DIRFD, "a/../a"},
 };
 #define N ((int)(sizeof names / sizeof names[0]))
 
@@ -45,21 +61,25 @@ static int filefd, dirfd_, closedfd;
 static int aim(const struct name *n, char *out, size_t sz) {
     snprintf(out, sz, "%s%s%s", n->how == ABS ? dir : "", n->how == ABS ? "/" : "",
              n->rel);
-    return n->how == ABS        ? AT_FDCWD
+    return n->how == ABS || n->how == EMPTY ? AT_FDCWD
            : n->how == CLOSED   ? closedfd
            : n->how == FILEFD   ? filefd
            : n->how == NEGATIVE ? -5
                                 : dirfd_;
 }
 
-static int call(int link, int d1, const char *p1, int d2, const char *p2) {
+static int call(int link, int d1, const char *p1, int d2, const char *p2, int fl) {
     errno = 0;
-    long r = link ? syscall(SYS_linkat, d1, p1, d2, p2, 0)
-                  : syscall(SYS_renameat2, d1, p1, d2, p2, 0);
+    long r = link ? syscall(SYS_linkat, d1, p1, d2, p2, fl)
+                  : syscall(SYS_renameat2, d1, p1, d2, p2, fl);
     return r < 0 ? errno : 0;
 }
 
 int main(void) {
+    /* "y/y/...", every component of it short */
+    for (size_t i = 0; i + 1 < sizeof longname; i++)
+        longname[i] = i & 1 ? '/' : 'y';
+    memset(longcomp, 'z', sizeof longcomp - 1);
     if (!mkdtemp(dir) || chdir(dir) != 0) {
         printf("setup=%d\n", errno);
         return 1;
@@ -81,9 +101,12 @@ int main(void) {
                 struct name to = names[j];
                 if (j == 0)
                     to.rel = "b";
-                char p1[128], p2[128];
+                char p1[PLEN], p2[PLEN];
                 int d1 = aim(&names[i], p1, sizeof p1), d2 = aim(&to, p2, sizeof p2);
-                printf(" %s=%d", names[j].tag, call(link, d1, p1, d2, p2));
+                int bad = call(link, d1, p1, d2, p2, 0x4000);
+                printf(" %s=%d", names[j].tag, call(link, d1, p1, d2, p2, 0));
+                if (bad != EINVAL)
+                    printf("(flags %d)", bad);
                 close(filefd);
                 close(dirfd_);
             }
@@ -94,8 +117,8 @@ int main(void) {
      * names of a rename before the kernel had them, and died of it. */
     for (int link = 0; link < 2; link++)
         printf("%s null: to=%d from=%d\n", link ? "link" : "rename",
-               call(link, AT_FDCWD, "a", AT_FDCWD, NULL),
-               call(link, AT_FDCWD, NULL, AT_FDCWD, "b"));
+               call(link, AT_FDCWD, "a", AT_FDCWD, NULL, 0),
+               call(link, AT_FDCWD, NULL, AT_FDCWD, "b", 0));
 
     unlink("a");
     unlink("b");

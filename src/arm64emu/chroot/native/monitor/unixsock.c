@@ -513,8 +513,25 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
             break;
         }
 
+    /* The kernel's refusals of a ".." through what is no directory, as the
+     * dispatcher gives them for every other name. (A directory that cannot be
+     * searched is no refusal to root, and nothing lends the fake one the way
+     * into it here: the address goes on without the question answered.) */
+    long dd = cng_dotdot_verdict(CNG_AT_FDCWD, guest);
+    if (dd && !(dd == -EACCES && cng_fake_root()))
+        return (int)dd;
     char host[CNG_PATH_MAX];
-    long rr = cng_resolve(guest, follow, host, sizeof host);
+    size_t ln;
+    long rr;
+    if (!follow && cng_path_last(guest, &ln) != CNG_LAST_NAME) {
+        /* A bind of no name, or of one with a slash after it: refused by the
+         * kernel, which is shown it as it stands. */
+        rr = cng_resolve_parent(guest, host, sizeof host);
+        if (rr)
+            return rr == -ELOOP ? -ELOOP : -EACCES;
+    } else {
+        rr = cng_resolve(guest, follow, host, sizeof host);
+    }
     if (rr == -EACCES)
         return -EACCES; /* through a directory the guest has no name for */
     if (rr != 0 && cng_fs_translate(cng_g_fs, guest, host, sizeof host) != 0)

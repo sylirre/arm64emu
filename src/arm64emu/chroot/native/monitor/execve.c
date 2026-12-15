@@ -1754,10 +1754,11 @@ static long execve_plan(struct exec_job *j, int dirfd, const char *path,
          * its AT_SYMLINK_NOFOLLOW; every level after it is an interpreter path
          * from a #! line, which is absolute or cwd-relative by definition. */
         if (depth == 0) {
-            if (cng_resolve_at(dirfd, cur, !nofollow, host, sizeof j->host) != 0) {
+            int rr = cng_resolve_at(dirfd, cur, !nofollow, host, sizeof j->host);
+            if (rr) {
                 if (cng_g_debug)
                     cng_dprintf(2, "[cng] execve %s -> unresolved\n", cur);
-                return -ENOENT;
+                return rr == -ELOOP ? -ELOOP : -ENOENT;
             }
             /* AT_SYMLINK_NOFOLLOW does not open the link's target, it refuses:
              * the kernel answers ELOOP for a final symlink. Not for the l2s
