@@ -411,7 +411,7 @@ static int unix_path_in(CPU *c, struct sockaddr_storage *ss, socklen_t *sl,
     PathPin pin;
     char canon[PATH_MAX];
     int r = path_resolve(c->m, G_AT_FDCWD, gpath,
-                         follow ? 0 : PATH_NOFOLLOW_LAST, pin.host, canon);
+                         follow ? 0 : PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, pin.host, canon);
     if (r < 0) return r;
     if ((r = path_pin(c->m, canon, pin.host, &pin)) < 0) return r;
     if (!pin.pinned) {                         /* nothing to pin (the /proc zone) */
@@ -442,8 +442,10 @@ static int unix_path_in(CPU *c, struct sockaddr_storage *ss, socklen_t *sl,
         memcpy(guest_out, gpath, i + 1);
     }
     char proc[sizeof un->sun_path];
-    int n = snprintf(proc, sizeof proc, "/proc/%d/fd/%d/%s", (int)getpid(), dfd,
-                     pin.base);
+    /* A slash after a name to be bound is the host's to refuse, like any
+     * other create's (PATH_CREATE_NAME). */
+    int n = snprintf(proc, sizeof proc, "/proc/%d/fd/%d/%s%s", (int)getpid(), dfd,
+                     pin.name, !follow && i && gpath[i - 1] == '/' ? "/" : "");
     if (held >= 0) path_unpin(&pin);   /* the held copy names the directory now */
     if (n < 0 || (size_t)n >= sizeof proc) {
         if (held >= 0) path_bind_release(held_slot);

@@ -504,8 +504,14 @@ containment.) `path_resolve` walks the guest path
   component, so without this `"file/"` resolved to `"file"` and `open`, `stat`
   and even `unlink` all went through where the kernel answers `ENOTDIR`. A
   missing path stays missing so `mkdir("d/")` still works, except that a caller
-  about to create the file gets `EISDIR`. A trailing slash also forces a final
-  symlink to be followed even for callers that asked not to.
+  about to create the file gets `EISDIR`, once the directory it is in is found.
+  A trailing slash also forces a final symlink to be followed even for callers
+  that asked not to — but not for a name to be made, removed or renamed, which
+  the kernel never looks up for them (`PATH_CREATE_NAME`): the host is handed
+  the name with its slash and answers `EEXIST` for a `mkdir("dangling/")`,
+  `ENOENT` for a bind of `new/` and `ENOTDIR` for `rmdir("link/")`, which,
+  followed, removed the directory behind the link
+  (`tests/arm64emu/chroot/c/lastname.c`);
 - a final `.` or `..`, or the root itself, is **no name**, and the walk folds
   it into the directory it names — which the kernel never hands a call: its
   parent lookup reports the kind (`LAST_DOT`, `LAST_DOTDOT`, `LAST_ROOT`) and
@@ -598,7 +604,11 @@ native tier's suite (M26), whose pins do the same. `linkat` looks its old name
 up whole before it goes to the new one's directory, and the pin holds only the
 old one's directory, so a new name that cannot be pinned has the old one looked
 for first: ENOENT for a missing one, whatever is wrong with the new
-(`tests/arm64emu/chroot/c/nameorder.c`).
+(`tests/arm64emu/chroot/c/nameorder.c`). And a final component longer than
+the filesystem takes is left for the host to refuse, when its turn comes. A
+`:ro` bind is asked about last, `EROFS` for a rename with both names under it
+and `EXDEV` with one, which is then on another mount than the other
+(`tests/arm64emu/chroot/fixtures/roorder.c`).
 
 ### Resolving optimistically
 

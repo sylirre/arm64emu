@@ -1275,12 +1275,13 @@ void exec_close_image(int fd);
  * component of /proc/self/exe is the utility it was run as. */
 #define PATH_STOP_AT_L2S   4
 /* PATH_CREATE_NAME: the caller makes the final component the way the kernel's
- * filename_create does (mkdir, mknod, symlink, link's new name) or replaces it
- * the way rename's lookup of its target does: that component is never
- * followed, a trailing slash included, and what a trailing slash says about
- * it -- EEXIST for a name that is there, ENOENT for one that is not unless
- * the call is mkdir -- is left to the host, to which the caller hands the
- * slash on (sys_file.c, pin_host_name). */
+ * filename_create does (mkdir, mknod, symlink, link's new name, a bind), or
+ * removes or renames it (unlink, rmdir, both ends of a rename), and the kernel
+ * looks up the directory it is in and not the component: it is never followed,
+ * a trailing slash included, and what a trailing slash says about it -- EEXIST
+ * for a name that is there, ENOENT for one that is not unless the call is
+ * mkdir, ENOTDIR for a link to be removed -- is left to the host, to which the
+ * caller hands the slash on (sys_file.c, pin_host_name). */
 #define PATH_CREATE_NAME   8
 int path_resolve(struct Machine *m, int dirfd, const char *gpath,
                  unsigned flags, char *host_out, char *canon_out);
@@ -1322,8 +1323,12 @@ typedef struct {
      * say once the walk, or l2s_deref_pin, has gone on to the data file
      * (sys_file.c, l2s_pin_ro; asked by pin_ro). */
     int  l2s_ro;
-    char host[PATH_MAX];   /* the host path, as path_resolve produced it */
-    char base[256];        /* storage behind `name` when pinned */
+    char host[PATH_MAX];   /* the host path, as path_resolve produced it. A
+                            * pinned `name` is its last component, in place:
+                            * of any length, as too long a one is the
+                            * kernel's to refuse when it gets to it (an old
+                            * name before a new one), and one filesystem's
+                            * limit is not another's */
 } PathPin;
 
 /* Resolve and pin in one step -- what a syscall handler wants. Takes the

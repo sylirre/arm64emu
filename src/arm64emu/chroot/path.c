@@ -1815,8 +1815,7 @@ static int pin_root(struct Machine *m, PathPin *p) {
     if (fd < 0) return rfd >= 0 ? -e : 0;   /* none held: named whole, as before */
     p->dfd = fd;
     p->lowfd = fd;
-    strcpy(p->base, ".");
-    p->name = p->base;
+    p->name = ".";
     p->pinned = 1;
     return 0;
 }
@@ -1831,7 +1830,6 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
     p->pinned = 0;
     p->lowfd = -1;
     p->l2s_ro = 0;
-    p->base[0] = 0;
     if (host != p->host) {
         if (strlen(host) + 1 > sizeof p->host) return -ENAMETOOLONG;
         strcpy(p->host, host);
@@ -1846,15 +1844,12 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
      * pinned is refused rather than named by a path the host would re-resolve. */
     const char *slash = strrchr(canon, '/');
     if (!slash || !slash[1]) return pin_root(m, p);   /* the root itself */
-    if (strlen(slash + 1) + 1 > sizeof p->base) return -ENAMETOOLONG;
     /* The unlinked cwd itself ("." from inside it, path_walk): the one
      * directory whose name reaches nothing, and whose inode the host's own
      * cwd still is -- so the host's AT_FDCWD is the pin. */
     if (!strcmp(host, ".")) {
         p->dfd = AT_FDCWD;
-        strcpy(p->base, ".");
-        p->name = p->base;
-        p->pinned = 1;
+        p->pinned = 1;                      /* `name` is `host`, the "." */
         return 0;
     }
 
@@ -1886,8 +1881,7 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
     fdwin_leave();
     if (dfd < 0) return dfd;
     p->dfd = dfd;
-    strcpy(p->base, slash + 1);
-    p->name = p->base;
+    p->name = strrchr(p->host, '/') + 1;        /* `joined`'s last, as compared */
     p->pinned = 1;
     return 0;
 }
@@ -2424,7 +2418,7 @@ int path_pin_spell(const PathPin *p, char *out) {
         strcpy(out, p->host);
         return 0;
     }
-    int n = snprintf(out, PATH_MAX, "/proc/self/fd/%d/%s", p->dfd, p->base);
+    int n = snprintf(out, PATH_MAX, "/proc/self/fd/%d/%s", p->dfd, p->name);
     return (n > 0 && n < PATH_MAX) ? 0 : -ENAMETOOLONG;
 }
 
@@ -2436,7 +2430,7 @@ int path_pin_spell(const PathPin *p, char *out) {
 int path_pin_final(const PathPin *p) {
     fdwin_enter();
     int fd = p->pinned
-        ? openat(p->dfd, p->base, O_PATH | O_NOFOLLOW | O_CLOEXEC)
+        ? openat(p->dfd, p->name, O_PATH | O_NOFOLLOW | O_CLOEXEC)
         : open(p->host, O_PATH | O_CLOEXEC);
     int e = errno;
     fdheld_add(fd);
@@ -2597,9 +2591,11 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
 
         /* Follow symlinks (last component only if the caller wants it). A
          * trailing slash overrides that: the kernel follows a final symlink
-         * regardless, because the slash demands a directory to enter. */
+         * regardless, because the slash demands a directory to enter -- but
+         * for a name to be made, which is not entered. */
         if (last && (flags & PATH_NOFOLLOW_LAST) &&
             (!want_dir || (flags & PATH_CREATE_NAME))) continue;
+        if (last && (flags & PATH_CREATING) && slash_last) continue;
         char tgt[PATH_MAX];
         ssize_t tn;
         r = canon_to_host(m, canon, hostbuf, NULL, NULL);
@@ -2683,6 +2679,8 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         strcpy(rest, newrest);
         want_dir = path_wants_dir(rest);   /* the link may end in a slash too */
         dot_last = path_last_dot(rest);    /* ...or in a "." */
+        slash_last = rest[0] && rest[strlen(rest) - 1] == '/' && !dot_last &&
+                     !path_root_last(rest);
         p = rest;
         canon_pop(canon);                 /* the link itself is replaced */
         if (--depth < trusted) trusted = depth;
@@ -2709,7 +2707,17 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
     if (fast && (!plain || want_dir)) { *fast = 0; return 0; }
     if (want_dir && !((flags & PATH_CREATE_NAME) && slash_last)) {
         struct stat st;
-        if ((flags & PATH_CREATING) && slash_last) return -EISDIR;
+        if ((flags & PATH_CREATING) && slash_last) {
+            /* Refused once the directory the name is in is found. */
+            char dir[PATH_MAX];
+            const char *cut = strrchr(host_out, '/');
+            if (!cut) return -EISDIR;
+            size_t dl = cut == host_out ? 1 : (size_t)(cut - host_out);
+            memcpy(dir, host_out, dl);
+            dir[dl] = 0;
+            if (host_stat(m, dir, &st) != 0) return -errno;
+            return S_ISDIR(st.st_mode) ? -EISDIR : -ENOTDIR;
+        }
         if (host_stat(m, host_out, &st) == 0) {
             if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
         } else if (dot_last) {

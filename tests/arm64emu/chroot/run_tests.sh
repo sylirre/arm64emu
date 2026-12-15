@@ -3426,6 +3426,31 @@ fi
 # The root is no name: no trailing-slash rule for its O_CREAT (c/dotlast has
 # the rest of the family; qemu-user under a prefix cannot be asked this one).
 check_fixture rootcreat $'excl=17\nexcl2=17\ncreat=21\ncreat_write=21'
+# A NULL one of two names has its EFAULT in its turn (c/nameorder has the rest;
+# qemu-user reads both names before it makes the call).
+check_fixture nullname $'rename to: there=14 missing=14 nodir=2 notdir=20 badfd=9 filefd=20 empty=2 flags=22 from: there=14 nodir=14 null=14 flags=22\nlink to: there=14 missing=2 nodir=2 notdir=20 badfd=9 filefd=20 empty=2 flags=22 from: there=14 nodir=14 null=14 flags=22'
+# The calls with two names, one of them or both under a :ro bind: the mount is
+# asked about last. Over both routes of the resolver.
+if [ -d "$ALPINE" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/roorder.bin \
+            tests/arm64emu/chroot/fixtures/roorder.c 2>/dev/null &&
+       cp build/tests/arm64emu/chroot/fixtures/roorder.bin "$ALPINE/tmp/roorder.bin"; then
+        ROSRC="$ARM64EMU_TEST_ROOT/roorder_src"
+        rm -rf "$ROSRC" "$ALPINE/tmp/roorder"; mkdir -p "$ROSRC" "$ALPINE/tmp/roorder"
+        echo content > "$ROSRC/f"
+        for pf in "" 1; do
+            got=$(env ${pf:+ARM64EMU_PATHFAST_OFF=$pf} "$EMU" chroot --bind "$ROSRC:/ro:ro" "$ALPINE" \
+                  /tmp/roorder.bin /ro /tmp/roorder 2>/dev/null)
+            fixture_verdict "roorder${pf:+ (walk-tier)}" "rows=250 bad=0" "$got"
+        done
+        fixture_verdict "roorder: the :ro directory is as it was" "f content" \
+            "$(ls "$ROSRC") $(cat "$ROSRC/f")"
+        rm -rf "$ROSRC" "$ALPINE/tmp/roorder" "$ALPINE/tmp/roorder.bin"
+        fx_rm build/tests/arm64emu/chroot/fixtures/roorder.bin
+    else
+        skip_build "fixtures/roorder"
+    fi
+fi
 check_fixture robust $'get0 rc=0 len=24\nset_badlen rc=-1 err=22\nkept rc=0 same=1\nset rc=0\nget rc=0 head=0x12340 len=24\nget_nopid rc=-1 err=3'
 # SO_GET_FILTER answers in instructions what it was asked in bytes, so the
 # caller's optlen bounds nothing the kernel writes: a 600-instruction filter

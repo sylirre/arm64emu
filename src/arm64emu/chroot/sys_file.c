@@ -1095,7 +1095,7 @@ int l2s_deref_pin(struct Machine *m, PathPin *p) {
     int ro = p->l2s_ro;                       /* the name's verdict stays (pin_ro) */
     path_unpin(p);
     *p = d;
-    p->name = d.pinned ? p->base : p->host;   /* into p's own storage, not d's */
+    p->name = p->host + (d.name - d.host);    /* in p's own storage, not d's */
     p->l2s_ro = ro;
     return 1;
 #else
@@ -4069,15 +4069,17 @@ static u64 ro_create_err(const PathPin *pin) {
                ? (u64)(s64)-EEXIST : (u64)(s64)-EROFS;
 }
 
-/* The name a create (mkdir, mknod, symlink, link's new name) or a rename's
- * target is handed to the host under: the pin names a bare final component,
- * and a trailing slash on the guest's spelling is a statement the kernel
- * acts on there (filename_create: EEXIST for a name that is there, ENOENT
- * for one that is not unless the call is mkdir; do_renameat2: ENOTDIR for a
- * source that is no directory), which the slash-less name lost -- the link or
- * the rename was made. These calls never follow the final component
- * (PATH_CREATE_NAME), with the slash or without, so the slash is put back and
- * the host kernel applies the rule in its own order. `buf` is >= PATH_MAX. */
+/* The name a create (mkdir, mknod, symlink, link's new name), a removal or
+ * either end of a rename is handed to the host under: the pin names a bare
+ * final component, and a trailing slash on the guest's spelling is a statement
+ * the kernel acts on there (filename_create: EEXIST for a name that is there,
+ * ENOENT for one that is not unless the call is mkdir; do_renameat2, do_rmdir:
+ * ENOTDIR for what is no directory, a link to one included), which the
+ * slash-less name lost -- the link or the rename was made. These calls never
+ * follow the final component (PATH_CREATE_NAME), with the slash or without, so
+ * the slash is put back and the host kernel applies the rule in its own order:
+ * followed, rmdir("link/") removed the directory the link led to, and
+ * rename("link/", x) moved it. `buf` is >= PATH_MAX. */
 static const char *pin_host_name(CPU *c, u64 path_va, const PathPin *p, char *buf) {
     char g[PATH_MAX];
     long n = copy_str_from_guest(c, g, path_va, sizeof g);
@@ -4143,7 +4145,8 @@ SYSDEF(unlinkat) {
      * stray bit used to be ignored and the file removed all the same. */
     if ((unsigned)a2 & ~(unsigned)G_AT_REMOVEDIR) return (u64)(s64)-EINVAL;
     PathPin pin;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &pin, NULL);
+    char hname[PATH_MAX];
+    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
     int flags = ((unsigned)a2 & G_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
     /* A final component that is no name is refused once its parent is found
@@ -4168,7 +4171,7 @@ SYSDEF(unlinkat) {
     if (c->m->link2symlink && !flags && pin.pinned)
         isl = l2s_resolve(pin.host, data, sizeof data, &count) == 1;
 #endif
-    int ur = unlinkat(pin.dfd, pin.name, flags);   /* never follows a symlink */
+    int ur = unlinkat(pin.dfd, pin_host_name(c, a1, &pin, hname), flags);
     u64 e = ur < 0 ? host_err() : 0;
     path_unpin(&pin);
 #ifdef L2S_ENABLED
@@ -4207,14 +4210,18 @@ struct l2s_rn {
 };
 
 static int l2s_rename_pre(struct Machine *m, const PathPin *p1, const PathPin *p2,
-                          unsigned rfl, struct l2s_rn *rn, u64 *ret) {
+                          int slash, unsigned rfl, struct l2s_rn *rn, u64 *ret) {
     rn->dec = rn->fix = rn->fix_back = 0;
     if (!m->link2symlink || !p1->pinned || !p2->pinned || !strcmp(p1->host, p2->host))
         return 0;
     const char *srch = p1->host, *dsth = p2->host;
     int exch = (rfl & 2 /*RENAME_EXCHANGE*/) != 0;
+    /* A slash after either name of a rename of a file is ENOTDIR, the host's
+     * to answer, and a directory is nothing of a group's: only an exchange
+     * has a file opposite one. */
+    if (slash && !exch) return 0;
     int dst_l2s = l2s_resolve(dsth, rn->data, sizeof rn->data, &rn->cnt) == 1;
-    if (dst_l2s && !(rfl & ~2u) &&
+    if (dst_l2s && !slash && !(rfl & ~2u) &&
         l2s_resolve(srch, rn->sdata, sizeof rn->sdata, NULL) == 1 &&
         !strcmp(rn->sdata, rn->data)) {
         *ret = 0;
@@ -4269,10 +4276,18 @@ static int dirfd_of_two(int dirfd) {
     return dirfd >= 0 && fcntl(dirfd, F_GETFD) < 0 && errno == EBADF ? -1 : dirfd;
 }
 
+/* A rename with an end under a :ro bind: EROFS where both are, and EXDEV where
+ * one is, which is then on another mount than the other. The kernel asks that
+ * first, and mv(1) goes on to copy for it and gives up at an EROFS. */
+static int rename_ro_err(struct Machine *m, const char *h1, const char *h2) {
+    int ro1 = host_ro(m, h1), ro2 = host_ro(m, h2);
+    return ro1 && ro2 ? -EROFS : ro1 || ro2 ? -EXDEV : 0;
+}
+
 SYSDEF(renameat) {
     PathPin p1, p2;
     int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
-    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
+    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p1, NULL);
     if (r < 0) return (u64)(s64)r;
     r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
@@ -4281,21 +4296,21 @@ SYSDEF(renameat) {
         return (u64)(s64)r;
     }
     const char *h1 = p1.host, *h2 = p2.host;
-    if (host_ro(c->m, h1) || host_ro(c->m, h2)) {
+    if ((r = rename_ro_err(c->m, h1, h2)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
-        return (u64)(s64)-EROFS;
+        return (u64)(s64)r;
     }
+    char hn1[PATH_MAX], hn2[PATH_MAX];
+    const char *n1 = pin_host_name(c, a1, &p1, hn1), *n2 = pin_host_name(c, a3, &p2, hn2);
 #ifdef L2S_ENABLED
     struct l2s_rn rn;
     u64 lret;
-    if (l2s_rename_pre(c->m, &p1, &p2, 0, &rn, &lret)) {
+    if (l2s_rename_pre(c->m, &p1, &p2, n1 == hn1 || n2 == hn2, 0, &rn, &lret)) {
         path_unpin(&p1); path_unpin(&p2);
         return lret;
     }
 #endif
-    char dname[PATH_MAX];
-    int rr = renameat(p1.dfd, p1.name, p2.dfd,             /* follows neither end */
-                      pin_host_name(c, a3, &p2, dname));
+    int rr = renameat(p1.dfd, n1, p2.dfd, n2);             /* follows neither end */
     u64 e = rr < 0 ? host_err() : 0;
     path_unpin(&p1); path_unpin(&p2);
 #ifdef L2S_ENABLED
@@ -4312,7 +4327,7 @@ SYSDEF(renameat2) {
     if ((fl & ~7u) || ((fl & 5u) && (fl & 2u))) return (u64)(s64)-EINVAL;
     PathPin p1, p2;
     int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
-    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
+    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p1, NULL);
     if (r < 0) return (u64)(s64)r;
     r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
@@ -4321,21 +4336,21 @@ SYSDEF(renameat2) {
         return (u64)(s64)r;
     }
     const char *h1 = p1.host, *h2 = p2.host;
-    if (host_ro(c->m, h1) || host_ro(c->m, h2)) {
+    if ((r = rename_ro_err(c->m, h1, h2)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
-        return (u64)(s64)-EROFS;
+        return (u64)(s64)r;
     }
+    char hn1[PATH_MAX], hn2[PATH_MAX];
+    const char *n1 = pin_host_name(c, a1, &p1, hn1), *n2 = pin_host_name(c, a3, &p2, hn2);
 #ifdef L2S_ENABLED
     struct l2s_rn rn;
     u64 lret;
-    if (l2s_rename_pre(c->m, &p1, &p2, (unsigned)a4, &rn, &lret)) {
+    if (l2s_rename_pre(c->m, &p1, &p2, n1 == hn1 || n2 == hn2, (unsigned)a4, &rn, &lret)) {
         path_unpin(&p1); path_unpin(&p2);
         return lret;
     }
 #endif
-    char dname[PATH_MAX];
-    long rr = syscall(SYS_renameat2, p1.dfd, p1.name, p2.dfd,
-                      pin_host_name(c, a3, &p2, dname), (unsigned)a4);
+    long rr = syscall(SYS_renameat2, p1.dfd, n1, p2.dfd, n2, (unsigned)a4);
     u64 ret = rr < 0 ? host_err() : 0;
     path_unpin(&p1); path_unpin(&p2);
 #ifdef L2S_ENABLED
@@ -4372,6 +4387,16 @@ SYSDEF(symlinkat) {
     return ret;
 }
 
+/* do_linkat looks the old name up whole before it goes to the new one's
+ * directory, and the pin has only held the old one's: an old name that is not
+ * there is ENOENT whatever the new one's refusal. 0 for one that is there. */
+static u64 link_old_err(const PathPin *p1, unsigned gf) {
+    struct stat st;
+    return fstatat(p1->dfd, p1->name, &st,
+                   !p1->pinned && (gf & G_AT_SYMLINK_FOLLOW) ? 0 : AT_SYMLINK_NOFOLLOW) < 0
+               ? host_err() : 0;
+}
+
 SYSDEF(linkat) {
     PathPin p1, p2;
     unsigned gf = (unsigned)a4;
@@ -4388,22 +4413,27 @@ SYSDEF(linkat) {
     if (r < 0) return (u64)(s64)r;
     r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
     if (r < 0) {
-        /* do_linkat looks the old name up whole before it goes to the new
-         * one's directory, and the pin has only held the old one's: an old
-         * name that is not there is ENOENT whatever the new one's refusal. */
-        struct stat st;
-        if (fstatat(p1.dfd, p1.name, &st,
-                    !p1.pinned && (gf & G_AT_SYMLINK_FOLLOW) ? 0 : AT_SYMLINK_NOFOLLOW) < 0)
-            r = (int)(s64)host_err();
+        u64 e = link_old_err(&p1, gf);
         path_unpin(&p1);
-        return (u64)(s64)r;
+        return e ? e : (u64)(s64)r;
     }
-    const char *h2 = p2.host;
-    if (host_ro(c->m, h2)) {                          /* new name on a :ro bind */
-        u64 e = ro_create_err(&p2);
+    /* Pinned, the old name has already been followed as far as the guest asked,
+     * so AT_SYMLINK_FOLLOW must not be passed on -- a symlink standing there now
+     * is the race. Unpinned it still carries the guest's flag, which is what
+     * lets "/proc/self/fd/N" (an O_TMPFILE the guest is naming) materialize. */
+    int hflags = (!p1.pinned && (gf & G_AT_SYMLINK_FOLLOW)) ? AT_SYMLINK_FOLLOW : 0;
+    char hname[PATH_MAX];
+    const char *n2 = pin_host_name(c, a3, &p2, hname);
+    if (n2 == hname) {
+        /* A slash after the new name: no link is made there, EEXIST or ENOENT
+         * once the old one is found and before the mount is asked about. The
+         * host says so; the emulated links below would have made it. */
+        u64 e = linkat(p1.dfd, p1.name, p2.dfd, n2, hflags) < 0 ? host_err() : 0;
         path_unpin(&p1); path_unpin(&p2);
         return e;
     }
+    const char *h2 = p2.host;
+    int ro2 = host_ro(c->m, h2);                      /* new name on a :ro bind */
     /* A hard link is a second name for the INODE, and do_linkat refuses one
      * that would cross mounts (old_path.mnt != new_path.mnt is EXDEV, after
      * the new name's EROFS). That rule is what keeps a read-only mount
@@ -4416,17 +4446,17 @@ SYSDEF(linkat) {
      * and a --bind whose source lies inside the rootfs gives its files a
      * second guest route the canonical path does not show. Both are answered
      * by the same test an open for writing gets: a host location under a
-     * read-only bind is EXDEV to link from, whichever way it was named. */
+     * read-only bind is EXDEV to link from, whichever way it was named. Both
+     * refusals are the mounts', and come after the names': an old one that is
+     * not there, a new one that is. */
     int mnt1 = proc_zone_path(p1.host) ? -2 : bind_slot_of_canon(canon1);
-    if ((mnt1 != -2 && mnt1 != bind_slot_of_canon(canon2)) || host_ro(c->m, p1.host)) {
+    if (ro2 || (mnt1 != -2 && mnt1 != bind_slot_of_canon(canon2)) || host_ro(c->m, p1.host)) {
+        u64 e = link_old_err(&p1, gf);
+        if (!e) e = ro_create_err(&p2);
+        if (e == (u64)(s64)-EROFS && !ro2) e = (u64)(s64)-EXDEV;
         path_unpin(&p1); path_unpin(&p2);
-        return (u64)(s64)-EXDEV;
+        return e;
     }
-    /* Pinned, the old name has already been followed as far as the guest asked,
-     * so AT_SYMLINK_FOLLOW must not be passed on -- a symlink standing there now
-     * is the race. Unpinned it still carries the guest's flag, which is what
-     * lets "/proc/self/fd/N" (an O_TMPFILE the guest is naming) materialize. */
-    int hflags = (!p1.pinned && (gf & G_AT_SYMLINK_FOLLOW)) ? AT_SYMLINK_FOLLOW : 0;
 #ifdef L2S_ENABLED
     /* A name of a group (ours or proot's) is a symlink to the host, and the
      * data file a following walk reached is the group's file: a host link(2)
@@ -4458,8 +4488,7 @@ SYSDEF(linkat) {
         return lret;
     }
 #endif
-    char hname[PATH_MAX];
-    int lr = linkat(p1.dfd, p1.name, p2.dfd, pin_host_name(c, a3, &p2, hname), hflags);
+    int lr = linkat(p1.dfd, p1.name, p2.dfd, n2, hflags);
     if (lr == 0) { path_unpin(&p1); path_unpin(&p2); return 0; }
 #ifdef L2S_ENABLED
     /* Android refuses hardlinks with EXDEV/EPERM/EACCES depending on the path
