@@ -594,7 +594,11 @@ resolver and the kernel answer as they answer the closed number
 data is read, so an `SCM_RIGHTS` number that is not open goes to the host as
 -1 in a message with a destination (`cmsg_g2h`): the host sent our directory
 in its place. `tests/arm64emu/chroot/c/closednum.c` asks both, as does the
-native tier's suite (M26), whose pins do the same.
+native tier's suite (M26), whose pins do the same. `linkat` looks its old name
+up whole before it goes to the new one's directory, and the pin holds only the
+old one's directory, so a new name that cannot be pinned has the old one looked
+for first: ENOENT for a missing one, whatever is wrong with the new
+(`tests/arm64emu/chroot/c/nameorder.c`).
 
 ### Resolving optimistically
 

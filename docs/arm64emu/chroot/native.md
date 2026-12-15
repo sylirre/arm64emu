@@ -311,6 +311,14 @@ guest just closed) goes to the kernel as -1, in a copy of the control data
 same (`sys_file.c`, `dirfd_of_two`; `sys_net.c`, `cmsg_g2h`):
 `tests/arm64emu/chroot/c/closednum.c` is both suites' test of it.
 
+A call with two names is also answered in the kernel's order: the flags, the
+first name, the second. A directory that cannot be pinned ends the call before
+the kernel has it, so where that is the second name's the kernel is first asked
+about the first one, by the same call with `/` for the second: a name nothing
+can be renamed or linked to, refused only once the first has passed
+(`pin_errno_second`, `first_passed`). Both suites run
+`tests/arm64emu/chroot/c/nameorder.c`, which crosses the ways for each to fail.
+
 Directory descriptors are part of the same containment: a name relative to a
 dirfd is resolved by the kernel with no rootfs in the way, so every directory
 the guest can hold a descriptor on must have a guest name — inside the view,

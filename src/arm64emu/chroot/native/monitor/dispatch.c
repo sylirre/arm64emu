@@ -465,6 +465,36 @@ static long pin_errno(long nr, const long *a, long err) {
     return r == want ? err : r;
 }
 
+/* Did the first name of a two-name call (rename, link) pass, by the kernel's
+ * answer `r` to the call made with "/" for the second? That is a name nothing
+ * can be renamed or linked to, and it is refused only once the first has had
+ * its verdict: EEXIST from linkat, and from a rename EXDEV (another mount),
+ * EBUSY, or EEXIST under RENAME_NOREPLACE, none of which the first name can
+ * be answered with. A host that does not let the call be made (ENOSYS) has
+ * nothing to refuse it with. */
+static int first_passed(long nr, long r) {
+    return r >= 0 || r == -EEXIST || r == -ENOSYS ||
+           (nr != __NR_linkat && (r == -EXDEV || r == -EBUSY));
+}
+
+/* The errno of a two-name call whose second name's directory could not be
+ * pinned (`err`). The kernel judges the flags, then the first name, then the
+ * second, so the first -- in `a` as the guest gave it, or pinned in `x` -- is
+ * asked of it before the second's answer stands. Without that a closed dirfd
+ * beside a name in a missing directory was ENOENT for the kernel's EBADF, and
+ * so was linkat's AT_EMPTY_PATH source on a kernel that looks at the
+ * descriptor (6.10 on). */
+static long pin_errno_second(long nr, const long *a, const struct cng_pin *x,
+                             long err) {
+    long dfd = x->pinned ? x->dfd : a[0];
+    long name = x->pinned ? (long)x->name : a[1];
+    long fl = a[4];
+    if (nr == __NR_linkat && x->pinned) /* as pin_args has it, below */
+        fl &= ~(long)CNG_AT_SYMLINK_FOLLOW;
+    long r = cng_syscall6(dfd, name, CNG_AT_FDCWD, (long)"/", fl, a[5], nr);
+    return first_passed(nr, r) ? err : r;
+}
+
 /* Rewrite a re-issue's arguments so that no host path reaches the kernel as
  * a string (cng/pin.h): each (dirfd, path) pair becomes the pinned directory
  * and the last component with the family's NOFOLLOW set, and the forms with
@@ -489,7 +519,7 @@ static long pin_args(long *nr, long *a, struct cng_pin *x, struct cng_pin *y,
     if (d2 >= 0) {
         e = cng_pin_at((int)a[d2], (const char *)a[p2], y);
         if (e)
-            return pin_errno(*nr, a, e);
+            return pin_errno_second(*nr, a, x, e);
         if (y->pinned) {
             a[d2] = y->dfd;
             a[p2] = (long)y->name;
@@ -5908,8 +5938,11 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         if (xlate_bad(op))
             return xlate_errno(op);
         const char *np = xlate(a2, (const char *)a3, b2, sizeof b2, 0);
-        if (xlate_bad(np))
-            return xlate_errno(np);
+        if (xlate_bad(np)) {
+            /* The old name has its verdict first (pin_errno_second). */
+            long e = reissue(a0, (long)op, CNG_AT_FDCWD, (long)"/", a4, a5, nr);
+            return first_passed(nr, e) ? xlate_errno(np) : e;
+        }
         /* A rename unlinks the old name and creates the new one, so either end
          * under a :ro bind is EROFS. */
         if (ro_denied(op) || ro_denied(np))
@@ -5920,7 +5953,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         char hnf[CNG_PATH_MAX], sdata[CNG_PATH_MAX];
         unsigned long cnt;
         int dec = 0, fix = 0, fix_back = 0;
-        if (cng_g_l2s && strcmp(op, np) != 0 &&
+        /* (A NULL name is the kernel's to refuse, EFAULT.) */
+        if (cng_g_l2s && op && np && strcmp(op, np) != 0 &&
             cng_resolve_at(a2, (const char *)a3, 0, dsth, sizeof dsth) == 0) {
             int dst_l2s = l2s_resolve(dsth, data, sizeof data, &cnt) == 1;
             int src_ok =
@@ -6040,7 +6074,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                                 fl, 0, __NR_linkat);
                     if (r == -ENOENT && cng_fake_root())
                         goto by_link;
-                    if (r != -EEXIST && r != -ENOSYS)
+                    if (!first_passed(__NR_linkat, r))
                         return r;
                     long e = dirfd_verdict(a2, dp);
                     return e ? e : -ENOENT;
@@ -6133,6 +6167,15 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         if (cng_resolve_at(a2, dp, 0, dsth, sizeof dsth) != 0) {
             if (cng_g_debug)
                 cng_dprintf(2, "[cng] linkat: dst unresolved (%s)\n", dp);
+            /* The source has its verdict first here too, its last component
+             * included: the kernel has looked it up by now. */
+            r = reissue(CNG_AT_FDCWD, (long)srch, CNG_AT_FDCWD, (long)"/",
+                        empty ? CNG_AT_SYMLINK_FOLLOW
+                        : flagged ? CNG_AT_EMPTY_PATH
+                                  : 0,
+                        0, __NR_linkat);
+            if (!first_passed(__NR_linkat, r))
+                return r;
             long e = dirfd_verdict(a2, dp);
             return e ? e : -ENOENT;
         }

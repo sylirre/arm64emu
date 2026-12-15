@@ -4387,7 +4387,17 @@ SYSDEF(linkat) {
     int r = resolve_pin(c, d1, a1, rf, &p1, canon1);
     if (r < 0) return (u64)(s64)r;
     r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
-    if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
+    if (r < 0) {
+        /* do_linkat looks the old name up whole before it goes to the new
+         * one's directory, and the pin has only held the old one's: an old
+         * name that is not there is ENOENT whatever the new one's refusal. */
+        struct stat st;
+        if (fstatat(p1.dfd, p1.name, &st,
+                    !p1.pinned && (gf & G_AT_SYMLINK_FOLLOW) ? 0 : AT_SYMLINK_NOFOLLOW) < 0)
+            r = (int)(s64)host_err();
+        path_unpin(&p1);
+        return (u64)(s64)r;
+    }
     const char *h2 = p2.host;
     if (host_ro(c->m, h2)) {                          /* new name on a :ro bind */
         u64 e = ro_create_err(&p2);

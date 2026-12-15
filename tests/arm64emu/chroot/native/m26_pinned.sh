@@ -143,39 +143,55 @@ openat2=ok" "$out"
     # (CI's linkat(AT_EMPTY_PATH) row in m5b, on a 6.10+ kernel). The test is
     # chroot mode's own (tests/arm64emu/chroot/c/closednum.c), byte for byte
     # against the kernel, over every route the pin takes.
-    if guest_cc "$M26D/closednum" tests/arm64emu/chroot/c/closednum.c; then
+    #
+    # And a second name whose directory the pin could not open ended the call
+    # before the kernel had judged the first: renameat(closed, "a", AT_FDCWD,
+    # "nodir/b") was ENOENT for its EBADF, and so was AT_EMPTY_PATH's source
+    # on a 6.10+ kernel (m5b's link_closedfd_nodir). c/nameorder.c crosses
+    # every way for the one to fail with every way for the other; with -l too,
+    # whose rename looks at both names first.
+    for _ct in closednum nameorder; do
+        case $_ct in
+        closednum) _cd="a number just closed stays closed beside a name the pin holds" ;;
+        nameorder) _cd="the first of two names has its refusal before the second" ;;
+        esac
+        if ! guest_cc "$M26D/$_ct" "tests/arm64emu/chroot/c/$_ct.c"; then
+            skip "m26 c/$_ct: could not build tests/arm64emu/chroot/c/$_ct.c"
+            continue
+        fi
         cn_k=""
         if [ -n "$ARM64EMU_NATIVE_EMU" ]; then
-            cn_k=$(emu "$M26D/closednum" 2>/dev/null)
-        elif have cc && cc -O1 -o "$M26D/cn_host" tests/arm64emu/chroot/c/closednum.c 2>/dev/null; then
+            cn_k=$(emu "$M26D/$_ct" 2>/dev/null)
+        elif have cc && cc -O1 -o "$M26D/cn_host" "tests/arm64emu/chroot/c/$_ct.c" 2>/dev/null; then
             cn_k=$(kref "$M26D/cn_host" 2>/dev/null)
         fi
         if [ -z "$cn_k" ]; then
-            skip "closed-number leg: no host compiler for the oracle"
-        else
-            for _pf in fast walk whole; do
-                R=$(mktemp -d); mkdir -p "$R/bin" "$R/tmp"
-                cp "$M26D/closednum" "$R/bin/closednum"
-                case $_pf in
-                walk) out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/closednum 2>&1) ;;
-                whole) out=$(ARM64EMU_ROOTFD_OFF=1 m26run "$R" /bin/closednum 2>&1) ;;
-                *) out=$(m26run "$R" /bin/closednum 2>&1) ;;
-                esac
-                if [ "$out" = "$cn_k" ]; then
-                    pass=$((pass + 1))
-                    echo "  ok   m26 ($_pf) a number just closed stays closed beside a name the pin holds"
-                else
-                    fail=$((fail + 1))
-                    echo "  FAIL m26 ($_pf) a number just closed stays closed beside a name the pin holds"
-                    printf '    kernel: %s\n' "$(echo "$cn_k" | tr '\n' '|')"
-                    printf '    cng   : %s\n' "$(echo "$out" | tr '\n' '|')"
-                fi
-                rm -rf "$R"
-            done
+            skip "m26 c/$_ct: no host compiler for the oracle"
+            continue
         fi
-    else
-        skip "closed-number leg: could not build tests/arm64emu/chroot/c/closednum.c"
-    fi
+        for _pf in fast walk whole l2s; do
+            R=$(mktemp -d); mkdir -p "$R/bin" "$R/tmp"
+            cp "$M26D/$_ct" "$R/bin/$_ct"
+            case $_pf in
+            walk) out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" "/bin/$_ct" 2>&1) ;;
+            whole) out=$(ARM64EMU_ROOTFD_OFF=1 m26run "$R" "/bin/$_ct" 2>&1) ;;
+            l2s) out=$(m26run -l "$R" "/bin/$_ct" 2>&1) ;;
+            *) out=$(m26run "$R" "/bin/$_ct" 2>&1) ;;
+            esac
+            if [ "$out" = "$cn_k" ]; then
+                pass=$((pass + 1))
+                echo "  ok   m26 ($_pf) $_cd"
+            else
+                fail=$((fail + 1))
+                echo "  FAIL m26 ($_pf) $_cd"
+                printf '%s\n' "$cn_k" >"$M26D/cn.k"
+                printf '%s\n' "$out" >"$M26D/cn.o"
+                echo "    < kernel, > cng:"
+                diff "$M26D/cn.k" "$M26D/cn.o" | head -12 | sed 's/^/    /'
+            fi
+            rm -rf "$R"
+        done
+    done
 
     # The resolver's optimistic route answers a path with no link and nothing
     # of ours in it by one open of its directory, and leaves every other to
