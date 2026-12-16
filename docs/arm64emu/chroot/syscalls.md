@@ -492,7 +492,11 @@ containment.) `path_resolve` walks the guest path
   out, so the component has to be there and has to be a directory.
   `stat("/nope/..")` is `ENOENT`, `stat("/etc/passwd/..")` is `ENOTDIR`, and
   `open("/nope/../etc/passwd")` fails, where the walk used to cancel the
-  component without looking at it and answer 0 for all three. The one exemption
+  component without looking at it and answer 0 for all three. It has to be one
+  the caller may search, too, `..` being a name looked up in it, and so has the
+  directory of a final `.`: `EACCES`, which the directory itself is asked for
+  (`dir_passable`). All of it holds for a symlink's target as for the name the
+  guest wrote (`tests/arm64emu/chroot/c/wayto.c`). The one exemption
   is the directory the walk starts in (the cwd, or the dirfd's directory): a
   kernel climbs out of it through its dentry's parent whether or not it still
   exists, so `../x` from a directory since removed is still `x`
@@ -1052,7 +1056,21 @@ reference to the *mount*, not to the file — so a plain read-only open was
 otherwise enough to change the host file's metadata through a read-only bind.
 The `fchownat` hole was the quiet one: under `--fake-id`, `chattr_result` turns
 the host's own `EPERM` into a reported success, so the guest was told the change
-had taken effect).
+had taken effect). `access(W_OK)` answers `EROFS` there too, once the file's
+mode has been asked, but for a FIFO, a socket or a device, which is not on the
+mount; and the socket file an `AF_UNIX` `bind` makes is a name made like any
+other (`EADDRINUSE` for one that is taken).
+
+`EROFS` comes late. What is wrong with the flags is said first, then with the
+way to the name, then with what is there: a missing name is `ENOENT` to all but
+a call that would make it, a directory is `EISDIR` to a writable open and to
+`truncate`, a file whose mode does not allow the open is `EACCES`, and a name
+that is to be made and has a slash after it is `ENOENT` to all but `mkdir`.
+Only removing a name asks about the mount before it looks for the name, though
+not before it has found the directory. `ro_open` and `ro_create_err` hold that
+order for the calls that have one of their own, `ro_refusal` for the others;
+`tests/arm64emu/chroot/fixtures/roname.c` has a kernel's answers for 66 calls
+about 41 names.
 
 The model behind that is the kernel's: a read-only mount is judged at every
 *name* (`mnt_want_write` at open, create, unlink, rename, link, chmod, chown,
@@ -1098,10 +1116,11 @@ guest could still *obtain* a writable descriptor, or a writable alias, under a
   drops the create and the open proceeds read-only, so a kernel admits
   `open(existing, O_RDONLY|O_CREAT)` on a read-only mount, answers `O_EXCL`
   with `EEXIST` and a directory with `EISDIR`, and refuses only the create it
-  would have had to do. `openat` matches that without trusting a look before
-  the open: the host is never handed `O_CREAT` under a `:ro` bind, so a name
-  that has gone missing answers `ENOENT`, reported as the `EROFS` of the
-  create.
+  would have had to do -- and nothing at all of a FIFO, a socket or a device,
+  which a read-only mount lets be written. `openat` matches that without
+  trusting a look before the open: the host is never handed `O_CREAT` under a
+  `:ro` bind, so a name that has gone missing answers `ENOENT`, reported as the
+  `EROFS` of the create.
 - **A create on a name that exists** (`mkdir`, `mknod`, `symlink`, and the new
   name of a `link`) is `EEXIST`, not `EROFS`: `filename_create` looks the name
   up before it gives up on the mount ("don't fail immediately if it's r/o, at

@@ -414,6 +414,13 @@ static int unix_path_in(CPU *c, struct sockaddr_storage *ss, socklen_t *sl,
                          follow ? 0 : PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, pin.host, canon);
     if (r < 0) return r;
     if ((r = path_pin(c->m, canon, pin.host, &pin)) < 0) return r;
+    if (!follow) {
+        /* A bind makes a name like any other create, which a :ro bind does not
+         * let it -- and the host, seeing a writable directory, did. A taken
+         * one is EADDRINUSE here (unix_bind_bsd). */
+        r = (int)(s64)ro_create_refusal(c->m, &pin, i && gpath[i - 1] == '/', 0);
+        if (r < 0) { path_unpin(&pin); return r == -EEXIST ? -EADDRINUSE : r; }
+    }
     if (!pin.pinned) {                         /* nothing to pin (the /proc zone) */
         size_t hl = strlen(pin.host);
         if (hl + 1 > sizeof un->sun_path) { path_unpin(&pin); return -ENAMETOOLONG; }

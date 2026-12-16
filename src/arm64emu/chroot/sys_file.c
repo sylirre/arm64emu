@@ -145,6 +145,18 @@ static int pin_ro(struct Machine *m, const PathPin *p) {
     return p->l2s_ro || host_ro(m, p->host);
 }
 
+/* What a call that changes the file a pin names is told under a :ro bind: the
+ * kernel asks about the mount once the lookup has found the file
+ * (mnt_want_write in do_fchownat, chmod_common, vfs_utimes, the xattr calls),
+ * so a name that is not there is ENOENT on a read-only mount as anywhere. 0
+ * where no such bind covers it. */
+static u64 ro_refusal(struct Machine *m, const PathPin *p) {
+    if (!pin_ro(m, p)) return 0;
+    struct stat st;
+    return fstatat(p->dfd, p->name, &st, p->pinned ? AT_SYMLINK_NOFOLLOW : 0) < 0
+               ? host_err() : (u64)(s64)-EROFS;
+}
+
 /* Same question asked of an open fd, for the syscalls that name a file by
  * descriptor rather than by path. A read-only bind was only ever enforced on
  * the path-taking calls, so a guest that opened a file -- read-only was enough,
@@ -1248,10 +1260,85 @@ static const char *proc_zone_canon(const char *canon, const char *host) {
          : (proc_zone_path(host) ? host : NULL);
 }
 
+/* Is there anything in an open's flags a read-only mount has a say in? Access
+ * mode 3 is none: it checks for both and opens for neither. */
+#define G___O_TMPFILE 020000000
+static int open_asks_ro(int gflags) {
+    int acc = gflags & O_ACCMODE;
+    return !(gflags & O_PATH) && (acc == O_WRONLY || acc == O_RDWR ||
+                                  (gflags & (O_CREAT | O_TRUNC | G___O_TMPFILE)));
+}
+
+/* Such an open of a name under a :ro bind. The bind is the host's own writable
+ * directory, so what the mount would have refused is refused here, where the
+ * kernel comes to it (do_open, do_dentry_open):
+ *
+ *  - a name that is not there is EROFS to O_CREAT, and ENOENT otherwise;
+ *  - one that is there is EEXIST to O_EXCL, EISDIR if it is a directory, ELOOP
+ *    if it is a link not to be followed;
+ *  - a file is EROFS to O_TRUNC, and to a writable open once its mode allows
+ *    it: EACCES comes first, and root has none;
+ *  - O_TMPFILE is EROFS in any directory.
+ *
+ * All else opens, as it does on a mount that is read-only for real: a file
+ * that is there with O_RDONLY|O_CREAT -- how a lock file is opened -- and a
+ * FIFO, a device or a socket in any mode, which is no write to the mount.
+ *
+ * Returns the errno, 0 for an open that writes nothing, or 1 for one of what
+ * is no file, with every flag that makes or empties a name taken out of
+ * *hflags: between this look and the open the name can be removed or replaced,
+ * and the host would make it or empty it. For 1 it can still become a file
+ * opened writable, which the caller looks for (ro_opened). */
+static int ro_open(struct Machine *m, const PathPin *p, int gflags, int *hflags) {
+    int acc = gflags & O_ACCMODE, e = 0, special = 0;
+    struct stat st;
+    if (fstatat(p->dfd, p->name, &st,
+                p->pinned || (gflags & G_O_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0) < 0)
+        e = errno;
+    if (gflags & G___O_TMPFILE) e = e ? e : S_ISDIR(st.st_mode) ? EROFS : ENOTDIR;
+    else if (e) e = e == ENOENT && (gflags & O_CREAT) ? EROFS : e;
+    else if ((gflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) e = EEXIST;
+    else if (S_ISDIR(st.st_mode)) e = EISDIR;
+    else if (gflags & G_O_DIRECTORY) e = ENOTDIR;
+    else if (S_ISLNK(st.st_mode)) e = ELOOP;
+    else if (!S_ISREG(st.st_mode)) special = 1;
+    else if (gflags & O_TRUNC) e = EROFS;
+    else if (acc == O_WRONLY || acc == O_RDWR)
+        e = access_pinned(p, acc == O_RDWR ? R_OK | W_OK : W_OK) < 0 && !fake_root(m) &&
+                    (errno == EACCES || errno == EPERM)
+                ? errno : EROFS;
+    if (e) return -e;
+    *hflags &= ~(O_CREAT | O_EXCL | O_TRUNC);
+    return special;
+}
+
+/* The descriptor such an open came back with: a file after all is closed. */
+static int ro_opened(int fd) {
+    struct stat st;
+    if (fd < 0 || (fstat(fd, &st) == 0 && !S_ISREG(st.st_mode))) return fd;
+    close(fd);
+    errno = EROFS;
+    return -1;
+}
+
+/* The refusal of an open's name, when it is made here and not by the host:
+ * build_open_flags judges the flags before the name is read, so a set it does
+ * not take is EINVAL whatever the name. Which sets those are is the kernel's
+ * to say (O_CREAT|O_DIRECTORY is one since 6.4): it is asked with no directory
+ * to open anything in. */
+static u64 open_refusal(int hflags, int err) {
+    return openat(-1, ".", hflags, 0) < 0 && errno == EINVAL ? (u64)(s64)-EINVAL
+                                                             : (u64)(s64)err;
+}
+
 SYSDEF(openat) {
     PathPin pin;
     char canon[PATH_MAX];
     int gflags = (int)a2;
+    /* O_PATH drops every flag but three (build_open_flags): it makes nothing
+     * and writes nothing, whatever else is asked. */
+    if (gflags & O_PATH)
+        gflags &= O_PATH | G_O_DIRECTORY | G_O_NOFOLLOW | O_CLOEXEC;
     unsigned rf = (gflags & G_O_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
     if (gflags & O_CREAT) rf |= PATH_CREATING;   /* "/nope/" -> EISDIR, not ENOENT */
     /* O_CREAT|O_EXCL never follows a final symlink (the kernel's LOOKUP_EXCL):
@@ -1260,8 +1347,9 @@ SYSDEF(openat) {
      * exactly the race O_EXCL exists to prevent -- and a dangling link made the
      * open succeed where the kernel refuses it. */
     if ((gflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) rf |= PATH_NOFOLLOW_LAST;
+    int hflags = oflags_g2h(gflags);
     int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
-    if (r < 0) return (u64)(s64)r;
+    if (r < 0) return open_refusal(hflags, r);
     /* The kernel takes the descriptor FIRST (get_unused_fd_flags, ahead of the
      * lookup), so an open that has no descriptor to return creates nothing.
      * The pin walk's FIRST allocation is what the kernel would have handed a
@@ -1276,36 +1364,14 @@ SYSDEF(openat) {
         return (u64)(s64)-EMFILE;
     }
     const char *host = pin.host;
-    /* Write intent into a :ro bind -> EROFS: an access mode other than
-     * O_RDONLY, or O_TRUNC (which the kernel counts as write access), or a
-     * creation the open would have to perform. O_CREAT/O_TRUNC/O_ACCMODE are
-     * in the pass-through set, so the host bits apply to the guest flags
-     * unchanged.
-     *
-     * O_CREAT on a name that EXISTS is not a write: open_last_lookups drops
-     * the create (its EROFS is remembered only for the case where the lookup
-     * finds nothing) and the open proceeds read-only, so a kernel answers
-     * that open with a descriptor, O_EXCL with EEXIST, and a directory with
-     * EISDIR. Rather than trust a look before the open, the host is never
-     * handed O_CREAT here: a missing name then answers ENOENT, which is the
-     * EROFS a kernel gives for the create it would have had to do. */
-    int hflags = oflags_g2h(gflags);
-    int ro = 0;
-    if ((gflags & (O_ACCMODE | O_CREAT | O_TRUNC)) && (ro = pin_ro(c->m, &pin))) {
-        if ((gflags & O_ACCMODE) != O_RDONLY || (gflags & O_TRUNC)) {
-            path_unpin(&pin);
-            return (u64)(s64)-EROFS;
-        }
-        if (gflags & O_CREAT) {
-            struct stat est;
-            int er = fstatat(pin.dfd, pin.name, &est,
-                             pin.pinned ? AT_SYMLINK_NOFOLLOW : 0) < 0 ? errno : 0;
-            if (er == ENOENT) er = EROFS;
-            else if (!er && (gflags & O_EXCL)) er = EEXIST;
-            else if (!er && S_ISDIR(est.st_mode)) er = EISDIR;
-            if (er) { path_unpin(&pin); return (u64)(s64)-er; }
-            hflags &= ~(O_CREAT | O_EXCL);
-        }
+    int ro = -1;                   /* what ro_open said, if it was asked */
+    if (open_asks_ro(gflags) && pin_ro(c->m, &pin)) {
+        /* (A name of a group is its data file to O_NOFOLLOW as well, and taken
+         * to O_EXCL either way.) */
+        if ((gflags & G_O_NOFOLLOW) && !(rf & PATH_CREATING && gflags & O_EXCL))
+            l2s_deref_pin(c->m, &pin);
+        ro = ro_open(c->m, &pin, gflags, &hflags);
+        if (ro < 0) { path_unpin(&pin); return open_refusal(hflags, ro); }
     }
     /* maps/cmdline/mounts: the guest view. */
     const char *pcanon = proc_zone_canon(canon, host);
@@ -1345,9 +1411,6 @@ SYSDEF(openat) {
                       * and O_NOFOLLOW is what refuses to walk into it. */
                      hflags | (pin.pinned ? O_NOFOLLOW : 0),
                      (mode_t)a3);
-    /* The name went missing between the look above and the open: still the
-     * create a read-only mount refuses. */
-    if (fd < 0 && errno == ENOENT && ro && (gflags & O_CREAT)) errno = EROFS;
     /* A guest that passed O_NOFOLLOW about one of the emulated-hardlink
      * scheme's names has just been told ELOOP about a name that is a regular
      * file to it, and that a host with real hardlinks would have opened. Only
@@ -1360,6 +1423,10 @@ SYSDEF(openat) {
         else
             errno = ELOOP;   /* not a group: the lookup's own misses are not the answer */
     }
+    if (ro > 0) fd = ro_opened(fd);
+    /* The name went missing between ro_open's look and the open: still the
+     * create a read-only mount refuses. */
+    if (fd < 0 && errno == ENOENT && ro >= 0 && (gflags & O_CREAT)) errno = EROFS;
     {   /* Close the pin before anything else allocates a descriptor. */
         int e = errno, dfd = pin.dfd;
         path_unpin(&pin);
@@ -1971,7 +2038,23 @@ static u64 access_synth(CPU *c, const char *pcanon, int nofollow, int mode,
                                     (u32)st.st_mode, mode);
 }
 
+/* access(2) for writing under a :ro bind is EROFS once the file's own mode
+ * allows it (do_faccessat) -- which is what `test -w` and a program looking for
+ * a directory it can write to go by; the host sees the writable directory the
+ * bind is made of. Not for a FIFO, a socket or a device: writing to one writes
+ * nothing to the mount. */
+static u64 access_ro(struct Machine *m, const PathPin *p, int mode, u64 ret) {
+    struct stat st;
+    if (ret || !(mode & W_OK) || !pin_ro(m, p)) return ret;
+    if (fstatat(p->dfd, p->name, &st, p->pinned ? AT_SYMLINK_NOFOLLOW : 0) == 0 &&
+        (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode) ||
+         S_ISBLK(st.st_mode)))
+        return 0;
+    return (u64)(s64)-EROFS;
+}
+
 SYSDEF(faccessat) {
+    if ((unsigned)a2 & ~7u) return (u64)(s64)-EINVAL;   /* before the name is read */
     PathPin pin;
     char canon[PATH_MAX];
     int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, canon);
@@ -1980,6 +2063,7 @@ SYSDEF(faccessat) {
                             : access_host(&pin, (int)a2);
     const char *pcanon = proc_zone_canon(canon, pin.host);
     if (pcanon) ret = access_synth(c, pcanon, 0, (int)a2, 0, ret);
+    ret = access_ro(c->m, &pin, (int)a2, ret);
     path_unpin(&pin);
     return ret;
 }
@@ -1996,7 +2080,8 @@ SYSDEF(faccessat2) {
      * unreadable, silently verified against /dev/null instead, and every
      * InRelease signature came back NO_PUBKEY. */
     unsigned gf = (unsigned)a3;
-    if (gf & ~(unsigned)(G_AT_SYMLINK_NOFOLLOW | G_AT_EACCESS))
+    if (((unsigned)a2 & ~7u) ||
+        (gf & ~(unsigned)(G_AT_SYMLINK_NOFOLLOW | G_AT_EACCESS)))
         return (u64)(s64)-EINVAL;
     PathPin pin;
     char canon[PATH_MAX];
@@ -2015,6 +2100,7 @@ SYSDEF(faccessat2) {
     if (pcanon)
         ret = access_synth(c, pcanon, (gf & G_AT_SYMLINK_NOFOLLOW) != 0, (int)a2,
                            (gf & G_AT_EACCESS) != 0, ret);
+    ret = access_ro(c->m, &pin, (int)a2, ret);
     path_unpin(&pin);
     return ret;
 }
@@ -2548,9 +2634,8 @@ SYSDEF(setxattr) {   /* (path, name, value, size, flags) — follow */
     int r = resolve_at_spell(c, G_AT_FDCWD, a0, 0, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
-    u64 ret = nn < 0            ? (u64)(s64)nn
-            : pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : xattr_write(c, spell, -1, !pin.pinned, name, a2, a3, (int)a4);
+    u64 ret = nn < 0 ? (u64)(s64)nn : ro_refusal(c->m, &pin);
+    if (!ret) ret = xattr_write(c, spell, -1, !pin.pinned, name, a2, a3, (int)a4);
     path_unpin(&pin);
     return ret;
 }
@@ -2560,9 +2645,8 @@ SYSDEF(lsetxattr) {  /* (path, name, value, size, flags) — nofollow */
     int r = resolve_at_spell_nofollow(c, G_AT_FDCWD, a0, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
-    u64 ret = nn < 0            ? (u64)(s64)nn
-            : pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : xattr_write(c, spell, -1, 0, name, a2, a3, (int)a4);
+    u64 ret = nn < 0 ? (u64)(s64)nn : ro_refusal(c->m, &pin);
+    if (!ret) ret = xattr_write(c, spell, -1, 0, name, a2, a3, (int)a4);
     path_unpin(&pin);
     return ret;
 }
@@ -2579,10 +2663,9 @@ SYSDEF(removexattr) {  /* (path, name) — follow */
     int r = resolve_at_spell(c, G_AT_FDCWD, a0, 0, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
-    u64 ret = nn < 0                  ? (u64)(s64)nn
-            : pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : (pin.pinned ? lremovexattr(spell, name)
-                          : removexattr(spell, name)) < 0 ? host_err() : 0;
+    u64 ret = nn < 0 ? (u64)(s64)nn : ro_refusal(c->m, &pin);
+    if (!ret && (pin.pinned ? lremovexattr(spell, name) : removexattr(spell, name)) < 0)
+        ret = host_err();
     path_unpin(&pin);
     return ret;
 }
@@ -2592,9 +2675,8 @@ SYSDEF(lremovexattr) { /* (path, name) — nofollow */
     int r = resolve_at_spell_nofollow(c, G_AT_FDCWD, a0, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
-    u64 ret = nn < 0                  ? (u64)(s64)nn
-            : pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : lremovexattr(spell, name) < 0 ? host_err() : 0;
+    u64 ret = nn < 0 ? (u64)(s64)nn : ro_refusal(c->m, &pin);
+    if (!ret && lremovexattr(spell, name) < 0) ret = host_err();
     path_unpin(&pin);
     return ret;
 }
@@ -4056,17 +4138,25 @@ SYSDEF(umount2) {
     return (u64)(s64)bind_remove(m, canon);
 }
 
-/* What a create (mkdir, mknod, symlink, link) is told on a read-only mount.
- * The kernel's filename_create looks the name up BEFORE it gives up on the
- * mount -- "don't fail immediately if it's r/o, at least try to report other
- * errors" -- so a name that is already there is EEXIST and only a free one is
- * EROFS. Callers lean on the difference: bubblewrap mkdir()s every mount point
- * and tolerates EEXIST, so --ro-bind / / --tmpfs /tmp died of the EROFS on a
- * /tmp that was there. Takes the pin of the new name; returns -errno. */
-static u64 ro_create_err(const PathPin *pin) {
+/* What a create (mkdir, mknod, symlink, link, an AF_UNIX bind) is told on a
+ * read-only mount. The kernel's filename_create looks the name up BEFORE it
+ * gives up on the mount -- "don't fail immediately if it's r/o, at least try
+ * to report other errors" -- so a name that is already there is EEXIST, one
+ * that cannot be looked up is the lookup's error, a free one with a slash
+ * after it is ENOENT to every call but mkdir, and only what is left is EROFS.
+ * Callers lean on the difference: bubblewrap mkdir()s every mount point and
+ * tolerates EEXIST, so --ro-bind / / --tmpfs /tmp died of the EROFS on a /tmp
+ * that was there. Takes the pin of the new name; returns -errno. */
+static u64 ro_create_err(const PathPin *pin, int slash, int dir) {
     struct stat st;
-    return fstatat(pin->dfd, pin->name, &st, AT_SYMLINK_NOFOLLOW) == 0
-               ? (u64)(s64)-EEXIST : (u64)(s64)-EROFS;
+    if (fstatat(pin->dfd, pin->name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        return (u64)(s64)-EEXIST;
+    return errno != ENOENT ? host_err()
+         : slash && !dir   ? (u64)(s64)-ENOENT : (u64)(s64)-EROFS;
+}
+
+u64 ro_create_refusal(struct Machine *m, const PathPin *pin, int slash, int dir) {
+    return host_ro(m, pin->host) ? ro_create_err(pin, slash, dir) : 0;
 }
 
 /* The name a create (mkdir, mknod, symlink, link's new name), a removal or
@@ -4093,11 +4183,20 @@ static const char *pin_host_name(CPU *c, u64 path_va, const PathPin *p, char *bu
 }
 
 SYSDEF(mknodat) {
+    /* may_mknod, ahead of the name: no directory is made this way, and a type
+     * that is none is refused. */
+    unsigned type = (unsigned)a2 & S_IFMT;
+    if (type == S_IFDIR) return (u64)(s64)-EPERM;
+    if (type && type != S_IFREG && type != S_IFIFO && type != S_IFSOCK &&
+        type != S_IFCHR && type != S_IFBLK)
+        return (u64)(s64)-EINVAL;
     PathPin pin;
     char hname[PATH_MAX];
     int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    if (host_ro(c->m, pin.host)) { u64 e = ro_create_err(&pin); path_unpin(&pin); return e; }
+    const char *hn = pin_host_name(c, a1, &pin, hname);
+    u64 ro = ro_create_refusal(c->m, &pin, hn == hname, 0);
+    if (ro) { path_unpin(&pin); return ro; }
     /* Pass the guest-supplied dev straight to the raw host syscall: it is
      * already in the kernel's major:minor encoding, and glibc's mknod()
      * wrapper would re-encode it. Unprivileged callers (this emulator) can
@@ -4105,8 +4204,7 @@ SYSDEF(mknodat) {
      * nodes fail with EPERM, exactly as on a real unprivileged host. */
     /* mknod never follows a final symlink, so the pinned parent is the whole
      * guarantee. */
-    u64 ret = syscall(SYS_mknodat, pin.dfd, pin_host_name(c, a1, &pin, hname),
-                      (unsigned)a2, (unsigned)a3) < 0
+    u64 ret = syscall(SYS_mknodat, pin.dfd, hn, (unsigned)a2, (unsigned)a3) < 0
                   ? host_err() : 0;
     path_unpin(&pin);
     return ret;
@@ -4117,9 +4215,9 @@ SYSDEF(mkdirat) {
     char hname[PATH_MAX];
     int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    u64 ret = host_ro(c->m, pin.host) ? ro_create_err(&pin)
-            : mkdirat(pin.dfd, pin_host_name(c, a1, &pin, hname), (mode_t)a2) < 0
-                  ? host_err() : 0;
+    u64 ret = ro_create_refusal(c->m, &pin, 0, 1);   /* (a slash is mkdir's to have) */
+    if (!ret && mkdirat(pin.dfd, pin_host_name(c, a1, &pin, hname), (mode_t)a2) < 0)
+        ret = host_err();
     path_unpin(&pin);
     return ret;
 }
@@ -4161,7 +4259,15 @@ SYSDEF(unlinkat) {
         return (u64)(s64)(!flags ? -EISDIR : lk == LAST_IS_DOTDOT ? -ENOTEMPTY
                           : lk == LAST_IS_DOT ? -EINVAL : -EBUSY);
     }
-    if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
+    if (host_ro(c->m, pin.host)) {
+        /* The mount is asked about before the name is looked for: EROFS even
+         * for one that is not there, once its directory may be searched. */
+        int e = pin.pinned && faccessat(pin.dfd, ".", F_OK, 0) < 0 && errno == EACCES &&
+                        !fake_root(c->m)
+                    ? EACCES : EROFS;
+        path_unpin(&pin);
+        return (u64)(s64)-e;
+    }
 #ifdef L2S_ENABLED
     /* A name of a group (ours or proot's) takes one off the count when it
      * goes -- after it is gone, never before -- and the last takes the data
@@ -4364,6 +4470,7 @@ SYSDEF(symlinkat) {
     PathPin pin;
     long n = copy_str_from_guest(c, target, a0, sizeof target);
     if (n < 0) return (u64)(s64)n;
+    if (n == 0) return (u64)(s64)-ENOENT;   /* getname's, before the new name is read */
 #ifdef L2S_ENABLED
     /* --link2symlink: the emulation recognizes its links by their target, so
      * a guest link whose target's last component is in the ".l2s." grammar
@@ -4380,9 +4487,9 @@ SYSDEF(symlinkat) {
     int r = resolve_pin(c, (int)(s32)a1, a2, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
     /* The link *content* is stored as the guest wrote it. */
-    u64 ret = host_ro(c->m, pin.host) ? ro_create_err(&pin)
-            : symlinkat(target, pin.dfd, pin_host_name(c, a2, &pin, hname)) < 0
-                  ? host_err() : 0;
+    const char *hn = pin_host_name(c, a2, &pin, hname);
+    u64 ret = ro_create_refusal(c->m, &pin, hn == hname, 0);
+    if (!ret && symlinkat(target, pin.dfd, hn) < 0) ret = host_err();
     path_unpin(&pin);
     return ret;
 }
@@ -4452,7 +4559,7 @@ SYSDEF(linkat) {
     int mnt1 = proc_zone_path(p1.host) ? -2 : bind_slot_of_canon(canon1);
     if (ro2 || (mnt1 != -2 && mnt1 != bind_slot_of_canon(canon2)) || host_ro(c->m, p1.host)) {
         u64 e = link_old_err(&p1, gf);
-        if (!e) e = ro_create_err(&p2);
+        if (!e) e = ro_create_err(&p2, 0, 0);
         if (e == (u64)(s64)-EROFS && !ro2) e = (u64)(s64)-EXDEV;
         path_unpin(&p1); path_unpin(&p2);
         return e;
@@ -4528,10 +4635,21 @@ SYSDEF(ftruncate) {
 }
 
 SYSDEF(truncate) {
+    if ((s64)a1 < 0) return (u64)(s64)-EINVAL;   /* before the name is read */
     PathPin pin;
     int r = resolve_pin(c, G_AT_FDCWD, a0, 0, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    if (pin_ro(c->m, &pin)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
+    u64 ro = ro_refusal(c->m, &pin);
+    if (ro) {
+        /* What is no file is refused for that, ahead of the mount. */
+        struct stat st;
+        if (ro == (u64)(s64)-EROFS &&
+            fstatat(pin.dfd, pin.name, &st, pin.pinned ? AT_SYMLINK_NOFOLLOW : 0) == 0 &&
+            !S_ISREG(st.st_mode))
+            ro = (u64)(s64)(S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL);
+        path_unpin(&pin);
+        return ro;
+    }
     /* truncate(2) follows the final component and has no way to be told not
      * to, so the component itself is pinned and named by its descriptor: that
      * magic link resolves to the inode the walk found, whatever the tree looks
@@ -4578,7 +4696,8 @@ SYSDEF(fchmodat) {
     PathPin pin;
     int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    if (pin_ro(c->m, &pin)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
+    u64 ro = ro_refusal(c->m, &pin);
+    if (ro) { path_unpin(&pin); return ro; }
     /* The path spelling of one of our own fds: same object, same answer as
      * fchmod above, and on the host this exists for the path form is refused
      * as flatly as the fd one. */
@@ -4631,10 +4750,10 @@ SYSDEF(fchownat) {
      * group shares (l2s_deref_pin). */
     if (gf & G_AT_SYMLINK_NOFOLLOW) l2s_deref_pin(c->m, &pin);
     int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
-    u64 ret = pin_ro(c->m, &pin)
-                  ? (u64)(s64)-EROFS
-                  : chattr_result(c->m, fchownat(pin.dfd, pin.name, (uid_t)a2,
-                                                 (gid_t)a3, hf));
+    u64 ret = ro_refusal(c->m, &pin);
+    if (!ret)
+        ret = chattr_result(c->m, fchownat(pin.dfd, pin.name, (uid_t)a2,
+                                           (gid_t)a3, hf));
     path_unpin(&pin);
     return ret;
 }
@@ -4668,6 +4787,7 @@ static int utime_nsec_valid(s64 n) {
  * ENOENT, so a guest's futimens(2) of an O_PATH descriptor never landed. */
 SYSDEF(utimensat) {
     struct timespec ts[2], *tsp = NULL;
+    u64 ro_err = (u64)(s64)-EROFS;   /* a :ro bind's, after a bad field's */
     if (a2) {
         GTimespec g[2];
         if (copy_from_guest(c, g, a2, sizeof g) < 0) return (u64)(s64)-EFAULT;
@@ -4675,7 +4795,7 @@ SYSDEF(utimensat) {
         ts[0].tv_sec = (time_t)g[0].tv_sec; ts[0].tv_nsec = (long)g[0].tv_nsec;
         ts[1].tv_sec = (time_t)g[1].tv_sec; ts[1].tv_nsec = (long)g[1].tv_nsec;
         if (!utime_nsec_valid(g[0].tv_nsec) || !utime_nsec_valid(g[1].tv_nsec))
-            ts[0].tv_nsec = ts[1].tv_nsec = -1;
+            ts[0].tv_nsec = ts[1].tv_nsec = -1, ro_err = (u64)(s64)-EINVAL;
         tsp = ts;
     }
     unsigned gf = (unsigned)a3;
@@ -4684,7 +4804,7 @@ SYSDEF(utimensat) {
     if (a1 == 0) {   /* NULL path: the descriptor itself */
         if (dfd == G_AT_FDCWD) return (u64)(s64)-EFAULT;
         if (gf) return (u64)(s64)-EINVAL;
-        if (fd_ro(c->m, dfd)) return (u64)(s64)-EROFS;
+        if (fd_ro(c->m, dfd)) return ro_err;
         return futimens(dfd, tsp) < 0 ? host_err() : 0;
     }
     char gpath[PATH_MAX];
@@ -4693,7 +4813,7 @@ SYSDEF(utimensat) {
     if (n == 0 && (gf & G_AT_EMPTY_PATH) && dfd != G_AT_FDCWD) {
         /* Named by descriptor, so the bind is asked about the fd (fchownat's
          * AT_EMPTY_PATH form does the same; there is no path for host_ro). */
-        if (fd_ro(c->m, dfd)) return (u64)(s64)-EROFS;
+        if (fd_ro(c->m, dfd)) return ro_err;
         return utimensat(dfd, "", tsp, AT_EMPTY_PATH) < 0 ? host_err() : 0;
     }
     PathPin pin;
@@ -4714,8 +4834,9 @@ SYSDEF(utimensat) {
      * returned 0 and moved a timestamp nothing could ever read back. */
     if (gf & G_AT_SYMLINK_NOFOLLOW) l2s_deref_pin(c->m, &pin);
     int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
-    u64 ret = pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : utimensat(pin.dfd, pin.name, tsp, hf) < 0 ? host_err() : 0;
+    u64 ret = ro_refusal(c->m, &pin);
+    if (ret == (u64)(s64)-EROFS) ret = ro_err;
+    else if (!ret && utimensat(pin.dfd, pin.name, tsp, hf) < 0) ret = host_err();
     path_unpin(&pin);
     return ret;
 }

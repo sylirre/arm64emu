@@ -1473,14 +1473,16 @@ static int path_wants_dir(const char *s) {
  * the parent, which must be there (ENOENT) and be a directory (ENOTDIR)
  * whatever the call -- mkdir("nope/.") makes nothing -- and the rules for a
  * name written with a trailing slash do not apply. The root itself ("/",
- * "//") is no name either, and is no "." (path_root_last). */
+ * "//") is no name either, and is no "." (path_root_last). 1 for ".", which
+ * is looked up in the directory it names, 2 for "..", which has left one. */
 static int path_last_dot(const char *s) {
     size_t n = strlen(s);
     while (n && s[n - 1] == '/') n--;
     if (!n) return 0;
     size_t b = n;
     while (b && s[b - 1] != '/') b--;
-    return (n - b == 1 && s[b] == '.') || (n - b == 2 && s[b] == '.' && s[b + 1] == '.');
+    if (s[b] != '.') return 0;
+    return n - b == 1 ? 1 : n - b == 2 && s[b + 1] == '.' ? 2 : 0;
 }
 
 static int path_root_last(const char *s) {
@@ -1619,6 +1621,39 @@ static int host_stat(const struct Machine *m, const char *host, struct stat *st)
     fdwin_leave();
     errno = e;
     return r;
+}
+
+/* May the walk go on from the directory at host path `host`, which is what a
+ * kernel settles (link_path_walk's may_lookup) before it looks at any name in
+ * it, "." and ".." included? 0, or -errno: it is not there, it is no
+ * directory, or it may not be searched. The name asked for is "<host>/.",
+ * which takes all three and nothing more of it -- a stat would be told of a
+ * directory that cannot be entered, and refused by an SELinux policy that
+ * lets one be walked through.
+ *
+ * Root searches any directory. The host does not know the guest's fake root
+ * for one, so its EACCES stands only where the directory itself could not be
+ * reached: what lies in it the host refuses the guest anyhow, and what ".."
+ * leads to need not be. */
+static int dir_passable(const struct Machine *m, const char *host) {
+    char p[PATH_MAX + 2];
+    size_t n = strlen(host);
+    memcpy(p, host, n);
+    strcpy(p + n, n && host[n - 1] == '/' ? "." : "/.");
+    const char *rest = held_rest(m, p);
+    int r;
+    if (rest) {
+        fdwin_enter();
+        int rfd = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+        r = (rfd >= 0 ? faccessat(rfd, rest, F_OK, 0) : access(p, F_OK)) < 0 ? -errno : 0;
+        fdwin_leave();
+    } else {
+        r = access(p, F_OK) < 0 ? -errno : 0;
+    }
+    if (r != -EACCES || !fake_root(m)) return r;
+    struct stat st;
+    if (host_stat(m, host, &st) != 0) return -errno;
+    return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
 }
 
 /* ---- symlink-safe pinning ------------------------------------------------
@@ -2560,20 +2595,19 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
                 if (fast) { *fast = 0; return 0; }
                 /* ".." is not a lexical erasure: link_path_walk steps INTO the
                  * component before it climbs back out, so the component has
-                 * to be there, and has to be a directory -- stat("/nope/..")
-                 * is ENOENT and stat("/etc/passwd/..") is ENOTDIR, where the
-                 * fold used to answer 0 for both and open("/nope/../etc/
-                 * passwd") succeeded. Asked of the component's own host path
-                 * (a symlink there has been spliced away by now, so this is
-                 * the thing itself); the trusted prefix is exempt, being the
-                 * directory the walk started in. */
-                if (depth > trusted) {
-                    r = canon_to_host(m, canon, hostbuf, NULL, NULL);
-                    if (r < 0) return r;
-                    struct stat dst;
-                    if (host_stat(m, hostbuf, &dst) != 0) return -errno;
-                    if (!S_ISDIR(dst.st_mode)) return -ENOTDIR;
-                }
+                 * to be there, has to be a directory and has to be one that
+                 * may be searched -- stat("/nope/..") is ENOENT,
+                 * stat("/etc/passwd/..") is ENOTDIR, where the fold used to
+                 * answer 0 for both and open("/nope/../etc/passwd")
+                 * succeeded, and "private/.." is EACCES, where a stat of the
+                 * component said it was there. Asked of the component's own
+                 * host path (a symlink there has been spliced away by now, so
+                 * this is the thing itself). The trusted prefix, being the
+                 * directory the walk started in, is asked only whether it may
+                 * be searched. */
+                r = canon_to_host(m, canon, hostbuf, NULL, NULL);
+                if (r == 0) r = dir_passable(m, hostbuf);
+                if (r < 0 && (depth > trusted || r == -EACCES)) return r;
                 canon_pop(canon);                        /* clamp at chroot root */
                 if (--depth < trusted) trusted = depth;
             }
@@ -2715,13 +2749,16 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
             size_t dl = cut == host_out ? 1 : (size_t)(cut - host_out);
             memcpy(dir, host_out, dl);
             dir[dl] = 0;
-            if (host_stat(m, dir, &st) != 0) return -errno;
-            return S_ISDIR(st.st_mode) ? -EISDIR : -ENOTDIR;
+            r = dir_passable(m, dir);
+            return r < 0 ? r : -EISDIR;
         }
-        if (host_stat(m, host_out, &st) == 0) {
+        if (dot_last == 1) {             /* looked up in the directory it is */
+            r = dir_passable(m, host_out);
+            if (r < 0) return r;
+        } else if (host_stat(m, host_out, &st) == 0) {
             if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
         } else if (dot_last) {
-            return -errno;   /* the directory a final "." or ".." is looked up in */
+            return -errno;               /* where a final ".." came out */
         } else if (flags & PATH_CREATING) {
             /* Nothing there and the caller would create it: a trailing slash
              * names a directory, and creating one is not open(2)'s job. */

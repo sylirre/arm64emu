@@ -3451,6 +3451,38 @@ if [ -d "$ALPINE" ]; then
         skip_build "fixtures/roorder"
     fi
 fi
+# The calls with one name, the name under a :ro bind or leading there: what
+# each says before it comes to the mount, which is asked about last, and what
+# it does not refuse at all (an O_CREAT open of a file that is there). The
+# fixture makes the tree itself, through a bind that may be written.
+if [ -d "$ALPINE" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/roname.bin \
+            tests/arm64emu/chroot/fixtures/roname.c 2>/dev/null &&
+       cp build/tests/arm64emu/chroot/fixtures/roname.bin "$ALPINE/tmp/roname.bin"; then
+        ROSRC="$ARM64EMU_TEST_ROOT/roname_src"
+        rm -rf "$ROSRC" "$ALPINE/tmp/roname"; mkdir -p "$ROSRC" "$ALPINE/tmp/roname"
+        got=$("$EMU" chroot --bind "$ROSRC:/ro" "$ALPINE" \
+              /tmp/roname.bin /ro /tmp/roname setup 2>/dev/null)
+        fixture_verdict "roname: the tree is made" "tree=ok" "$got"
+        was=$(ls -lR "$ROSRC" 2>/dev/null; cat "$ROSRC/f")
+        for pf in "" 1; do
+            got=$(env ${pf:+ARM64EMU_PATHFAST_OFF=$pf} "$EMU" chroot --bind "$ROSRC:/ro:ro" "$ALPINE" \
+                  /tmp/roname.bin /ro /tmp/roname 2>/dev/null)
+            fixture_verdict "roname${pf:+ (walk-tier)}" "calls=2706 bad=0" "$got"
+        done
+        fixture_verdict "roname: the :ro directory is as it was" "$was" \
+            "$(ls -lR "$ROSRC" 2>/dev/null; cat "$ROSRC/f")"
+        chmod -R u+rwx "$ROSRC"
+        rm -rf "$ROSRC" "$ALPINE/tmp/roname" "$ALPINE/tmp/roname.bin"
+        fx_rm build/tests/arm64emu/chroot/fixtures/roname.bin
+    else
+        skip_build "fixtures/roname"
+    fi
+fi
+# A /proc file is the same one through a link to it or to /proc, and over a
+# "..". qemu-user goes by the name as it is written.
+check_fixture procvialink $'version: link=same through=same dotdot=same both=same\nself/cmdline: link=same through=same dotdot=same both=same\nself/mounts: link=same through=same dotdot=same both=same\nself/environ: link=same through=same dotdot=same both=same\nexe: same\nclean=0' \
+    "ARM64EMU_PATHFAST_OFF=1" "walk-tier"
 check_fixture robust $'get0 rc=0 len=24\nset_badlen rc=-1 err=22\nkept rc=0 same=1\nset rc=0\nget rc=0 head=0x12340 len=24\nget_nopid rc=-1 err=3'
 # SO_GET_FILTER answers in instructions what it was asked in bytes, so the
 # caller's optlen bounds nothing the kernel writes: a 600-instruction filter

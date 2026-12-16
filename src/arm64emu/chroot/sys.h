@@ -501,6 +501,11 @@ static inline int resolve_pin(CPU *c, int dirfd, u64 path_va, unsigned rflags,
     return r;
 }
 
+/* What making the pinned name is told under a :ro bind, 0 where none covers it
+ * (sys_file.c); `slash` is whether the guest wrote one after the name, `dir`
+ * whether a directory is being made. */
+u64 ro_create_refusal(struct Machine *m, const PathPin *pin, int slash, int dir);
+
 /* Resolve, pin, and spell the target as a path for the syscalls that have no
  * *at form at all (the xattr family, inotify_add_watch): the pinned parent is
  * named by its own descriptor, so only the final component is resolved by name
@@ -587,13 +592,15 @@ static inline int access_pinned(const PathPin *p, int mode) {
  * the emulator's own identity, and the owner the guest sees is the remapped
  * one (remap_uid/remap_gid) it sees in every stat. Root's bypass is the
  * kernel's own: CAP_DAC_OVERRIDE grants read and write whatever the mode says,
- * and execute only where at least one execute bit is set. */
+ * and execute only where at least one execute bit is set -- or where the file
+ * is a directory, which root may always search. */
 static inline int mode_access_ok(u32 uid, u32 gid, const u32 *groups, int ngroups,
                                  u32 fowner, u32 fgroup, u32 fmode, int mode) {
     unsigned want = ((mode & R_OK) ? 4u : 0u) | ((mode & W_OK) ? 2u : 0u) |
                     ((mode & X_OK) ? 1u : 0u);
     if (!want) return 0;              /* F_OK: existence, and it was stat'able */
-    if (uid == 0) return ((want & 1u) && !(fmode & 0111u)) ? -EACCES : 0;
+    if (uid == 0)
+        return ((want & 1u) && !(fmode & 0111u) && !S_ISDIR(fmode)) ? -EACCES : 0;
     unsigned grant;
     if (uid == fowner) grant = (fmode >> 6) & 7u;
     else {
