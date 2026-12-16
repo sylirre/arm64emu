@@ -441,6 +441,9 @@ struct cng_res_limit {
      * past, on the way to a ".." (dir_passable in dispatch.c). */
     unsigned lax : 1;           /* go on, as if it had been searched */
     char *refused;              /* [CNG_PATH_MAX], or 0: its host path */
+    char *canon;                /* [CNG_PATH_MAX], or 0: the canonical guest name
+                                 * the walk came out at, left alone where it
+                                 * came out at none (a /proc link) */
 };
 
 /* Resolve a guest path to a host path, following symlinks within the guest

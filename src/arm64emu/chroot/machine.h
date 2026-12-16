@@ -1687,6 +1687,11 @@ int bind_locked(int i);
 int bind_count(void);
 int bind_get(int i, char *guest_out, char *host_out, int *ro_out);
 int bind_slot_of_canon(const char *canon);
+/* Is this canonical guest path a mount point itself -- a --bind's, or one the
+ * guest mounted -- and not just something in a mount? 1 with the host path of
+ * the directory the name is in (`dir`, >= PATH_MAX): the mount a removal or a
+ * rename of the name would write to is that one's. */
+int path_mount_point(struct Machine *m, const char *canon, char *dir);
 
 /* proctab.c: cross-process guest-PID registry in shared memory. Each guest
  * process publishes its NUL-joined argv, guest exe path, cwd, NUL-joined

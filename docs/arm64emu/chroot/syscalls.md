@@ -1269,12 +1269,18 @@ copy of the table (`bindtab_unshare`) that its own fork children keep sharing, s
 a sandbox's mounts and re-rooting stay invisible to the rest of the session.
 Each mount records its position in a session-wide stack, so two mounts at one
 point resolve to the topmost and `umount` uncovers the one underneath — which is
-what makes `pivot_root`'s idiom below work. The model has no real mounts, so two caveats stand: a
-bind mountpoint is not protected from `rmdir`, and reverse mapping (`getcwd`,
-`/proc/self/fd/N`) of a source that shares a host inode with another path prefers
-the bind view — an inherent limit of prefix-based reverse mapping, already true
-of CLI binds, and softened for descriptors by *the name a descriptor was opened
-under* (below).
+what makes `pivot_root`'s idiom below work. The model has no real mounts, so
+what a mount does to the names around it is the emulator's to say. A mount point
+cannot be removed, renamed or replaced: the name resolves to the root of the
+mount, to the host an ordinary directory, and `rmdir` of a mount point removed
+the directory that was bound there, outside the rootfs. `path_mount_point` tells
+such a name, and `unlinkat` and the renames answer `EBUSY` in the kernel's
+order, where the mount asked about is the one the name is *in*
+(`tests/arm64emu/chroot/fixtures/mountpoint.c`). One caveat stands: reverse
+mapping (`getcwd`, `/proc/self/fd/N`) of a source that shares a host inode with
+another path prefers the bind view — an inherent limit of prefix-based reverse
+mapping, already true of CLI binds, and softened for descriptors by *the name a
+descriptor was opened under* (below).
 
 **`chroot(2)`** (`sys_chroot`) re-roots the guest into a subtree. It stores the
 resolved, canonical, namespace-absolute target in `m->chroot_base`, and

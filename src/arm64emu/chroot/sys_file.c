@@ -4238,13 +4238,54 @@ static int last_kind(CPU *c, u64 path_va) {
     return !strcmp(base, ".") ? LAST_IS_DOT : !strcmp(base, "..") ? LAST_IS_DOTDOT : LAST_NAME;
 }
 
+/* What removing a mount point is told, or 0 for a name that is none. What the
+ * resolver makes of one is the mount's root, which to the host is an ordinary
+ * directory of somebody else's: rmdir("/media") removed the one that was bound
+ * there, where the kernel answers EBUSY (do_rmdir's and do_unlinkat's order).
+ * `slash`: the guest wrote one after the name. */
+static int mount_point_unlink_err(struct Machine *m, const PathPin *p, const char *canon,
+                                  int slash, int rmdir) {
+    char dir[PATH_MAX];
+    struct stat st;
+    if (!path_mount_point(m, canon, dir)) return 0;
+    if (host_ro(m, dir)) return -EROFS;
+    if (fstatat(p->dfd, p->name, &st, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
+    if (S_ISDIR(st.st_mode)) return rmdir ? -EBUSY : -EISDIR;
+    return rmdir || slash ? -ENOTDIR : -EBUSY;
+}
+
+/* A rename with a mount point at either end: 1 with the answer in *ret, in
+ * do_renameat2's order; 0 where neither is one. */
+static int rename_mount_point(struct Machine *m, const PathPin *p1, const char *canon1,
+                              const PathPin *p2, const char *canon2, unsigned fl, int *ret) {
+    char d1[PATH_MAX], d2[PATH_MAX];
+    int mp1 = path_mount_point(m, canon1, d1), mp2 = path_mount_point(m, canon2, d2);
+    if (!mp1 && !mp2) return 0;
+    int ro1 = host_ro(m, mp1 ? d1 : p1->host), ro2 = host_ro(m, mp2 ? d2 : p2->host);
+    struct stat s1, s2;
+    int e1 = fstatat(p1->dfd, p1->name, &s1, AT_SYMLINK_NOFOLLOW) < 0 ? -errno : 0;
+    int e2 = fstatat(p2->dfd, p2->name, &s2, AT_SYMLINK_NOFOLLOW) < 0 ? -errno : 0;
+    int noreplace = fl & 1, exch = fl & 2;
+    *ret = ro1 && ro2                ? -EROFS
+         : ro1 || ro2                ? -EXDEV
+         : e1                        ? e1
+         : e2 && e2 != -ENOENT       ? e2
+         : !e2 && noreplace          ? -EEXIST
+         : e2 && exch                ? -ENOENT
+         : !strcmp(canon1, canon2)   ? 0
+         : !e2 && !exch && S_ISDIR(s1.st_mode) != S_ISDIR(s2.st_mode)
+                                     ? (S_ISDIR(s1.st_mode) ? -ENOTDIR : -EISDIR)
+                                     : -EBUSY;
+    return 1;
+}
+
 SYSDEF(unlinkat) {
     /* The one flag, judged before the name is even read (sys_unlinkat). A
      * stray bit used to be ignored and the file removed all the same. */
     if ((unsigned)a2 & ~(unsigned)G_AT_REMOVEDIR) return (u64)(s64)-EINVAL;
     PathPin pin;
-    char hname[PATH_MAX];
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, NULL);
+    char hname[PATH_MAX], canon[PATH_MAX];
+    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, canon);
     if (r < 0) return (u64)(s64)r;
     int flags = ((unsigned)a2 & G_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
     /* A final component that is no name is refused once its parent is found
@@ -4258,6 +4299,11 @@ SYSDEF(unlinkat) {
         path_unpin(&pin);
         return (u64)(s64)(!flags ? -EISDIR : lk == LAST_IS_DOTDOT ? -ENOTEMPTY
                           : lk == LAST_IS_DOT ? -EINVAL : -EBUSY);
+    }
+    const char *hn = pin_host_name(c, a1, &pin, hname);
+    if ((r = mount_point_unlink_err(c->m, &pin, canon, hn == hname, flags)) < 0) {
+        path_unpin(&pin);
+        return (u64)(s64)r;
     }
     if (host_ro(c->m, pin.host)) {
         /* The mount is asked about before the name is looked for: EROFS even
@@ -4277,7 +4323,7 @@ SYSDEF(unlinkat) {
     if (c->m->link2symlink && !flags && pin.pinned)
         isl = l2s_resolve(pin.host, data, sizeof data, &count) == 1;
 #endif
-    int ur = unlinkat(pin.dfd, pin_host_name(c, a1, &pin, hname), flags);
+    int ur = unlinkat(pin.dfd, hn, flags);
     u64 e = ur < 0 ? host_err() : 0;
     path_unpin(&pin);
 #ifdef L2S_ENABLED
@@ -4392,17 +4438,19 @@ static int rename_ro_err(struct Machine *m, const char *h1, const char *h2) {
 
 SYSDEF(renameat) {
     PathPin p1, p2;
+    char canon1[PATH_MAX], canon2[PATH_MAX];
     int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
-    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p1, NULL);
+    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p1, canon1);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
+    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
     if ((r = rename_last_err(c, a1, a3, 0)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
         return (u64)(s64)r;
     }
     const char *h1 = p1.host, *h2 = p2.host;
-    if ((r = rename_ro_err(c->m, h1, h2)) < 0) {
+    if (rename_mount_point(c->m, &p1, canon1, &p2, canon2, 0, &r) ||
+        (r = rename_ro_err(c->m, h1, h2)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
         return (u64)(s64)r;
     }
@@ -4432,17 +4480,19 @@ SYSDEF(renameat2) {
     unsigned fl = (unsigned)a4;
     if ((fl & ~7u) || ((fl & 5u) && (fl & 2u))) return (u64)(s64)-EINVAL;
     PathPin p1, p2;
+    char canon1[PATH_MAX], canon2[PATH_MAX];
     int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
-    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p1, NULL);
+    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p1, canon1);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
+    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
     if ((r = rename_last_err(c, a1, a3, fl)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
         return (u64)(s64)r;
     }
     const char *h1 = p1.host, *h2 = p2.host;
-    if ((r = rename_ro_err(c->m, h1, h2)) < 0) {
+    if (rename_mount_point(c->m, &p1, canon1, &p2, canon2, fl, &r) ||
+        (r = rename_ro_err(c->m, h1, h2)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
         return (u64)(s64)r;
     }

@@ -3479,6 +3479,33 @@ if [ -d "$ALPINE" ]; then
         skip_build "fixtures/roname"
     fi
 fi
+# A mount point is not to be removed, renamed or replaced: the host, which
+# knows of no mount, did it to the directory that is bound there.
+if [ -d "$ALPINE" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/mountpoint.bin \
+            tests/arm64emu/chroot/fixtures/mountpoint.c 2>/dev/null &&
+       cp build/tests/arm64emu/chroot/fixtures/mountpoint.bin "$ALPINE/tmp/mountpoint.bin"; then
+        MPSRC="$ARM64EMU_TEST_ROOT/mountpoint_src"
+        for pf in "" 1; do
+            rm -rf "$MPSRC" "$ALPINE/tmp/mp"
+            mkdir -p "$MPSRC/rw" "$MPSRC/ro/sub" "$MPSRC/ro/d" "$MPSRC/sub" \
+                "$ALPINE/tmp/mp/rw" "$ALPINE/tmp/mp/ro"
+            echo content > "$MPSRC/fb"; : > "$ALPINE/tmp/mp/fb"
+            got=$(env ${pf:+ARM64EMU_PATHFAST_OFF=$pf} "$EMU" chroot \
+                  --bind "$MPSRC/rw:/tmp/mp/rw" --bind "$MPSRC/ro:/tmp/mp/ro:ro" \
+                  --bind "$MPSRC/sub:/tmp/mp/ro/sub" --bind "$MPSRC/fb:/tmp/mp/fb" "$ALPINE" \
+                  /tmp/mountpoint.bin /tmp/mp 2>/dev/null)
+            fixture_verdict "mountpoint${pf:+ (walk-tier)}" "rows=67 bad=0" "$got"
+            fixture_verdict "mountpoint: what is mounted is where it was${pf:+ (walk-tier)}" \
+                $'fb\nro\nro/d\nro/sub\nrw\nsub\ncontent' \
+                "$(cd "$MPSRC" && find . ! -name . | sed 's|^\./||' | LC_ALL=C sort; cat "$MPSRC/fb" 2>/dev/null)"
+        done
+        rm -rf "$MPSRC" "$ALPINE/tmp/mp" "$ALPINE/tmp/mountpoint.bin"
+        fx_rm build/tests/arm64emu/chroot/fixtures/mountpoint.bin
+    else
+        skip_build "fixtures/mountpoint"
+    fi
+fi
 # A /proc file is the same one through a link to it or to /proc, and over a
 # "..". qemu-user goes by the name as it is written.
 check_fixture procvialink $'version: link=same through=same dotdot=same both=same\nself/cmdline: link=same through=same dotdot=same both=same\nself/mounts: link=same through=same dotdot=same both=same\nself/environ: link=same through=same dotdot=same both=same\nexe: same\nclean=0' \

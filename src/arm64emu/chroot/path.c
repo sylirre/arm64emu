@@ -1245,6 +1245,16 @@ int bind_slot_of_canon(const char *canon) {
     return bind_best(canon, NULL, NULL, NULL);
 }
 
+int path_mount_point(struct Machine *m, const char *canon, char *dir) {
+    size_t gl;
+    if (!canon[0] || !canon[1] || bind_best(canon, NULL, &gl, NULL) < 0 || canon[gl])
+        return 0;
+    char up[PATH_MAX];
+    strcpy(up, canon);
+    canon_pop(up);
+    return canon_to_host(m, up, dir, NULL, NULL) == 0;
+}
+
 /* Reverse of bind_match: a host path back to its guest view. See machine.h. */
 int bind_of_host(const struct Machine *m, const char *hostpath, char *guest_out) {
     (void)m;

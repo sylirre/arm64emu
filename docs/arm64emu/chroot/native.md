@@ -363,6 +363,15 @@ socket or a device is not on the mount, a name to be made in `ro_create`, an
 `AF_UNIX` bind's among them. `fixtures/roname.c` has a kernel's answers for 66
 calls about 41 names, for a user and for root.
 
+A name that is a mount point itself is nobody's to remove, rename or replace.
+The walk makes the root of the bind of it, which the host takes for a directory
+like any other: `rmdir("/media")` removed the directory bound there, outside the
+rootfs, and a rename moved it in. `unlinkat` and the renames tell such a name
+(`mount_point`: the canonical guest name the walk came out at, `lim.canon`,
+which costs nothing for a name that ends like no bind) and answer `EBUSY` in the
+kernel's order, where the mount asked about is the one the name is in
+(`fixtures/mountpoint.c`).
+
 Directory descriptors are part of the same containment: a name relative to a
 dirfd is resolved by the kernel with no rootfs in the way, so every directory
 the guest can hold a descriptor on must have a guest name — inside the view,

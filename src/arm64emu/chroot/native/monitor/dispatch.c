@@ -1966,6 +1966,8 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
      * the same -ENAMETOOLONG the walk above answers. */
     if (xdev_hit(lim, start, canon))
         return -EXDEV;
+    if (lim && lim->canon)
+        cng_strlcpy(lim->canon, canon, CNG_PATH_MAX);
     /* Hand the requirement to the translation, which puts it on the host path:
      * the walk is done with names, and this is a statement about the file the
      * last name reached. */
@@ -1985,13 +1987,14 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
 /* The walk's answer, by the optimistic route where that can give it ("the
  * optimistic route", above): `stash` keeps the directory it opened for the
  * pin of the call being dispatched. A constraint the route has no answer of
- * its own for is the walk's: a scope, a mount not to be left. NO_SYMLINKS and
+ * its own for is the walk's: a scope, a mount not to be left, the guest name
+ * it comes out at. NO_SYMLINKS and
  * NO_MAGICLINKS are no such constraint: the route answers only for a path
  * with no link of either kind in it. */
 static int resolve_1(const char *path, int deref_final, char *out,
                      size_t outsz, struct cng_res_limit *lim, int stash) {
     int plain = !lim || !(lim->beneath || lim->in_root || lim->scope ||
-                          lim->no_xdev);
+                          lim->no_xdev || lim->canon);
     if (plain && !cng_g_pathfast_off && path && path[0]) {
         if (cng_g_pathfast_verify) {
             char slow[CNG_PATH_MAX];
@@ -2282,6 +2285,7 @@ static int xlate_at_lim(int dfd, const char *path, char *out, size_t sz,
  * path alone — so the kernel cannot find one relative to a dirfd however plain
  * the name looks. Nothing but the name matters, so this is a string test and
  * costs no syscall on the hot path. */
+static int name_is_bind(const char *name);
 static int name_may_overlay(const char *name) {
     if (!cng_g_no_proc && strcmp(name, "proc") == 0)
         return 1;
@@ -2289,6 +2293,12 @@ static int name_may_overlay(const char *name) {
         for (int i = 0; i < cng_dev_nnodes; i++)
             if (strcmp(name, cng_dev_nodes[i].name) == 0)
                 return 1;
+    return name_is_bind(name);
+}
+
+/* Is there a bind in the view at the canonical guest path `name`, or, for a
+ * name that is none, one whose mount point's last component that is? */
+static int name_is_bind(const char *name) {
     if (!cng_g_fs)
         return 0;
     const struct cng_fs *v;
@@ -2297,7 +2307,8 @@ static int name_may_overlay(const char *name) {
         unsigned seq = cng_fs_read_begin(&v);
         hit = 0;
         for (int i = 0; i < v->nbinds && !hit; i++) {
-            const char *bn = v->binds[i].guest + v->binds[i].base;
+            const char *bn =
+                v->binds[i].guest + (name[0] == '/' ? 0 : v->binds[i].base);
             if (bn[0] && strcmp(bn, name) == 0)
                 hit = 1;
         }
@@ -3098,6 +3109,123 @@ static void host_unslash(char *host) {
 int cng_resolve_parent(const char *path, char *out, size_t sz) {
     int last;
     return resolve_parent_at(CNG_AT_FDCWD, path, out, sz, &last);
+}
+
+/* Is the name itself a mount point of the view's, where a -b directory or file
+ * appears? No call that removes or renames a name may have that one: a mount
+ * point is EBUSY, and what the walk makes of it is the mount's root, which to
+ * the host is an ordinary directory of somebody else's -- rmdir("/media")
+ * removed the one that was bound there. 1 with the mount's root in `self` and
+ * the directory the name is in in `dir` (both CNG_PATH_MAX), whose mount is
+ * the one such a call writes to. Costs no syscall for a name that ends like no
+ * mount point. */
+__attribute__((noinline)) static int mount_point(long dirfd, const char *gp,
+                                                 char *self, char *dir) {
+    size_t n = 0;
+    if (!gp || cng_path_last(gp, &n) >= CNG_LAST_DOT)
+        return 0;
+    char name[CNG_PATH_MAX], canon[CNG_PATH_MAX];
+    if (!n || n >= sizeof name)
+        return 0;
+    memcpy(name, gp, n);
+    name[n] = '\0';
+    const char *b = strrchr(name, '/');
+    if (!name_is_bind(b ? b + 1 : name))
+        return 0;
+    struct cng_res_limit lim = {0};
+    lim.canon = canon;
+    canon[0] = '\0';
+    int r = name[0] == '/' || (int)dirfd == CNG_AT_FDCWD
+                ? resolve_1(name, 0, self, CNG_PATH_MAX, &lim, 0)
+                : xlate_at_lim((int)dirfd, name, self, CNG_PATH_MAX, 0, &lim);
+    if (r || !canon[0] || !name_is_bind(canon))
+        return 0;
+    canon_pop(canon);
+    return cng_fs_translate(cng_g_fs, canon, dir, CNG_PATH_MAX) == 0;
+}
+
+/* What removing one is told, or 0 for a name that is none: do_unlinkat's and
+ * do_rmdir's order. */
+__attribute__((noinline)) static long mount_point_unlink(long dirfd,
+                                                         const char *gp,
+                                                         int rmdir) {
+    char self[CNG_PATH_MAX], dir[CNG_PATH_MAX], st[STAT_BUF_SIZE];
+    if (!mount_point(dirfd, gp, self, dir))
+        return 0;
+    if (ro_denied(dir))
+        return -EROFS;
+    long e = cng_pin_fstatat(self, st, 0);
+    if (e)
+        return e;
+    if ((*(unsigned *)(st + STAT_MODE_OFF) & CNG_S_IFMT) == CNG_S_IFDIR)
+        return rmdir ? -EBUSY : -EISDIR;
+    return rmdir || gp[strlen(gp) - 1] == '/' ? -ENOTDIR : -EBUSY;
+}
+
+static long entry_dir_verdict(long dirfd, const char *host);
+/* One end of a rename, as far as mount points go. */
+struct rename_end {
+    int mp;   /* it is one */
+    int ro;   /* the directory it is in is under a :ro bind */
+    int dir;  /* it is a directory */
+    long way; /* the directory it is in cannot be reached: why */
+    long err; /* it is not there: why */
+};
+__attribute__((noinline)) static void rename_end(long dirfd, const char *gp,
+                                                 const char *p,
+                                                 struct rename_end *e) {
+    char self[CNG_PATH_MAX], dir[CNG_PATH_MAX], st[STAT_BUF_SIZE];
+    e->mp = mount_point(dirfd, gp, self, dir);
+    e->ro = ro_denied(e->mp ? dir : p);
+    e->way = e->mp ? 0 : entry_dir_verdict(dirfd, p);
+    e->err = e->mp ? cng_pin_fstatat(self, st, 0)
+                   : reissue(dirfd, (long)p, (long)st, CNG_AT_SYMLINK_NOFOLLOW,
+                             0, 0, __NR_newfstatat);
+    e->dir = !e->err && (*(unsigned *)(st + STAT_MODE_OFF) & CNG_S_IFMT) ==
+                            CNG_S_IFDIR;
+}
+
+/* A rename with a mount point at either end (`op` and `np`: the names as
+ * xlate_parent has them): 1 with the answer in *ret, in do_renameat2's order;
+ * 0 where neither is one. */
+static int rename_mount_point(long a0, const char *gop, const char *op, long a2,
+                              const char *gnp, const char *np, unsigned fl,
+                              long *ret) {
+    struct rename_end s, d;
+    if (!op || !np)
+        return 0;
+    rename_end(a0, gop, op, &s);
+    rename_end(a2, gnp, np, &d);
+    if (!s.mp && !d.mp)
+        return 0;
+    *ret = s.way || d.way                              ? (s.way ? s.way : d.way)
+           : s.ro && d.ro                              ? -EROFS
+           : s.ro || d.ro                              ? -EXDEV
+           : s.err                                     ? s.err
+           : d.err && d.err != -ENOENT                 ? d.err
+           : !d.err && (fl & CNG_RENAME_NOREPLACE)     ? -EEXIST
+           : d.err && (fl & CNG_RENAME_EXCHANGE)       ? -ENOENT
+           : strcmp(op, np) == 0                       ? 0
+           : !d.err && !(fl & CNG_RENAME_EXCHANGE) && s.dir != d.dir
+               ? (s.dir ? -ENOTDIR : -EISDIR)
+               : -EBUSY;
+    return 1;
+}
+
+/* Does either name end like a mount point does? Then the above are asked. */
+static int may_be_mount_point(const char *gp) {
+    size_t n = 0;
+    if (!gp || cng_path_last(gp, &n) >= CNG_LAST_DOT || !n)
+        return 0;
+    size_t b = n;
+    while (b && gp[b - 1] != '/')
+        b--;
+    char name[256]; /* NAME_MAX and its end */
+    if (n - b >= sizeof name)
+        return 0;
+    memcpy(name, gp + b, n - b);
+    name[n - b] = '\0';
+    return name_is_bind(name);
 }
 
 /* /proc/<pid>/{exe,cwd,root} -> guest-visible link target. Our own process
@@ -5591,6 +5719,12 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                    : last == CNG_LAST_ROOT                     ? -EBUSY
                                                                : r;
         }
+        if (may_be_mount_point((const char *)a1)) {
+            long e = mount_point_unlink(a0, (const char *)a1,
+                                        ((int)a2 & CNG_AT_REMOVEDIR) != 0);
+            if (e)
+                REFUSE(e);
+        }
         /* (A name of a group with a slash after it is ENOTDIR.) */
         if (cng_g_l2s && last == CNG_LAST_NAME && !((int)a2 & CNG_AT_REMOVEDIR)) {
             char hnf[CNG_PATH_MAX];
@@ -6150,6 +6284,14 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
          * one under RENAME_NOREPLACE), before the mount is asked about. */
         if (ol >= CNG_LAST_DOT || nl >= CNG_LAST_DOT)
             return reissue(a0, (long)op, a2, (long)np, a4, a5, nr);
+        if (may_be_mount_point((const char *)a1) ||
+            may_be_mount_point((const char *)a3)) {
+            long e;
+            if (rename_mount_point(a0, (const char *)a1, op, a2,
+                                   (const char *)a3, np,
+                                   nr == __NR_renameat2 ? (unsigned)a4 : 0, &e))
+                REFUSE(e);
+        }
         /* A rename unlinks the old name and creates the new one, so both ends
          * under a :ro bind are EROFS. One of them alone is on another mount
          * than the other, and that is EXDEV, which mv(1) copies after. Both
