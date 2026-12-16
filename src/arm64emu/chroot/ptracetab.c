@@ -206,6 +206,12 @@ static __thread int pt_in_jobctl, pt_orphaned;
  * trap again (pt_jobctl_trap). Never a signal number. */
 #define PT_RETRAP (-1)
 
+/* The hold on a thread this one has just created, while its
+ * PTRACE_EVENT_CLONE stop has yet to be published (ptrace_report_clone). */
+static __thread s32 *pt_newborn;
+
+static void pt_newborn_release(void);
+
 /* A group stop this thread has not taken part in yet (signal.c, "group
  * stop"). */
 static int pt_jc_due(void) {
@@ -920,6 +926,9 @@ static int pt_stop(CPU *c, int stop_sig, int event, int syscall_stop, u8 *si) {
         pt_notify_stop(tracer, CLD_STOPPED, code);
     } else
         pt_notify_stop(tracer, CLD_TRAPPED, stop_sig);
+    /* The tracer has this thread's clone event to collect: the thread it is
+     * about may come to its own first stop now. */
+    if (event == G_PTRACE_EVENT_CLONE) pt_newborn_release();
     /* A stop outside a call, on the way back from one a signal interrupted,
      * shows the restart do_signal set up before get_signal: pc at the SVC,
      * orig_x0 (syscall_restart_view). */
@@ -1589,12 +1598,48 @@ void ptrace_thread_child_claim(s32 tracer, s32 tracer_tid, u32 options, u32 seiz
     pt_traced_inc(&g_machine);   /* catch default-fatal signals to report them */
 }
 
+/* The order of the two stops a followed creation makes. A kernel's creator
+ * does not sleep in its clone: it goes straight from waking the new thread to
+ * its PTRACE_EVENT_CLONE stop, and is there long before a tracer could have
+ * collected the new thread's first stop and resumed it. Ours sleeps, in the
+ * startup handshake, until the new thread wakes it -- which then came to its
+ * own stop first, as often as not. A tracer that resumed it there had it
+ * running with the creator's event still to come, and an execve (or an
+ * exit_group) it made at once took the creator out of that stop, or of the
+ * way to it, uncollected: the creation was never reported. (An event stop the
+ * tracer has yet to collect is lost to a SIGKILL on a kernel too; what a
+ * kernel does not do is put it last.)
+ *
+ * So the new thread is held from its stop until the creator's is published.
+ * `hold` is a word of the new thread's GThread, 1 from before the thread
+ * exists when its creation is followed, and the thread does not leave
+ * ptrace_thread_child_stop -- nor free the block -- before it reads 0. The
+ * creator clears it on every path: as its stop is published (pt_stop), or
+ * below when it makes none, its tracer gone meanwhile. Nothing it does
+ * between the handshake and there waits for the new thread. */
+static void pt_newborn_release(void) {
+    s32 *hold = pt_newborn;
+    if (!hold) return;
+    pt_newborn = NULL;
+    __atomic_store_n(hold, 0, __ATOMIC_RELEASE);
+    fx_wake((volatile u32 *)hold);   /* by address only: it may be freed now */
+}
+
+void ptrace_report_clone(CPU *c, s32 tid, s32 *hold) {
+    pt_newborn = hold;
+    ptrace_report_event(c, G_PTRACE_EVENT_CLONE, (u64)(u32)tid);
+    pt_newborn_release();
+}
+
 /* Stop half, called *after* the handshake wake (so clone() in the creator is
  * not blocked on the tracer resuming us): park in the initial attach stop
- * before any guest code runs, exactly like an auto-attached fork child. No
- * skip_syscall_stop here: a thread starts at the run-loop top, never inside
- * the clone syscall it was born from. */
-void ptrace_thread_child_stop(CPU *c) {
+ * before any guest code runs, exactly like an auto-attached fork child, once
+ * the creator's event stop is out (above). No skip_syscall_stop here: a
+ * thread starts at the run-loop top, never inside the clone syscall it was
+ * born from. */
+void ptrace_thread_child_stop(CPU *c, s32 *hold) {
+    while (__atomic_load_n(hold, __ATOMIC_ACQUIRE))
+        fx_wait((volatile u32 *)hold, 1, -1);
     if (!g_ptrace_active || !g_self_link) return;
     if (g_self_link->seize) {   /* JOBCTL_TRAP_STOP, as for a fork child */
         __atomic_store_n(&g_self_link->interrupt_pending, 1, __ATOMIC_RELEASE);

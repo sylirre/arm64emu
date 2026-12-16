@@ -1883,11 +1883,19 @@ thread-local `g_ptrace_*` int gates the hot paths):
   the time the creator can report the event — a tracer's wait on it never sees
   a not-a-tracee window) and parks in its initial attach stop *after* the wake
   (so `clone()` in the creator is not blocked on the tracer resuming the
-  child), before any guest code runs. Each thread then reports its own
-  syscall/signal stops on its own link. A thread's `exit(2)` is **always**
-  published as a synthetic exit — a thread death is never a host-waitable
-  event — and `exit_group` (or a terminating signal) fans the death out to
-  every live link of the group (`ptrace_report_exit_group`), since the sibling
+  child), before any guest code runs — and after the creator's event stop is
+  published, which it is held for (`GThread.pt_hold`, `ptrace_report_clone`).
+  That is the order a kernel's two stops are in, promised or not: its creator
+  does not sleep in the clone and goes straight on to the event stop, where
+  ours sleeps in the handshake and used to come second every other time. It
+  matters because an event stop the tracer has not collected dies with its
+  thread, on a kernel as here: a tracer that had resumed the new thread first
+  lost the creation altogether when that thread exec'd at once
+  (`tests/arm64emu/chroot/ptrace/cloneorder.c`, `mtexec.c`). Each thread then
+  reports its own syscall/signal stops on its own link. A thread's `exit(2)`
+  is **always** published as a synthetic exit — a thread death is never a
+  host-waitable event — and `exit_group` (or a terminating signal) fans the
+  death out to every live link of the group (`ptrace_report_exit_group`), since the sibling
   threads die without running their own exit paths (a parked one dies inside
   its service loop; the tracer-side mailbox wait also bails to `-ESRCH` when a
   link flips to exited under it). A tracee `SIGKILL`ed *while parked in a stop*

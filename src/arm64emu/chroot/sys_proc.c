@@ -807,6 +807,9 @@ typedef struct {
      * creator is untraced or thread creation is not followed. */
     s32 pt_tracer, pt_tracer_tid;
     u32 pt_options, pt_seize;
+    s32 pt_hold;              /* followed: 1 until the creator's event stop is
+                               * out, the new thread's own first stop waiting
+                               * for it (ptrace_report_clone) */
     pthread_t host;
 } GThread;
 
@@ -906,7 +909,7 @@ static void *thread_entry(void *arg) {
      * this thread after the wake. */
     __atomic_store_n(t->start_tid, tid, __ATOMIC_RELEASE);
     syscall(SYS_futex, (s32 *)t->start_tid, 1 /*FUTEX_WAKE*/, 1, NULL, NULL, 0);
-    ptrace_thread_child_stop(c);
+    ptrace_thread_child_stop(c, &t->pt_hold);
     emu_loop(c);
     /* Thread exited via exit()/exit_group(): CLONE_CHILD_CLEARTID wakes
      * joiners. A tracer is a task, so what this thread traced is released
@@ -2015,6 +2018,7 @@ SYSDEF(clone) {
             t->pt_tracer_tid = ptrace_self_tracer_tid();
             t->pt_options = ptrace_self_options();
             t->pt_seize = ptrace_self_seize();
+            t->pt_hold = 1;
         }
         /* Startup handshake: the guest tid is the new thread's real host tid
          * (see GThread), known only once it runs, so park here until
@@ -2036,14 +2040,16 @@ SYSDEF(clone) {
         while ((tid = __atomic_load_n(&start_tid, __ATOMIC_ACQUIRE)) == 0)
             syscall(SYS_futex, (s32 *)&start_tid, 0 /*FUTEX_WAIT*/, 0,
                     NULL, NULL, 0);
-        /* t may already be freed (thread ran and exited): don't touch it.
+        /* t may already be freed (thread ran and exited): don't touch it --
+         * but for pt_hold when the creation is followed, which keeps the
+         * thread, and so t, where it is until ptrace_report_clone clears it.
          * PARENT_SETTID was written by the thread itself pre-handshake (see
          * thread_entry) -- a creator-side store here could overwrite the
          * CLEARTID clear of a thread that already ran to completion. */
         /* Creator's clone event stop (before "returning" the new tid), so the
          * tracer learns it via PTRACE_GETEVENTMSG; the new thread's own
-         * initial stop is published independently by ptrace_thread_child_stop. */
-        if (pt_ev) ptrace_report_event(c, pt_ev, (u64)tid);
+         * initial stop follows it (ptrace_thread_child_stop). */
+        if (pt_ev) ptrace_report_clone(c, tid, &t->pt_hold);
         return (u64)tid;
     }
 

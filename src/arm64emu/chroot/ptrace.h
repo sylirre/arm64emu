@@ -139,6 +139,12 @@ int  ptrace_task_trapped(s32 tid);   /* in a ptrace stop: /proc's 't' */
 int  ptrace_traced(void);
 /* Parent side of a followed clone: report the event stop, msg = new child pid. */
 void ptrace_report_event(CPU *c, int event, u64 msg);
+/* The same for a followed thread creation: PTRACE_EVENT_CLONE with the new
+ * thread's tid, which is held from its own first stop (*hold, 1 until then)
+ * while the creator's is not published -- the order a kernel's are in. Always
+ * lets it go, whether or not a stop was made; *hold is not the caller's to
+ * touch after. */
+void ptrace_report_clone(CPU *c, s32 tid, s32 *hold);
 /* New CLONE_THREAD guest thread whose creator's tracer follows thread creation
  * (PTRACE_O_TRACECLONE): the two halves of the kernel's child auto-attach,
  * called on the new host thread (tracer <= 0 leaves it untraced).
@@ -146,9 +152,11 @@ void ptrace_report_event(CPU *c, int event, u64 msg);
  * creator can report PTRACE_EVENT_CLONE the new tid is already registry-visible
  * (a tracer's wait4 poll on it never sees a not-a-tracee window); _stop parks
  * in the initial attach stop after the wake, so clone() in the creator is not
- * blocked on the tracer resuming the child. */
+ * blocked on the tracer resuming the child -- and after the creator's event
+ * stop, waiting for *hold to clear (ptrace_report_clone; 0 from the start
+ * where the creation is not followed). */
 void ptrace_thread_child_claim(s32 tracer, s32 tracer_tid, u32 options, u32 seize);
-void ptrace_thread_child_stop(CPU *c);
+void ptrace_thread_child_stop(CPU *c, s32 *hold);
 
 /* ---- Tracee-side stop reports (call only when g_ptrace_* say we are traced) ---- */
 /* Syscall-entry (is_exit==0) / syscall-exit stop. Parks until the tracer
