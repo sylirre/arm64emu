@@ -242,4 +242,32 @@ if guest_xlate_ready "two names and a :ro bind" &&
             "$(ls "$V/rb") $(cat "$V/rb/f")"
     done
 fi
+
+# The calls with one name, the name under a :ro bind or leading there. The
+# mount was asked about as soon as the name was resolved, so an O_CREAT open of
+# a file that is there -- a lock file's -- was EROFS, and so was every name that
+# is not there, is taken, is a directory or cannot be reached; and an AF_UNIX
+# bind made its socket in the :ro directory. The emulator tier's fixture again,
+# which makes the tree itself, through a bind that may be written.
+if guest_xlate_ready "one name and a :ro bind" &&
+    guest_cc_report "$V/root/roname" tests/arm64emu/chroot/fixtures/roname.c; then
+    for _o in "" -l -u walk; do
+        [ -d "$V/rb" ] && chmod -R u+rwx "$V/rb"
+        rm -rf "$V/rb" "$V/root/rw"; mkdir "$V/rb" "$V/root/rw"
+        out=$(vp -b "$V/rb:/rb" "$V/root" /roname /rb /rw setup)
+        check "a tree to bind :ro is made${_o:+ ($_o)}" "tree=ok" "$out"
+        was=$(ls -lR "$V/rb" 2>/dev/null; cat "$V/rb/f")
+        case $_o in
+        walk) out=$(ARM64EMU_PATHFAST_OFF=1 vp -b "$V/rb:/rb:ro" "$V/root" /roname /rb /rw) ;;
+        # shellcheck disable=SC2086  # $_o is an option or nothing
+        *) out=$(vp $_o -b "$V/rb:/rb:ro" "$V/root" /roname /rb /rw) ;;
+        esac
+        check "one name, under a :ro bind or leading there${_o:+ ($_o)}" \
+            "calls=2706 bad=0" "$out"
+        check "...and the bind is as it was${_o:+ ($_o)}" "$was" \
+            "$(ls -lR "$V/rb" 2>/dev/null; cat "$V/rb/f")"
+    done
+    chmod -R u+rwx "$V/rb"
+fi
+
 rm -rf "$V"

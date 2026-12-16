@@ -158,7 +158,13 @@ openat2=ok" "$out"
     # folded: rename("d/.", "x") moved d for the kernel's EBUSY, rmdir("link/")
     # removed the directory behind the link, mkdir("nope/.") made nope
     # (c/dotlast.c, c/lastname.c: the tree is looked at too).
-    for _ct in closednum nameorder nullname dotlast lastname; do
+    #
+    # And every directory on the way has to be there and be one that may be
+    # searched, the one a ".." leaves again and those of a link's target
+    # included: a link to "nope/../f" opened f for the kernel's ENOENT
+    # (c/wayto.c). What the way leads to is what is asked about, however it is
+    # named: a /proc file through a link was the host's (fixtures/procvialink.c).
+    for _ct in closednum nameorder nullname dotlast lastname wayto procvialink; do
         _cs=tests/arm64emu/chroot/c/$_ct.c
         case $_ct in
         closednum) _cd="a number just closed stays closed beside a name the pin holds" ;;
@@ -168,6 +174,10 @@ openat2=ok" "$out"
             _cs=tests/arm64emu/chroot/fixtures/$_ct.c ;;
         dotlast) _cd="a name ending in . or .. is no name to make, remove or rename" ;;
         lastname) _cd="a name to make, remove or rename is judged as it is written" ;;
+        wayto) _cd="the way to a name is judged at every directory on it" ;;
+        procvialink)
+            _cd="a /proc file is the same one through a link to it"
+            _cs=tests/arm64emu/chroot/fixtures/$_ct.c ;;
         esac
         if ! guest_cc "$M26D/$_ct" "$_cs"; then
             skip "m26 $_ct: could not build $_cs"

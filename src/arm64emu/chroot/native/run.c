@@ -107,12 +107,10 @@ static int set_workdir(struct cng_fs *fs, const char *wd) {
         return -1;
     }
     char host[CNG_PATH_MAX];
-    if (cng_resolve(wd, 1, host, sizeof host) != 0) {
-        cng_dprintf(2, "arm64emu: --work-dir '%s': cannot resolve\n", wd);
-        return -1;
-    }
     char st[128];   /* struct stat, aarch64 */
-    long r = cng_pin_fstatat(host, st, 0);
+    long r = cng_resolve(wd, 1, host, sizeof host);
+    if (r == 0)
+        r = cng_pin_fstatat(host, st, 0);
     if (r == -ENOENT) {
         cng_dprintf(2, "arm64emu: --work-dir '%s': not found\n", wd);
         return -1;
@@ -211,11 +209,9 @@ static long first_chain(const char *prog, char *host, size_t hsz, char **argv,
             return sr;
         if (depth == CNG_SHEB_MAX)
             return -ELOOP;
-        long dd = cng_dotdot_verdict(CNG_AT_FDCWD, g_sheb_i[depth]);
-        if (dd)
-            return dd;
-        if (cng_resolve(g_sheb_i[depth], 1, host, hsz) != 0)
-            return -ENOENT;
+        int rr = cng_resolve(g_sheb_i[depth], 1, host, hsz);
+        if (rr)
+            return rr;
     }
     if (!depth)
         return 0;
@@ -456,8 +452,10 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
     /* Resolve the program itself through the map (following symlinks) to find
      * the host file. */
     char host_prog[CNG_PATH_MAX];
-    if (cng_resolve(prog_guest, 1, host_prog, sizeof host_prog) != 0) {
-        cng_dprintf(2, "arm64emu: cannot resolve %s\n", prog_guest);
+    int hr = cng_resolve(prog_guest, 1, host_prog, sizeof host_prog);
+    if (hr) {
+        cng_dprintf(2, "arm64emu: cannot resolve %s (errno %d)\n", prog_guest,
+                    -hr);
         return 1;
     }
     /* ...and a #! chain to the ELF it ends in (`host_prog` from here). */
@@ -561,17 +559,13 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
     while (gargv[gargc])
         gargc++;
     if (prog.has_interp) {
-        char ipath[CNG_PATH_MAX];
-        const char *ip;
-        if (cng_resolve(prog.interp, 1, ipath, sizeof ipath) == 0)
-            ip = ipath;
-        else
-            ip = prog.interp;
-
-        int rc2 = cng_load_elf(ip, 0, &interp);
+        char ip[CNG_PATH_MAX];
+        int rc2 = cng_resolve(prog.interp, 1, ip, sizeof ip) != 0
+                      ? CNG_LOAD_EOPEN
+                      : cng_load_elf(ip, 0, &interp);
         if (rc2 != CNG_LOAD_OK) {
-            cng_dprintf(2, "arm64emu: cannot load interpreter %s: %s\n", ip,
-                        load_err(rc2));
+            cng_dprintf(2, "arm64emu: cannot load interpreter %s: %s\n",
+                        prog.interp, load_err(rc2));
             return 1;
         }
         sp = cng_build_stack(gargc, gargv, o->envp, cng_host_auxv, &prog,

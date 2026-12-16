@@ -14,7 +14,6 @@
 
 #define ST_MODE_OFF 16
 #define ST_UID_OFF  24
-#define S_IFLNK_    0120000u
 
 #define PIN_DIR_FLAGS (CNG_O_PATH | CNG_O_DIRECTORY | CNG_O_CLOEXEC)
 
@@ -141,7 +140,7 @@ static long walk_dir(const char *dir) {
             char st[128];
             if (CNG_SYS(__NR_newfstatat, (int)cur, (long)comp, (long)st,
                         CNG_AT_SYMLINK_NOFOLLOW, 0, 0) == 0 &&
-                (*(unsigned *)(st + ST_MODE_OFF) & CNG_S_IFMT) == S_IFLNK_)
+                (*(unsigned *)(st + ST_MODE_OFF) & CNG_S_IFMT) == CNG_S_IFLNK)
                 nx = -ELOOP;
         }
         sys_close((int)cur);
@@ -247,7 +246,7 @@ long cng_pin_leaf(struct cng_pin *p, int need_dir) {
     if (fd < 0)
         return fd;
     unsigned m = fd_mode((int)fd) & CNG_S_IFMT;
-    if (m == S_IFLNK_) {
+    if (m == CNG_S_IFLNK) {
         sys_close((int)fd);
         return -ELOOP;
     }

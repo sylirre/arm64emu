@@ -1758,7 +1758,7 @@ static long execve_plan(struct exec_job *j, int dirfd, const char *path,
             if (rr) {
                 if (cng_g_debug)
                     cng_dprintf(2, "[cng] execve %s -> unresolved\n", cur);
-                return rr == -ELOOP ? -ELOOP : -ENOENT;
+                return rr;
             }
             /* AT_SYMLINK_NOFOLLOW does not open the link's target, it refuses:
              * the kernel answers ELOOP for a final symlink. Not for the l2s
@@ -1776,30 +1776,17 @@ static long execve_plan(struct exec_job *j, int dirfd, const char *path,
                 }
             }
         } else {
-            /* An interpreter path is resolved like any other name, so its ".."
-             * components are walked through the directories they leave just the
-             * same: "#!/bin/sh/../ls" is ENOTDIR to the kernel, which opens the
+            /* An interpreter path is resolved like any other name:
+             * "#!/bin/sh/../ls" is ENOTDIR to the kernel, which opens the
              * interpreter with open_exec and hands back whatever that says.
-             * Collapsing the pair unasked resolved it to a name the kernel
-             * never reaches — EACCES here because that name was not executable,
-             * and a running program if it had been.
-             *
-             * AT_FDCWD rather than the execveat dirfd, which is what the
-             * resolve below assumes as well: fs/binfmt_script.c opens the
+             * Not against the execveat dirfd: fs/binfmt_script.c opens the
              * interpreter by name, and a #! line is absolute or cwd-relative. */
-            long dd = cng_dotdot_verdict(CNG_AT_FDCWD, cur);
-            if (dd) {
-                if (cng_g_debug)
-                    cng_dprintf(2,
-                                "[cng] execve interp %s -> \"..\" errno=%ld\n",
-                                cur, -dd);
-                return dd;
-            }
-            if (cng_resolve(cur, 1, host, sizeof j->host) != 0) {
+            int rr = cng_resolve(cur, 1, host, sizeof j->host);
+            if (rr) {
                 if (cng_g_debug)
                     cng_dprintf(2, "[cng] execve interp %s -> unresolved\n",
                                 cur);
-                return -ENOENT;
+                return rr;
             }
         }
         /* Every failure below this point is silent otherwise, and the guest only
@@ -1847,13 +1834,19 @@ static long execve_plan(struct exec_job *j, int dirfd, const char *path,
         long fd = gfd;
         if (gfd < 0) {
             /* Pinned (cng/pin.h): the name the walk reached, and not what a
-             * second resolution of the string finds there. */
-            fd = cng_pin_open(host, CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
+             * second resolution of the string finds there. O_NONBLOCK for a
+             * FIFO, which the checks below refuse: its open waits for a
+             * writer otherwise, and there is no interrupting this one. */
+            fd = cng_pin_open(host, CNG_O_RDONLY | CNG_O_CLOEXEC | CNG_O_NONBLOCK,
+                              0);
             if (fd < 0) {
                 if (cng_g_debug)
                     cng_dprintf(2, "[cng] execve open %s -> errno=%d\n", host,
                                 (int)-fd);
-                return fd; /* the real errno (EACCES, ELOOP, ENOENT, ...) */
+                /* The real errno (EACCES, ELOOP, ENOENT, ...), but for what
+                 * has no reader to open it for: a socket is EACCES to an exec
+                 * before its open is tried (may_open). */
+                return fd == -ENXIO ? -EACCES : fd;
             }
         }
         /* open_exec's own checks come before anything is read: a #! file that
@@ -1958,10 +1951,9 @@ static long execve_plan(struct exec_job *j, int dirfd, const char *path,
     int have_interp = 0;
     if (prog->has_interp) {
         char ip[CNG_PATH_MAX];
-        iplan->err = -ENOENT; /* a name that did not resolve has no open to ask */
-        int irc = cng_resolve(prog->interp, 1, ip, sizeof ip) != 0
-                      ? CNG_LOAD_EOPEN
-                      : cng_elf_plan(ip, iplan, interp);
+        /* (A name that did not resolve has no open to ask for its errno.) */
+        iplan->err = cng_resolve(prog->interp, 1, ip, sizeof ip);
+        int irc = iplan->err ? CNG_LOAD_EOPEN : cng_elf_plan(ip, iplan, interp);
         if (irc != CNG_LOAD_OK) {
             if (cng_g_debug) /* guest-visible stderr: see the load failure above */
                 cng_dprintf(2, "[cng] exec %s: interp %s load failed rc=%d\n",
@@ -2300,18 +2292,6 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
             cng_dprintf(2, "[cng] execve %s -> l2s-hidden\n", a.path);
         exec_args_free(&a);
         return -ENOENT;
-    }
-
-    /* ...and the ".." components of the name, for the same reason every other
-     * path-bearing syscall has them checked: "/bin/sh/../ls" is ENOTDIR to the
-     * kernel, which walks into sh before it goes back up. Taken on the snapshot
-     * like every check around it. */
-    long dd = cng_dotdot_verdict(dirfd, a.path);
-    if (dd) {
-        if (cng_g_debug)
-            cng_dprintf(2, "[cng] execve %s -> \"..\" errno=%ld\n", a.path, -dd);
-        exec_args_free(&a);
-        return dd;
     }
 
     /* One exec at a time (see the exec-in-flight note above). */

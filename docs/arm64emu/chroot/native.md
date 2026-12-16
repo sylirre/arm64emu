@@ -343,6 +343,26 @@ alike but by `rmdir`, whose errno the dispatcher puts right. `O_CREAT|O_EXCL`
 follows no final link. Both suites run `tests/arm64emu/chroot/c/dotlast.c` and
 `lastname.c`, which look at the tree afterwards as well.
 
+The walk answers with the reason where a name leads nowhere. Every directory on
+the way has to be there, be one and be one the caller may search, the one a `..`
+leaves again and the one a final `.` names included (`dir_passable`), and that
+in a symlink's target as in what the guest wrote: `l -> nope/../f` is `ENOENT`,
+where the `..` took back a component nobody had looked at and the call opened
+`f`. The dispatcher refuses the call with that errno in its turn, the flags'
+first (`REFUSE`, `name_errno`); fake root has the directory that could not be
+searched lent to it like any other (`lim.refused`, `dac_next`). Both suites run
+`c/wayto.c`. And what a name is, is asked of the name the walk came out at: a
+`/proc` file the monitor answers for was told by the name as it was written, so
+that through a link to it, or to `/proc`, the guest read the host's
+(`proc_name`, `fixtures/procvialink.c`).
+
+The `:ro` question waits for all of that in a call with one name as well, and
+for what is found there: an open is asked in `ro_open`, where `O_CREAT` of a
+file that exists is no write (a lock file's open was `EROFS`) and a FIFO, a
+socket or a device is not on the mount, a name to be made in `ro_create`, an
+`AF_UNIX` bind's among them. `fixtures/roname.c` has a kernel's answers for 66
+calls about 41 names, for a user and for root.
+
 Directory descriptors are part of the same containment: a name relative to a
 dirfd is resolved by the kernel with no rootfs in the way, so every directory
 the guest can hold a descriptor on must have a guest name — inside the view,

@@ -513,13 +513,8 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
             break;
         }
 
-    /* The kernel's refusals of a ".." through what is no directory, as the
-     * dispatcher gives them for every other name. (A directory that cannot be
-     * searched is no refusal to root, and nothing lends the fake one the way
-     * into it here: the address goes on without the question answered.) */
-    long dd = cng_dotdot_verdict(CNG_AT_FDCWD, guest);
-    if (dd && !(dd == -EACCES && cng_fake_root()))
-        return (int)dd;
+    /* (A directory that cannot be searched is no refusal to root, and nothing
+     * lends the fake one the way into it here: `lax`.) */
     char host[CNG_PATH_MAX];
     size_t ln;
     long rr;
@@ -527,15 +522,16 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
         /* A bind of no name, or of one with a slash after it: refused by the
          * kernel, which is shown it as it stands. */
         rr = cng_resolve_parent(guest, host, sizeof host);
-        if (rr)
-            return rr == -ELOOP ? -ELOOP : -EACCES;
     } else {
-        rr = cng_resolve(guest, follow, host, sizeof host);
+        struct cng_res_limit lim = {0};
+        lim.lax = 1;
+        rr = cng_resolve_lim(guest, follow, host, sizeof host, &lim);
     }
-    if (rr == -EACCES)
-        return -EACCES; /* through a directory the guest has no name for */
-    if (rr != 0 && cng_fs_translate(cng_g_fs, guest, host, sizeof host) != 0)
-        return -ENAMETOOLONG; /* the contained name cannot be spelled */
+    if (rr)
+        return (int)rr;
+    /* A bind makes a name, which no :ro bind lets it. */
+    if (!follow && (rr = cng_ro_bind(host)) != 0)
+        return (int)rr;
 
     /* Every way out of here below is an error, never a 0. A 0 means "nothing
      * to translate" and sends the caller's own address to the kernel — which
