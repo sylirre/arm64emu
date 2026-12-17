@@ -701,9 +701,18 @@ kernel's would: the exit stop shows the call's restart code (`-ERESTARTSYS` for
 a read), and the signal's stop finds the call at its `svc` with `orig_x0`, to
 be made again after it, or turned into `EINTR` by a handler without
 `SA_RESTART`. One pending as that call is about to be made is let go just
-before it (`cng_pt_unhold`), and the call is made after it. The bounce stubs
-are put back in place, as for a kick. A stop signal a call
-sends its own thread is taken once the call is over, the same way.
+before it (`cng_pt_unhold`), and the call is made after it. A call a signal
+finds at its `svc` was not made yet, unless the kernel put it back there to
+restart it; the usual case is a signal that came at the call's entry stop. The
+kernel goes on into such a call with the signal pending, so that one with no
+need to wait has its result and one that would wait is cut short. The tier
+cannot, and asks the same question first (`pt_unmade_code`): a call that would
+not wait — a descriptor that is ready, or one nothing interrupts, like
+`FUTEX_WAKE` — is made after the signal, and only the rest are cut short. All
+of them used to be: `FUTEX_WAKE` came back `EINTR`, which a Go program under
+`strace -f` died of. The bounce stubs are put back in place, as for a kick. A
+stop signal a call sends its own thread is taken once the call is over, the
+same way.
 
 A running task is reached by a kick signal of ours, and the kick lands wherever
 the thread is — which, for a thread blocked in a call made on its behalf, is

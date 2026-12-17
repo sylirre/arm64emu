@@ -225,6 +225,10 @@ else
     # -- strace -f of a Go program that ended while its main thread was
     # stopped, on an Android device.
     pt_case stopdeath
+    # A signal sent at a call's entry stop: the kernel makes the calls that need
+    # not wait and cuts the others short. The emulation cut them all short, so a
+    # FUTEX_WAKE or the read of a file came back EINTR.
+    pt_case entrysig
     # process_vm_readv against a stopped tracee — strace's fast path, served
     # from the mailbox because the host may refuse it. The iovec counts are a
     # tracer's to choose and the emulation walks the arrays by them, so this

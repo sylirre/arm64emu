@@ -86,6 +86,13 @@ int cng_pt_sig_default(int sig) {
     return sig < 1 || sig > PT_NSIG || !g_disp_set[sig] || !g_disp[sig].handler;
 }
 
+int cng_pt_sig_sa_restart(int sig) {
+    void *h = g_disp_set[sig] ? g_disp[sig].handler : 0;
+    /* A disposition of ignore (explicit or by default) never interrupts a
+     * syscall; our handler would, so the kernel is asked to restart it. */
+    return !h || h == (void *)1 || (g_disp[sig].flags & CNG_SA_RESTART) != 0;
+}
+
 /* ---- delivering a signal to the guest's own disposition ---- */
 
 /* Die the way the default action would, after telling the tracer: its
@@ -376,7 +383,6 @@ static void pt_install(int sig, cng_sighandler_t h) {
     memset(&sa, 0, sizeof sa);
     sa.handler = cng_sig_entry(sig, h);
     unsigned long gf = g_disp_set[sig] ? g_disp[sig].flags : 0;
-    void *gh = g_disp_set[sig] ? g_disp[sig].handler : 0;
     /* SA_NOCLDWAIT and SA_NOCLDSTOP are instructions to the kernel's child
      * reaper rather than delivery behaviour, so substituting our handler must
      * not drop them: without SA_NOCLDWAIT the kernel stops reaping and the
@@ -384,11 +390,8 @@ static void pt_install(int sig, cng_sighandler_t h) {
      * (measured — the flag flips waitpid between ECHILD and a reaped child even
      * with a handler installed). */
     sa.flags = CNG_SA_SIGINFO | CNG_SA_RESTORER | CNG_SA_ONSTACK |
-               (gf & (CNG_SA_RESTART | CNG_SA_NODEFER | CNG_SA_NOCLDSTOP |
-                      CNG_SA_NOCLDWAIT));
-    /* A disposition of ignore (explicit or by default) never interrupts a
-     * syscall; our handler would, so ask the kernel to restart instead. */
-    if (!gh || gh == (void *)1)
+               (gf & (CNG_SA_NODEFER | CNG_SA_NOCLDSTOP | CNG_SA_NOCLDWAIT));
+    if (cng_pt_sig_sa_restart(sig))
         sa.flags |= CNG_SA_RESTART;
     /* Every other signal blocked while the handler does its own work: the
      * kernel's get_signal takes one signal at a time, lowest first, and stops

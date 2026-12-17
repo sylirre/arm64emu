@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -2814,6 +2815,130 @@ static int sc_stopdeath(void) {
     return 0;
 }
 
+/* A signal that comes while a thread is at a call's entry stop. The kernel goes
+ * on into the call with the signal pending: one that need not wait is made and
+ * has its result, one that would wait is cut short at once -- EINTR to a
+ * handler without SA_RESTART. The tier cannot make a call with a signal pending
+ * and had each of them cut short: FUTEX_WAKE, which nothing interrupts, came
+ * back EINTR (the Go runtime dies of that: a program of its under `strace -f`
+ * did half the time), and so did the read of a file. Prints what the tracee
+ * got, with a handler of each kind. */
+enum { ES_WAKE, ES_PPID, ES_OPEN, ES_DENTS, ES_FILE, ES_FCNTL, ES_PIPE_W, ES_PIPE_R,
+       ES_EPOLL, ES_PPOLL, ES_WNOHANG, ES_EMPTY_R, ES_EMPTY_EP, ES_EMPTY_PP, ES_SLEEP, ES_N };
+static const struct { const char *name; long nr; } g_es_call[ES_N] = {
+    {"futex wake", SYS_futex},        {"getppid", SYS_getppid},
+    {"openat", SYS_openat},           {"getdents64", SYS_getdents64},
+    {"read file", SYS_read},          {"fcntl getfl", SYS_fcntl},
+    {"write pipe", SYS_write},        {"read pipe", SYS_read},
+    {"epoll ready", SYS_epoll_pwait}, {"ppoll ready", SYS_ppoll},
+    {"wait4 nohang", SYS_wait4},      {"read empty pipe", SYS_read},
+    {"epoll empty", SYS_epoll_pwait}, {"ppoll empty", SYS_ppoll},
+    {"nanosleep", SYS_nanosleep},
+};
+static volatile int *g_es; /* [0] the call to signal, from 1; [1] signals taken */
+static void es_handler(int s) { (void)s; g_es[1]++; }
+
+static long es_make(int c, const char *self, const int *full, const int *empty) {
+    static int word;
+    static char buf[1024];
+    struct timespec ts = {5, 0};
+    struct pollfd pf = {c == ES_PPOLL ? full[0] : empty[0], POLLIN, 0};
+    struct epoll_event ev = {.events = EPOLLIN}, got;
+    int dir = -1, file = -1, ep = -1;
+    if (c == ES_DENTS) dir = open("/", O_RDONLY | O_DIRECTORY);
+    if (c == ES_FILE) file = open(self, O_RDONLY);
+    if (c == ES_EPOLL || c == ES_EMPTY_EP) {
+        ep = epoll_create1(0);
+        epoll_ctl(ep, EPOLL_CTL_ADD, c == ES_EPOLL ? full[0] : empty[0], &ev);
+    }
+    long a[6] = {0};
+    switch (c) {
+    case ES_WAKE: a[0] = (long)&word; a[1] = 129; a[2] = 1; break; /* WAKE_PRIVATE */
+    case ES_OPEN: a[0] = AT_FDCWD; a[1] = (long)self; a[2] = O_RDONLY; break;
+    case ES_DENTS: a[0] = dir; a[1] = (long)buf; a[2] = sizeof buf; break;
+    case ES_FILE: a[0] = file; a[1] = (long)buf; a[2] = 4; break;
+    case ES_FCNTL: a[0] = full[0]; a[1] = F_GETFL; break;
+    case ES_PIPE_W: a[0] = full[1]; a[1] = (long)"z"; a[2] = 1; break;
+    case ES_PIPE_R: a[0] = full[0]; a[1] = (long)buf; a[2] = 1; break;
+    case ES_EMPTY_R: a[0] = empty[0]; a[1] = (long)buf; a[2] = 1; break;
+    case ES_EPOLL: case ES_EMPTY_EP:
+        a[0] = ep; a[1] = (long)&got; a[2] = 1; a[3] = 5000; break;
+    case ES_PPOLL: case ES_EMPTY_PP: a[0] = (long)&pf; a[1] = 1; a[2] = (long)&ts; break;
+    case ES_WNOHANG: a[0] = -1; a[2] = WNOHANG; break;
+    case ES_SLEEP: a[0] = (long)&ts; break;
+    }
+    g_es[0] = c + 1;
+    long r = syscall(g_es_call[c].nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+    int e = errno;
+    g_es[0] = 0;
+    if (r > 0 && c == ES_OPEN) close((int)r);
+    if (dir >= 0) close(dir);
+    if (file >= 0) close(file);
+    if (ep >= 0) close(ep);
+    errno = e;
+    return r;
+}
+
+static int sc_entrysig(const char *self) {
+    int st;
+    g_es = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (g_es == MAP_FAILED)
+        return 1;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int full[2], empty[2];
+        if (pipe(full) || pipe(empty) || write(full[1], "xy", 2) != 2)
+            _exit(2);
+        pid_t idle = fork(); /* for wait4 to find running */
+        if (idle == 0)
+            for (;;)
+                pause();
+        child_start();
+        for (int f = 0; f < 2; f++) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = es_handler;
+            sa.sa_flags = f ? SA_RESTART : 0;
+            sigaction(SIGUSR1, &sa, 0);
+            /* the empty pipe's read would be made again, and wait */
+            for (int c = 0; c < ES_N; c++) {
+                if (f && c == ES_EMPTY_R)
+                    continue;
+                g_es[1] = 0;
+                long r = es_make(c, self, full, empty);
+                printf("%s%s: %s, %d taken\n", g_es_call[c].name, f ? ", SA_RESTART" : "",
+                       r >= 0 ? "made" : errno == EINTR ? "EINTR" : strerror(errno), g_es[1]);
+            }
+        }
+        fflush(stdout);
+        kill(idle, SIGKILL);
+        waitpid(idle, 0, 0);
+        _exit(0);
+    }
+    expect_first_stop(pid);
+    ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)O_TRACESYSGOOD);
+    long deliver = 0;
+    for (;;) {
+        struct uregs r;
+        ptrace(PTRACE_SYSCALL, pid, 0, (void *)deliver);
+        deliver = 0;
+        if (wait_for(pid, &st) < 0 || !WIFSTOPPED(st))
+            break;
+        if (WSTOPSIG(st) != (SIGTRAP | 0x80)) {
+            deliver = WSTOPSIG(st);
+            continue;
+        }
+        int c = g_es[0];
+        if (c && getregs(pid, &r) == 0 && R_SYSNO(r) == g_es_call[c - 1].nr) {
+            g_es[0] = 0; /* its entry stop, the first since it was armed */
+            syscall(SYS_tgkill, pid, pid, SIGUSR1);
+        }
+    }
+    show(st);
+    return 0;
+}
+
 /* blockspin's attach, to a thread made after its process was attached to:
  * one that carries the tracee's filter it inherited and no record of it. It
  * blocks every signal, so each attach reaches it as a SIGSYS of ours, and
@@ -2995,6 +3120,8 @@ int main(int argc, char **argv) {
         return sc_forkafter();
     if (!strcmp(s, "stopdeath"))
         return sc_stopdeath();
+    if (!strcmp(s, "entrysig"))
+        return sc_entrysig(argv[0]);
     if (!strcmp(s, "spinafter"))
         return sc_spinafter(argc > 2 ? argv[2] : argv[0]);
     fprintf(stderr, "unknown scenario %s\n", s);

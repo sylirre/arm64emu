@@ -2294,6 +2294,8 @@ cut:
     }
 }
 
+static long pt_at_svc_code(long nr, const u64 *a, int rst);
+
 /* Take the stops, with the thread wherever the kick found it (see above). */
 static void pt_kick_stops(struct pt_self *s, struct cng_ucontext *uc,
                           int attach, int intr, int ss, int sd) {
@@ -2342,7 +2344,9 @@ static void pt_kick_stops(struct pt_self *s, struct cng_ucontext *uc,
             for (int i = 0; i < 6; i++)
                 a[i] = r->x[i];
             a[0] = ox;
-            long code = cng_pt_restart_code(nr, a);
+            long code = how == CNG_UNWIND_UNDONE && rval != -514
+                            ? pt_at_svc_code(nr, a, 1)
+                            : cng_pt_restart_code(nr, a);
             if (pt_rcode_restarts(code)) {
                 r->pc = svc;
                 r->x[0] = ox;
@@ -2509,6 +2513,91 @@ long cng_pt_restart_code(long nr, const u64 *a) {
     }
 }
 
+/* Would the call come back at once, now? (Yes for a file that has no waiting
+ * in it, and for a descriptor that has only an error to give.) */
+static int pt_fd_ready(int fd, short events) {
+    struct { s32 fd; s16 events, revents; } p = {fd, events, 0};
+    struct pt_timespec now = {0, 0};
+    long n = CNG_SYS(__NR_ppoll, &p, 1, &now, 0, 8, 0);
+    return n != 0 && n != -EINTR;
+}
+
+/* ...and what it comes back with when a signal (or a stop) found it not made
+ * yet, its svc the next instruction: one that arrived at the call's entry
+ * stop, as a rule. The kernel goes on into the call with the signal pending:
+ * a call that has no need to wait is made and has its result, one that would
+ * wait is cut short there. The tier cannot make a call with a signal pending,
+ * so the first kind is made after the signal (ERESTARTNOINTR), which is the
+ * order of one that came a moment sooner, and the second gets its code from
+ * the table. Every call used to get that: FUTEX_WAKE, which nothing
+ * interrupts, came back EINTR -- a Go program under strace dies of it -- and
+ * so did the read of a file under a handler without SA_RESTART. */
+static long pt_unmade_code(long nr, const u64 *a) {
+    switch (nr) {
+    case __NR_read: case __NR_readv: case __NR_pread64:
+    case __NR_preadv: case __NR_preadv2:
+    case __NR_accept: case __NR_accept4: case __NR_recvfrom:
+    case __NR_recvmsg: case __NR_recvmmsg:
+    case __NR_epoll_pwait: case __NR_epoll_pwait2:
+        if (pt_fd_ready((int)a[0], 1 /*POLLIN*/))
+            return -513;
+        break;
+    case __NR_write: case __NR_writev: case __NR_pwrite64:
+    case __NR_pwritev: case __NR_pwritev2:
+    case __NR_sendto: case __NR_sendmsg: case __NR_sendmmsg:
+    case __NR_sendfile:
+        if (pt_fd_ready((int)a[0], 4 /*POLLOUT*/))
+            return -513;
+        break;
+    case __NR_ppoll: {
+        struct pt_timespec now = {0, 0};
+        long n = CNG_SYS(__NR_ppoll, a[0], a[1], &now, 0, 8, 0);
+        if (n != 0 && n != -EINTR)
+            return -513;
+        break;
+    }
+    case __NR_wait4:
+        if (a[2] & 1 /*WNOHANG*/)
+            return -513;
+        break;
+    case __NR_waitid:
+        if (a[3] & 1)
+            return -513;
+        break;
+    case __NR_fcntl:
+        if (a[1] != 7 /*F_SETLKW*/ && a[1] != 38 /*F_OFD_SETLKW*/)
+            return -513;
+        break;
+    case __NR_futex: {
+        int op = (int)a[1] & 127;
+        if (op != 0 && op != 9) /* WAIT, WAIT_BITSET */
+            return -513;
+        break;
+    }
+    case __NR_connect: case __NR_splice: case __NR_tee: case __NR_vmsplice:
+    case __NR_flock: case __NR_pselect6: case __NR_rt_sigsuspend:
+    case __NR_rt_sigtimedwait: case __NR_nanosleep: case __NR_clock_nanosleep:
+    case __NR_semop: case __NR_semtimedop: case __NR_msgsnd: case __NR_msgrcv:
+    case __NR_mq_timedsend: case __NR_mq_timedreceive:
+    case __NR_io_getevents: case __NR_io_pgetevents: case __NR_io_uring_enter:
+        break;
+    default:
+        /* Never waits, or (the open of a FIFO, a terminal's ioctl) so seldom
+         * that its callers know of no EINTR. */
+        return -513;
+    }
+    return cng_pt_restart_code(nr, a);
+}
+
+/* The code of a call whose pc is at its svc. With SA_RESTART on the handler of
+ * ours that looks (`rst`) it may be the kernel that put it there, restarting a
+ * call it cut short, and the code is that one; the rest the kernel leaves past
+ * the svc with EINTR, so found at it they were not made. */
+static long pt_at_svc_code(long nr, const u64 *a, int rst) {
+    long code = cng_pt_restart_code(nr, a);
+    return rst && code == -512 ? code : pt_unmade_code(nr, a);
+}
+
 static int pt_rcode_restarts(long c) {
     return c == -512 || c == -513 || c == -514 || c == -516;
 }
@@ -2581,7 +2670,9 @@ int cng_pt_signal_frame(struct cng_ucontext *uc, int sig,
             for (int i = 0; i < 6; i++)
                 a[i] = r->x[i];
             a[0] = ox;
-            long code = cng_pt_restart_code(nr, a);
+            long code = how == CNG_UNWIND_UNDONE && rval != -514
+                            ? pt_at_svc_code(nr, a, cng_pt_sig_sa_restart(sig))
+                            : cng_pt_restart_code(nr, a);
             if (pt_rcode_restarts(code)) {
                 r->pc = svc;
                 r->x[0] = ox;
@@ -2620,8 +2711,11 @@ int cng_pt_signal_frame(struct cng_ucontext *uc, int sig,
     } else if (gf->reissuing && !s->in_stop &&
                (at_svc || (pt_gate_svc(r->pc - 4) && (s64)r->x[0] == -EINTR))) {
         /* The guest's call, interrupted: what the kernel's comes back with,
-         * and the restart the kernel set up at our svc dropped. */
-        pt_cut(gf, cng_pt_restart_code(s->call_nr, gf->r->x));
+         * and the restart the kernel set up at our svc dropped. Or not made
+         * yet (pt_at_svc_code). */
+        pt_cut(gf, at_svc ? pt_at_svc_code(s->call_nr, gf->r->x,
+                                           cng_pt_sig_sa_restart(sig))
+                          : cng_pt_restart_code(s->call_nr, gf->r->x));
         if (at_svc) {
             r->pc += 4;
             r->x[0] = (u64)(s64)-EINTR;

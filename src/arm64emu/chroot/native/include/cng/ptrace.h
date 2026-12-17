@@ -284,6 +284,9 @@ int cng_pt_report_signal(struct cng_uregs *r, int sig, const cng_siginfo_t *si);
 int cng_pt_nostop(int sig);
 /* Is the guest's disposition for `sig` the default (ptsig.c's mirror)? */
 int cng_pt_sig_default(int sig);
+/* Has our handler for `sig` SA_RESTART: the guest's does, or nothing of the
+ * guest's is run. */
+int cng_pt_sig_sa_restart(int sig);
 
 /* The kick signal arrived (see CNG_PT_KICK_*): adopt a pending attach, service
  * a pending PTRACE_INTERRUPT or a cooperative group-stop. Called from the
