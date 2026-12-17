@@ -2805,24 +2805,43 @@ void cng_pt_kick_unwind(struct cng_ucontext *uc) {
 
 /* ---- tracer: mailbox round-trip ---- */
 
-static void pt_cmd(struct pt_link *e, u32 cmd, u64 addr, u64 arg) {
+/* Has tracee `e`, asked `slices` waits ago, died in its stop? A zombie, or no
+ * task at all. One /proc does not show while the kernel still finds it is
+ * either of those under a hidepid that hides a task without its mm, or one
+ * the host will not let us look at (pt_task_dead): it is dead once it has
+ * left the request lying for a second. */
+static int pt_died_stopped(const struct pt_link *e, int slices) {
+    s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE), par = 0;
+    if (t <= 0 || !pt_task_dead(t, &par))
+        return t <= 0;
+    return par > 0 || slices >= 50 ||
+           CNG_SYS(__NR_tgkill, e->tgid, t, 0, 0, 0, 0) == -ESRCH;
+}
+
+/* 0 once the tracee has answered (e->result), or -ESRCH: it is gone, and the
+ * kernel's ptrace_check_attach finds no stopped task either. A stop does not
+ * keep a tracee alive -- a SIGKILL ends it, and so does the exit_group of a
+ * thread of its own process, traced or not: strace's request to a Go
+ * program's main thread, stopped as another thread ended the program, waited
+ * for its answer for good. */
+static long pt_cmd(struct pt_link *e, u32 cmd, u64 addr, u64 arg) {
     e->cmd = cmd;
     e->addr = addr;
     e->arg = arg;
     u32 d = __atomic_load_n(&e->done_seq, __ATOMIC_ACQUIRE);
     __atomic_add_fetch(&e->cmd_seq, 1, __ATOMIC_RELEASE);
     fx_wake(&e->cmd_seq);
-    while (__atomic_load_n(&e->done_seq, __ATOMIC_ACQUIRE) == d) {
-        /* The tracee vanished while we waited — its slot freed, or its exit
-         * published by a sibling's exit_group fan-out. Checked while done_seq
-         * is still unbumped, so an answer that did land is never discarded. */
-        if (__atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE) <= 0 ||
-            __atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_EXITED) {
-            e->result = -ESRCH;
-            return;
+    for (int i = 0; __atomic_load_n(&e->done_seq, __ATOMIC_ACQUIRE) == d; i++) {
+        /* Asked before done_seq is looked at again, so that an answer that
+         * did land is never discarded. */
+        if (i && pt_died_stopped(e, i)) {
+            if (__atomic_load_n(&e->done_seq, __ATOMIC_ACQUIRE) != d)
+                break;
+            return -ESRCH;
         }
-        fx_wait(&e->done_seq, d, 500);
+        fx_wait(&e->done_seq, d, 20);
     }
+    return 0;
 }
 
 /* ---- tracer: PTRACE_TRACEME ---- */
@@ -3102,7 +3121,8 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
     }
     case CNG_PTRACE_PEEKTEXT:
     case CNG_PTRACE_PEEKDATA:
-        pt_cmd(e, PT_CMD_PEEK, addr, 0);
+        if (pt_cmd(e, PT_CMD_PEEK, addr, 0) < 0)
+            return -ESRCH;
         if (e->result < 0)
             return -EIO;
         if (cng_user_copyout((void *)data, e->data, 8) < 0)
@@ -3110,7 +3130,8 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
         return 0;
     case CNG_PTRACE_POKETEXT:
     case CNG_PTRACE_POKEDATA:
-        pt_cmd(e, PT_CMD_POKE, addr, data);
+        if (pt_cmd(e, PT_CMD_POKE, addr, data) < 0)
+            return -ESRCH;
         return e->result < 0 ? -EIO : 0;
     case CNG_PTRACE_PEEKUSR:
     case CNG_PTRACE_POKEUSR:
@@ -3122,7 +3143,8 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
         u32 size, unit = pt_regset_geom(addr, &size);
         if (!unit || iov[1] % unit)
             return -EINVAL;
-        pt_cmd(e, PT_CMD_GETREGS, addr, 0);
+        if (pt_cmd(e, PT_CMD_GETREGS, addr, 0) < 0)
+            return -ESRCH;
         if (e->result < 0)
             return -EINVAL;
         u32 n = e->rlen;
@@ -3147,7 +3169,8 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
             return -EFAULT;
         if (n) {
             e->rlen = n;
-            pt_cmd(e, PT_CMD_SETREGS, addr, 0);
+            if (pt_cmd(e, PT_CMD_SETREGS, addr, 0) < 0)
+                return -ESRCH;
             if (e->result < 0)
                 return (long)e->result;
         }
@@ -3157,17 +3180,13 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
         return 0;
     }
     case CNG_PTRACE_CONT:
-        pt_cmd(e, PT_CMD_RESUME, data, PT_RES_CONT);
-        return 0;
+        return pt_cmd(e, PT_CMD_RESUME, data, PT_RES_CONT);
     case CNG_PTRACE_SYSCALL:
-        pt_cmd(e, PT_CMD_RESUME, data, PT_RES_SYSCALL);
-        return 0;
+        return pt_cmd(e, PT_CMD_RESUME, data, PT_RES_SYSCALL);
     case CNG_PTRACE_SINGLESTEP:
-        pt_cmd(e, PT_CMD_RESUME, data, PT_RES_SINGLESTEP);
-        return 0;
+        return pt_cmd(e, PT_CMD_RESUME, data, PT_RES_SINGLESTEP);
     case CNG_PTRACE_DETACH:
-        pt_cmd(e, PT_CMD_DETACH, data, 0);
-        return 0;
+        return pt_cmd(e, PT_CMD_DETACH, data, 0);
     case CNG_PTRACE_LISTEN:
         /* Only for a SEIZE'd tracee in a group/INTERRUPT stop. It stays parked
          * but "listening": a later SIGCONT ends the group-stop with a fresh
@@ -3316,8 +3335,10 @@ static int pt_have_jc(void) {
 }
 
 /* A tracee that vanished without publishing an exit was killed by an
- * uncatchable SIGKILL (every catchable death is mediated). Report a synthetic
- * WIFSIGNALED(SIGKILL) so a tracer polling on it does not hang forever. */
+ * uncatchable SIGKILL (every catchable death is mediated), or died with its
+ * process, at another thread's exit_group. Report a synthetic
+ * WIFSIGNALED(SIGKILL) so a tracer polling on it does not hang forever -- one
+ * whose last stop has been collected included, which died in that stop. */
 static s32 pt_reap_dead(s32 wpid, int *status) {
     if (!g_tab)
         return 0;
@@ -3331,7 +3352,10 @@ static s32 pt_reap_dead(s32 wpid, int *status) {
             continue;
         if (wpid > 0 && wpid != t)
             continue;
-        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_RUNNING)
+        u32 was = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
+        if (was == PT_ST_EXITED ||
+            (was == PT_ST_STOPPED &&
+             !__atomic_load_n(&e->reported, __ATOMIC_ACQUIRE)))
             continue;
         s32 par = 0;
         if (!pt_task_dead(t, &par))
@@ -3358,8 +3382,7 @@ static s32 pt_reap_dead(s32 wpid, int *status) {
          * read — every check above is on state sampled before that. Claim the
          * transition rather than assume it: losing the CAS means a real status
          * is in the link now, and the next pt_collect hands that over. */
-        u32 expect = PT_ST_RUNNING;
-        if (!__atomic_compare_exchange_n(&e->state, &expect, PT_ST_EXITED, 0,
+        if (!__atomic_compare_exchange_n(&e->state, &was, PT_ST_EXITED, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
         *status = 9; /* WIFSIGNALED(SIGKILL) */
@@ -3722,7 +3745,7 @@ int cng_pt_vm_rw(long nr, long pid, u64 lvec, u64 lcnt, u64 rvec, u64 rcnt,
     unsigned long li = 0, ri = 0, loff = 0, roff = 0, total = 0;
     u64 lent[2] = {0, 0}, rent[2] = {0, 0};
     unsigned long lhave = ~0UL, rhave = ~0UL; /* which entry each copy holds */
-    int gone = 0;
+    int gone = 0, dead = 0;
     while (li < lc && ri < rc) {
         if (lhave != li) {
             if (cng_user_copyin(lent, lv + li * 2, sizeof lent) < 0) {
@@ -3748,10 +3771,12 @@ int cng_pt_vm_rw(long nr, long pid, u64 lvec, u64 lcnt, u64 rvec, u64 rcnt,
         if (write) {
             if (cng_user_copyin(e->data, (void *)lbase, (unsigned long)n) < 0)
                 break;
-            pt_cmd(e, PT_CMD_WRITE, rbase, n);
+            dead = pt_cmd(e, PT_CMD_WRITE, rbase, n) < 0;
         } else {
-            pt_cmd(e, PT_CMD_READ, rbase, n);
+            dead = pt_cmd(e, PT_CMD_READ, rbase, n) < 0;
         }
+        if (dead)
+            break;
         if (e->result < 0)
             break;
         u64 got = (u64)e->result;
@@ -3770,6 +3795,10 @@ int cng_pt_vm_rw(long nr, long pid, u64 lvec, u64 lcnt, u64 rvec, u64 rcnt,
      * side. */
     if (gone && !total) {
         *out = -EFAULT;
+        return 1;
+    }
+    if (dead && !total) {
+        *out = -ESRCH;
         return 1;
     }
     *out = (long)total;

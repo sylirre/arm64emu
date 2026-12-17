@@ -219,6 +219,12 @@ else
     # tracee's per-task state used to sit in 128 slots that were never given
     # back, so the 129th attach was reported a success and never stopped.
     pt_case attachmany
+    # A tracee that dies in its stop, by another thread's exit_group or by a
+    # SIGKILL: its tracer's requests are ESRCH, and its wait has the death.
+    # The request used to be left with the dead tracee and waited on for good
+    # -- strace -f of a Go program that ended while its main thread was
+    # stopped, on an Android device.
+    pt_case stopdeath
     # process_vm_readv against a stopped tracee — strace's fast path, served
     # from the mailbox because the host may refuse it. The iovec counts are a
     # tracer's to choose and the emulation walks the arrays by them, so this

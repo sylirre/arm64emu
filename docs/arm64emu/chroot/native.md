@@ -668,6 +668,16 @@ sent as well, to be stopped for and delivered like any other signal. A wait the
 guest takes delivery of the way `do_wait` is, with `ERESTARTSYS`: made again
 under an `SA_RESTART` handler, `EINTR` without one.
 
+A stop does not keep a tracee alive: a `SIGKILL` ends it, and so does the
+`exit_group` of another thread of its process. A request waits for the parked
+tracee's answer, so the wait looks whether there is still one to give it, and
+is `ESRCH` when there is not (`pt_cmd`), as `ptrace_check_attach` is; a tracee
+that is no child of the tracer's and died so is reported to its wait killed by
+`SIGKILL`, the one status nobody published (`pt_reap_dead`). The threads a
+tracee makes are not followed: `PTRACE_O_TRACECLONE` covers a clone that makes
+a process, so `strace -f` shows a threaded program's main thread and not the
+threads it starts.
+
 `NT_ARM_SYSTEM_CALL` is the kernel's `regs->syscallno`: the number of the call
 in progress — x8's low 32 bits, as the tracer left it at the entry stop — at
 the call's own stops (entry, exit, the events it reports), and -1 at every

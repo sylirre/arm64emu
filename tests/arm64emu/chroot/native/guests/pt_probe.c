@@ -2725,6 +2725,95 @@ static int sc_forkafter(void) {
     return after_run(after_fork, "a fork child made after the attach");
 }
 
+/* A tracee that dies in its stop. A stop holds nothing back from a SIGKILL,
+ * nor from the exit_group of another thread of the tracee's process: the
+ * requests of its tracer are ESRCH from there, and its wait has the death. One
+ * tracee is the tracer's own child, ended by a thread the tracer does not
+ * follow; the other is followed through a fork, no child of the tracer's, and
+ * killed. */
+static int g_sd_go[2];
+
+static void *sd_thread(void *a) {
+    char c;
+    if (read(g_sd_go[0], &c, 1) == 1)
+        syscall(SYS_exit_group, 7);
+    return a;
+}
+
+static void sd_asks(pid_t pid) {
+    struct uregs r;
+    char b[8];
+    struct iovec l = {b, sizeof b}, m = {b, sizeof b};
+    errno = 0;
+    printf("registers %s", getregs(pid, &r) == 0 ? "read" : strerror(errno));
+    errno = 0;
+    printf(", memory %s", process_vm_readv(pid, &l, 1, &m, 1, 0) > 0 ? "read" : strerror(errno));
+    errno = 0;
+    printf(", resumed: %s\n", ptrace(PTRACE_CONT, pid, 0, 0) == 0 ? "yes" : strerror(errno));
+}
+
+static int sc_stopdeath(void) {
+    int st;
+    siginfo_t si;
+    alarm(30);
+    if (pipe(g_sd_go) != 0)
+        return 1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        pthread_t t;
+        pthread_create(&t, 0, sd_thread, 0);
+        child_start();
+        for (;;)
+            syscall(SYS_getppid);
+    }
+    expect_first_stop(pid);
+    ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)O_TRACESYSGOOD);
+    ptrace(PTRACE_SYSCALL, pid, 0, 0);
+    wait_for(pid, &st);
+    show(st);
+    if (write(g_sd_go[1], "g", 1) != 1)
+        return 1;
+    waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT);
+    sd_asks(pid);
+    wait_for(pid, &st);
+    show(st);
+
+    pid = fork();
+    if (pid == 0) {
+        child_start();
+        pid_t g = fork();
+        if (g == 0)
+            for (;;)
+                syscall(SYS_getppid);
+        waitpid(g, &st, 0);
+        _exit(WIFSIGNALED(st) ? WTERMSIG(st) : 99);
+    }
+    expect_first_stop(pid);
+    ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)(O_TRACESYSGOOD | O_TRACEFORK));
+    ptrace(PTRACE_CONT, pid, 0, 0);
+    wait_for(pid, &st);
+    show(st);
+    unsigned long msg = 0;
+    ptrace(PTRACE_GETEVENTMSG, pid, 0, &msg);
+    pid_t g = (pid_t)msg;
+    wait_for(g, &st);
+    show(st);
+    ptrace(PTRACE_SYSCALL, g, 0, 0);
+    wait_for(g, &st);
+    show(st);
+    kill(g, SIGKILL);
+    usleep(200000);                     /* its memory goes after it does */
+    sd_asks(g);
+    wait_for(g, &st);
+    show(st);
+    /* Its parent, freed of the fork's stop, is told of it as well. */
+    ptrace(PTRACE_CONT, pid, 0, 0);
+    while (wait_for(pid, &st) > 0 && WIFSTOPPED(st))
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    show(st);
+    return 0;
+}
+
 /* blockspin's attach, to a thread made after its process was attached to:
  * one that carries the tracee's filter it inherited and no record of it. It
  * blocks every signal, so each attach reaches it as a SIGSYS of ours, and
@@ -2904,6 +2993,8 @@ int main(int argc, char **argv) {
         return sc_threadafter();
     if (!strcmp(s, "forkafter"))
         return sc_forkafter();
+    if (!strcmp(s, "stopdeath"))
+        return sc_stopdeath();
     if (!strcmp(s, "spinafter"))
         return sc_spinafter(argc > 2 ? argv[2] : argv[0]);
     fprintf(stderr, "unknown scenario %s\n", s);
