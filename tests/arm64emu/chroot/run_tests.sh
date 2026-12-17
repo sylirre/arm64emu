@@ -620,6 +620,35 @@ send_pid1=-1
 done" --fake-id 7 "$ALPINE" /tmp/ci_fakecred
     }
     rm -f "$ALPINE/tmp/ci_fakecred"; fx_rm build/tests/arm64emu/chroot/fixtures/fakecred.bin
+    # What each setter makes of root's four ids and of a dropped root's, by the
+    # kernel's rules (sys_proc.c, ids_rule): the block is a 7.0 kernel's. The
+    # native tier's suite runs the same program (m9_androidnet.sh).
+    "$AGCC" -O1 -static -o build/tests/arm64emu/chroot/fixtures/fakesetid.bin \
+            tests/arm64emu/chroot/native/guests/fakesetid.c 2>/dev/null &&
+        cp build/tests/arm64emu/chroot/fixtures/fakesetid.bin "$ALPINE/tmp/ci_fakesetid" &&
+        check_fakeid "the setters' rules" "uid -1=-1/22 uid 0 0 0 0
+gid -1=-1/22 gid 0 0 0 0
+regid 5, 6=0/0 gid 5 6 6 6
+resgid 7, -1, 8=0/0 gid 7 6 8 6
+fsgid 9=6/0 gid 7 6 8 9
+resgid -1, -1, -1=0/0 gid 7 6 8 9
+resgid 7, 6, 8=0/0 gid 7 6 8 6
+fsgid 9=6/0 gid 7 6 8 9
+gid 5=0/0 gid 5 5 5 5
+reuid -1, 1000=0/0 uid 0 1000 1000 1000
+fsuid 0=1000/0 uid 0 1000 1000 0
+resuid 0, -1, 1000=0/0 uid 0 1000 1000 0
+fsuid 77=0/0 uid 0 1000 1000 0
+gid 0=-1/1 gid 5 5 5 5
+uid -1=-1/22 uid 0 1000 1000 0
+uid 0=0/0 uid 0 0 1000 0
+resuid 1000, 1001, 0=0/0 uid 1000 1001 0 1001
+uid 1001=-1/1 uid 1000 1001 0 1001
+uid 1000=0/0 uid 1000 1000 0 1000
+reuid 1000, 0=0/0 uid 1000 0 0 0
+reuid 1000, 1000=0/0 uid 1000 1000 1000 1000
+uid 0=-1/1 uid 1000 1000 1000 1000" --fake-id "$ALPINE" /tmp/ci_fakesetid
+    rm -f "$ALPINE/tmp/ci_fakesetid"; fx_rm build/tests/arm64emu/chroot/fixtures/fakesetid.bin
     # The fake credential set is shared by every thread, so a setter has to
     # change it as one step and a reader read it as one (the task lock,
     # sys_proc.c): readers must never see a triple no setter wrote, and a
@@ -4705,6 +4734,27 @@ if [ "$wrap_ok" = 1 ]; then
             echo "$out" | head -4 | sed 's/^/     /'
         fi
         fx_rm build/tests/arm64emu/chroot/fixtures/keyring_enosys.bin
+    fi
+    # The uid and gid setters without --fake-id, the host's own and then
+    # refused as Android's app filter refuses them: the answers are a kernel's
+    # both times, where the second were ENOSYS (sys_proc.c, host_setid).
+    # Self-checking; the native tier's suite runs the same program (m9_androidnet.sh).
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/setid.bin \
+            tests/arm64emu/chroot/native/guests/setid.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        sid_want=$'setuid_self=0\nsetgid_self=0\nsetuid_other=-1 errno=1\nsetgid_other=-1 errno=1\nsetuid_invalid=-1 errno=22\nsetgid_invalid=-1 errno=22\nsetreuid_keep=0\nsetreuid_self=0\nsetregid_other=-1 errno=1\nsetresuid_self=0\nsetresuid_other=-1 errno=1\nsetresgid_keep=0\nsetresgid_other=-1 errno=1\nsetfsuid_self=1\nsetfsuid_other=1\nsetfsgid_other=1\nsetgroups_none=-1 errno=1\nids_kept=1\nthreads_setgid=0\nthreads_setuid=0\ndone'
+        for sid_w in "" "$WRAP"; do
+            lbl="setid: ${sid_w:+refused by the host, }a kernel's answers"
+            out=$(timeout -k 5 60 $sid_w "$EMU" chroot / build/tests/arm64emu/chroot/fixtures/setid.bin 2>/dev/null)
+            case "$out" in
+            SKIP:*) skip=$((skip+1)); echo "SKIP $lbl (${out#SKIP: })" ;;
+            "$sid_want") pass=$((pass+1)); echo "PASS $lbl" ;;
+            *) fail=$((fail+1)); echo "FAIL $lbl"
+               diff <(echo "$sid_want") <(echo "$out") | head -8 | sed 's/^/     /' ;;
+            esac
+        done
+        fx_rm build/tests/arm64emu/chroot/fixtures/setid.bin
+    else
+        skip_build "native/guests/setid"
     fi
     # A refusal that merely selects a fallback is no news: the one-call pin
     # walk's openat2, glibc's faccessat2 before faccessat, statx. A session

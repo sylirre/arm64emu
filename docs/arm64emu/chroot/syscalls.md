@@ -2994,7 +2994,11 @@ identity. Design (all gated on `m->fake_id`; plain host passthrough when off):
   `/proc` — takes the set out whole (`cred_get`) and judges the copy. Field by
   field it was neither: `setreuid` wrote the whole struct back over a sibling's
   `setfsgid`, and a `getresuid` could return a triple no setter ever wrote
-  (`tests/arm64emu/chroot/fixtures/credrace.c`).
+  (`tests/arm64emu/chroot/fixtures/credrace.c`). The rules (`ids_rule`) have a
+  second user: without `--fake-id` a setter is the host's, and one the host's
+  sandbox refuses (Android's app filter: every setter but `setresuid`) is
+  judged by them over the process's real ids, so the guest reads a kernel's
+  answer and not the filter's `ENOSYS`.
 - **setuid/setgid bit on exec**: `do_execve` reads the file's mode; `S_ISUID`
   sets `euid/suid/fsuid` to the file owner's *remapped* id, `S_ISGID` the group
   — but only with group execute beside it (`S_ISGID` alone is the old

@@ -81,4 +81,35 @@ if guest_xlate_ready "uid/gid setters in a guest" &&
         esac
     fi
 fi
+# The fake set's setters: what each makes of root's ids and of a dropped
+# root's. The block is a 7.0 kernel's, and the emulator tier's suite holds its
+# own rules to the same one (tests/arm64emu/chroot/run_tests.sh).
+FSETID_WANT="uid -1=-1/22 uid 0 0 0 0
+gid -1=-1/22 gid 0 0 0 0
+regid 5, 6=0/0 gid 5 6 6 6
+resgid 7, -1, 8=0/0 gid 7 6 8 6
+fsgid 9=6/0 gid 7 6 8 9
+resgid -1, -1, -1=0/0 gid 7 6 8 9
+resgid 7, 6, 8=0/0 gid 7 6 8 6
+fsgid 9=6/0 gid 7 6 8 9
+gid 5=0/0 gid 5 5 5 5
+reuid -1, 1000=0/0 uid 0 1000 1000 1000
+fsuid 0=1000/0 uid 0 1000 1000 0
+resuid 0, -1, 1000=0/0 uid 0 1000 1000 0
+fsuid 77=0/0 uid 0 1000 1000 0
+gid 0=-1/1 gid 5 5 5 5
+uid -1=-1/22 uid 0 1000 1000 0
+uid 0=0/0 uid 0 0 1000 0
+resuid 1000, 1001, 0=0/0 uid 1000 1001 0 1001
+uid 1001=-1/1 uid 1000 1001 0 1001
+uid 1000=0/0 uid 1000 1000 0 1000
+reuid 1000, 0=0/0 uid 1000 0 0 0
+reuid 1000, 1000=0/0 uid 1000 1000 1000 1000
+uid 0=-1/1 uid 1000 1000 1000 1000"
+if guest_xlate_ready "uid/gid setters under --fake-id" &&
+    guest_cc_report "$SETID_DIR/fakesetid" tests/arm64emu/chroot/native/guests/fakesetid.c; then
+    # shellcheck disable=SC2086  # $ARM64EMU_NATIVE_GUEST_BINDS is a deliberately split arg list
+    check "uid/gid setters under --fake-id change a root's ids as a kernel does" "$FSETID_WANT" \
+        "$(run_t 60 --fake-id $ARM64EMU_NATIVE_GUEST_BINDS "$SETID_DIR" /fakesetid 2>/dev/null)"
+fi
 rm -rf "$SETID_DIR"

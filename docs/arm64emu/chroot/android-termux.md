@@ -547,11 +547,15 @@ has both a `/tmp` and a `/` the app may open.
   unchanged. One control ioctl at the top now answers whether the host takes
   these at all, and the fixture prints its `SKIP:` line when it does not.
 * **`setgid` and `setuid` are trapped by the app seccomp filter** (host
-  syscalls 144 and 146 on arm64 — the emulator's SIGSYS net turns them back
-  into `ENOSYS`, and says so on stderr). A guest there cannot change its ids
-  whatever the emulator does, so `ptrace/setxid` — whose tracee drops its own
-  ids to prove the watchdog answers `SIGSETXID` — has nothing to check, and
-  carries a `NEEDS-HOST-SYSCALL: set-ids` marker.
+  syscalls 144 and 146 on arm64), like every other uid and gid setter but
+  `setresuid`. A guest there cannot change its ids whatever the emulator does,
+  so `ptrace/setxid` — whose tracee drops its own ids to prove the watchdog
+  answers `SIGSETXID` — carries a `NEEDS-HOST-SYSCALL: set-ids` marker. What
+  the guest is told is the kernel's answer all the same: a call the host
+  refuses is judged by the kernel's rules over the process's real ids
+  (`sys_proc.c`, `host_setid`), so `setgid(getgid())` is 0 and a change is
+  `EPERM`. Both were `ENOSYS`, with a notice on stderr for every busybox
+  applet, which drops a set-id bit it may have been started with.
 
 ### Scratch files: `$TMPDIR` first, `/tmp` after it
 

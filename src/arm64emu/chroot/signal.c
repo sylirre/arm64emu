@@ -2547,7 +2547,9 @@ void sig_install_sigsys_net(void) {
      * stat calls) and a 32-bit libc's own stat family, and what glibc tries
      * before an older call or goes without: faccessat2 and fchmodat2 in
      * faccessat and fchmodat, clone3 in pthread_create, close_range in
-     * closefrom, rseq at a thread's start. */
+     * closefrom, rseq at a thread's start. And the uid and gid setters, which
+     * a refusal leaves to the rules (sys_proc.c, host_setid) -- a 32-bit libc
+     * has the family under numbers of its own. */
     static const int quiet[] = {
 #ifdef SYS_openat2
         SYS_openat2,
@@ -2569,6 +2571,12 @@ void sig_install_sigsys_net(void) {
 #endif
 #ifdef SYS_rseq
         SYS_rseq,
+#endif
+        SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid,
+        SYS_setresuid, SYS_setresgid, SYS_setfsuid, SYS_setfsgid,
+#ifdef SYS_setuid32
+        SYS_setuid32, SYS_setgid32, SYS_setreuid32, SYS_setregid32,
+        SYS_setresuid32, SYS_setresgid32, SYS_setfsuid32, SYS_setfsgid32,
 #endif
         -1,   /* none of the above: still an array */
     };

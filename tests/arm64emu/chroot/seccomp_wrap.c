@@ -53,6 +53,13 @@ static const unsigned trapped[] = {
 #ifdef __NR_swapon
     __NR_swapon, __NR_swapoff,
 #endif
+    /* ...and of an app alone (SECCOMP_BLACKLIST_APP): the uid and gid setters,
+     * setresuid excepted. A refused one is judged by the kernel's rules over
+     * the process's real ids (sys_proc.c, host_setid). */
+#ifdef __NR_setuid
+    __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresgid,
+    __NR_setfsuid, __NR_setfsgid, __NR_setgroups,
+#endif
     /* -- Category B: kernel-era syscalls absent from the Oreo whitelist -- */
 #ifdef __NR_get_robust_list
     __NR_get_robust_list,   /* set_robust_list exempt: host-glibc startup */

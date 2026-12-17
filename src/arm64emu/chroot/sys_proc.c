@@ -305,14 +305,6 @@ u32 cred_euid(const struct Machine *m) {
 
 static int cred_priv(const Cred *cr) { return cr->euid == 0; }
 
-/* Is `v` one of the current real/effective/saved ids? (unprivileged constraint) */
-static int in_uset(const Cred *cr, u32 v) {
-    return v == cr->ruid || v == cr->euid || v == cr->suid;
-}
-static int in_gset(const Cred *cr, u32 v) {
-    return v == cr->rgid || v == cr->egid || v == cr->sgid;
-}
-
 SYSDEF(getuid) {
     (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     if (!c->m->fake_id) return (u64)getuid();
@@ -4727,140 +4719,153 @@ SYSDEF(setgroups) {
 
 SYSDEF(umask) { (void)c;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5; return (u64)umask((mode_t)a0); }
 
-/* The setters: decide against a copy, write the copy back, all under the
- * lock. `r` is what the guest is told. The real uid is published as well:
- * it is what the signals this process sends name (proctab_ident). */
-#define CRED_UPDATE(m, body) \
-    do { \
-        task_lock(); \
-        Cred nc = (m)->cred; \
-        s64 r = 0; \
-        { body } \
-        if (r == 0) { (m)->cred = nc; proctab_ruid_set(nc.ruid); } \
-        task_unlock(); \
-        return (u64)r; \
-    } while (0)
+/* The setters. A setter works on the four uids or the four gids, and the rules
+ * (kernel/sys.c) are the same for both; `priv` is the privilege it asks for. */
+typedef struct { u32 r, e, s, fs; } Ids;
+enum { ID_SET, ID_SETRE, ID_SETRES };    /* setuid, setreuid, setresuid; ...gid */
 
-SYSDEF(setuid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setuid((uid_t)a0) < 0 ? host_err() : 0;
-    u32 u = (u32)a0;
-    CRED_UPDATE(m, {
-        if (cred_priv(&nc)) nc.ruid = nc.euid = nc.suid = nc.fsuid = u;
-        else if (u == nc.ruid || u == nc.suid) nc.euid = nc.fsuid = u;
-        else r = -EPERM;
-    });
-}
-SYSDEF(setgid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setgid((gid_t)a0) < 0 ? host_err() : 0;
-    u32 g = (u32)a0;
-    CRED_UPDATE(m, {
-        if (cred_priv(&nc)) nc.rgid = nc.egid = nc.sgid = nc.fsgid = g;
-        else if (g == nc.rgid || g == nc.sgid) nc.egid = nc.fsgid = g;
-        else r = -EPERM;
-    });
+static Ids cred_ids(const Cred *cr, int gid) {
+    return gid ? (Ids){cr->rgid, cr->egid, cr->sgid, cr->fsgid}
+               : (Ids){cr->ruid, cr->euid, cr->suid, cr->fsuid};
 }
 
-SYSDEF(setreuid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setreuid((uid_t)a0, (uid_t)a1) < 0 ? host_err() : 0;
-    u32 ru = (u32)a0, eu = (u32)a1;
-    CRED_UPDATE(m, {
-        const Cred old = nc;   /* the checks judge the set being replaced */
-        if (ru != ID_KEEP) {
-            if (!cred_priv(&old) && ru != old.ruid && ru != old.euid) r = -EPERM;
-            nc.ruid = ru;
-        }
-        if (eu != ID_KEEP) {
-            if (!cred_priv(&old) && eu != old.ruid && eu != old.euid && eu != old.suid) r = -EPERM;
-            nc.euid = eu;
-        }
-        if ((ru != ID_KEEP) || (eu != ID_KEEP && eu != old.ruid)) nc.suid = nc.euid;
-        nc.fsuid = nc.euid;
-    });
-}
-SYSDEF(setregid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setregid((gid_t)a0, (gid_t)a1) < 0 ? host_err() : 0;
-    u32 rg = (u32)a0, eg = (u32)a1;
-    CRED_UPDATE(m, {
-        const Cred old = nc;
-        if (rg != ID_KEEP) {
-            if (!cred_priv(&old) && rg != old.rgid && rg != old.egid) r = -EPERM;
-            nc.rgid = rg;
-        }
-        if (eg != ID_KEEP) {
-            if (!cred_priv(&old) && eg != old.rgid && eg != old.egid && eg != old.sgid) r = -EPERM;
-            nc.egid = eg;
-        }
-        if ((rg != ID_KEEP) || (eg != ID_KEEP && eg != old.rgid)) nc.sgid = nc.egid;
-        nc.fsgid = nc.egid;
-    });
+static int ids_have(const Ids *i, u32 v) { return v == i->r || v == i->e || v == i->s; }
+
+/* What call `fn` makes of *i: 0, or the error with *i of no use. */
+static s64 ids_rule(Ids *i, int fn, int priv, u32 r, u32 e, u32 s) {
+    const Ids old = *i;      /* the checks judge the set being replaced */
+    switch (fn) {
+    case ID_SET:
+        /* -1 is no id here, not "leave unchanged": refused before privilege. */
+        if (r == ID_KEEP) return -EINVAL;
+        if (priv) i->r = i->s = r;
+        else if (r != old.r && r != old.s) return -EPERM;
+        i->e = r;
+        break;
+    case ID_SETRE:
+        if (!priv && ((r != ID_KEEP && r != old.r && r != old.e) ||
+                      (e != ID_KEEP && !ids_have(&old, e))))
+            return -EPERM;
+        if (r != ID_KEEP) i->r = r;
+        if (e != ID_KEEP) i->e = e;
+        if (r != ID_KEEP || (e != ID_KEEP && e != old.r)) i->s = i->e;
+        break;
+    default:
+        /* Nothing to change returns there and then, the fs id left apart from
+         * the effective one if it was. */
+        if ((r == ID_KEEP || r == old.r) && (s == ID_KEEP || s == old.s) &&
+            (e == ID_KEEP || (e == old.e && e == old.fs)))
+            return 0;
+        if (!priv && ((r != ID_KEEP && !ids_have(&old, r)) ||
+                      (e != ID_KEEP && !ids_have(&old, e)) ||
+                      (s != ID_KEEP && !ids_have(&old, s))))
+            return -EPERM;
+        if (r != ID_KEEP) i->r = r;
+        if (e != ID_KEEP) i->e = e;
+        if (s != ID_KEEP) i->s = s;
+        break;
+    }
+    i->fs = i->e;
+    return 0;
 }
 
-SYSDEF(setresuid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setresuid((uid_t)a0, (uid_t)a1, (uid_t)a2) < 0 ? host_err() : 0;
-    u32 ru = (u32)a0, eu = (u32)a1, su = (u32)a2;
-    CRED_UPDATE(m, {
-        if (!cred_priv(&nc) &&
-            ((ru != ID_KEEP && !in_uset(&nc, ru)) ||
-             (eu != ID_KEEP && !in_uset(&nc, eu)) ||
-             (su != ID_KEEP && !in_uset(&nc, su))))
-            r = -EPERM;
-        if (ru != ID_KEEP) nc.ruid = ru;
-        if (eu != ID_KEEP) nc.euid = eu;
-        if (su != ID_KEEP) nc.suid = su;
-        nc.fsuid = nc.euid;
-    });
-}
-SYSDEF(setresgid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setresgid((gid_t)a0, (gid_t)a1, (gid_t)a2) < 0 ? host_err() : 0;
-    u32 rg = (u32)a0, eg = (u32)a1, sg = (u32)a2;
-    CRED_UPDATE(m, {
-        if (!cred_priv(&nc) &&
-            ((rg != ID_KEEP && !in_gset(&nc, rg)) ||
-             (eg != ID_KEEP && !in_gset(&nc, eg)) ||
-             (sg != ID_KEEP && !in_gset(&nc, sg))))
-            r = -EPERM;
-        if (rg != ID_KEEP) nc.rgid = rg;
-        if (eg != ID_KEEP) nc.egid = eg;
-        if (sg != ID_KEEP) nc.sgid = sg;
-        nc.fsgid = nc.egid;
-    });
+/* Without --fake-id the ids are the host's and the host is asked -- but a
+ * sandbox may refuse the question: Android's app filter traps every one of
+ * these calls but setresuid (bionic's SECCOMP_BLOCKLIST_APP.TXT), and the
+ * SIGSYS net makes that ENOSYS, which no kernel says of them. So a program
+ * dropping a set-id bit it was not started with, setgid(getgid()) and
+ * setuid(getuid()) (busybox does, for every applet), failed where a kernel
+ * answers 0. A refused call is answered the way the kernel would answer this
+ * process: by the rules, over its real ids and its capability. An error is the
+ * kernel's, a call that changes nothing succeeds, and a change the rules allow
+ * is EPERM, the one call that could make it being the one refused. */
+static long host_setfsid(int gid, u32 v) {
+#ifdef SYS_setfsuid32   /* the older numbers of a 32-bit host carry 16 bits */
+    return syscall(gid ? SYS_setfsgid32 : SYS_setfsuid32, v);
+#else
+    return syscall(gid ? SYS_setfsgid : SYS_setfsuid, v);
+#endif
 }
 
-/* setfsuid/setfsgid: return the previous fs id; never fail. */
-SYSDEF(setfsuid) {
-    struct Machine *m = c->m;
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    if (!m->fake_id) return (u64)(uid_t)syscall(SYS_setfsuid, (uid_t)a0);
-    u32 u = (u32)a0;
+static Ids host_ids(int gid) {
+    uid_t r = 0, e = 0, s = 0;
+    gid_t rg = 0, eg = 0, sg = 0;
+    Ids i;
+    if (gid) { getresgid(&rg, &eg, &sg); i = (Ids){rg, eg, sg, eg}; }
+    else     { getresuid(&r, &e, &s);    i = (Ids){r, e, s, e}; }
+    /* -1 changes nothing and reads the fs id. Where that is refused too it is
+     * the effective one: an exec makes them equal, every other setter moves
+     * the one with the other, and the filter was there at our exec. */
+    long fs = host_setfsid(gid, ID_KEEP);
+    if (fs != -1) i.fs = (u32)fs;
+    return i;
+}
+
+static int host_cap_setid(int gid) {
+    struct { u32 version; int pid; } h = {0x20080522u, 0};   /* version 3 */
+    struct { u32 effective, permitted, inheritable; } d[2];
+    if (syscall(SYS_capget, &h, d) != 0) return 0;
+    return (d[0].effective >> (gid ? 6 : 7)) & 1;   /* CAP_SETGID, CAP_SETUID */
+}
+
+static u64 host_setid(int gid, int fn, u32 r, u32 e, u32 s) {
+    int rc;
+    switch (fn) {
+    case ID_SET:   rc = gid ? setgid(r) : setuid(r); break;
+    case ID_SETRE: rc = gid ? setregid(r, e) : setreuid(r, e); break;
+    default:       rc = gid ? setresgid(r, e, s) : setresuid(r, e, s); break;
+    }
+    if (rc == 0) return 0;
+    if (errno != ENOSYS) return host_err();
+    const Ids was = host_ids(gid);
+    Ids now = was;
+    s64 err = ids_rule(&now, fn, host_cap_setid(gid), r, e, s);
+    if (err == 0 && memcmp(&was, &now, sizeof now)) err = -EPERM;
+    return (u64)err;
+}
+
+/* Under --fake-id: decide against a copy, write the copy back, all under the
+ * lock. The real uid is published as well: it is what the signals this process
+ * sends name (proctab_ident). */
+static u64 cred_setid(struct Machine *m, int gid, int fn, u32 r, u32 e, u32 s) {
+    if (!m->fake_id) return host_setid(gid, fn, r, e, s);
     task_lock();
-    u32 old = m->cred.fsuid;
-    if (u != ID_KEEP && (cred_priv(&m->cred) || u == m->cred.ruid ||
-                         u == m->cred.euid || u == m->cred.suid ||
-                         u == m->cred.fsuid))
-        m->cred.fsuid = u;
+    Cred *cr = &m->cred;
+    Ids i = cred_ids(cr, gid);
+    s64 err = ids_rule(&i, fn, cred_priv(cr), r, e, s);
+    if (err == 0) {
+        if (gid) { cr->rgid = i.r; cr->egid = i.e; cr->sgid = i.s; cr->fsgid = i.fs; }
+        else     { cr->ruid = i.r; cr->euid = i.e; cr->suid = i.s; cr->fsuid = i.fs; }
+        proctab_ruid_set(cr->ruid);
+    }
     task_unlock();
-    return old;
+    return (u64)err;
 }
-SYSDEF(setfsgid) {
-    struct Machine *m = c->m;
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    if (!m->fake_id) return (u64)(gid_t)syscall(SYS_setfsgid, (gid_t)a0);
-    u32 g = (u32)a0;
+
+SYSDEF(setuid)    { return cred_setid(c->m, 0, ID_SET, (u32)a0, 0, 0); }
+SYSDEF(setgid)    { return cred_setid(c->m, 1, ID_SET, (u32)a0, 0, 0); }
+SYSDEF(setreuid)  { return cred_setid(c->m, 0, ID_SETRE, (u32)a0, (u32)a1, 0); }
+SYSDEF(setregid)  { return cred_setid(c->m, 1, ID_SETRE, (u32)a0, (u32)a1, 0); }
+SYSDEF(setresuid) { return cred_setid(c->m, 0, ID_SETRES, (u32)a0, (u32)a1, (u32)a2); }
+SYSDEF(setresgid) { return cred_setid(c->m, 1, ID_SETRES, (u32)a0, (u32)a1, (u32)a2); }
+
+/* setfsuid/setfsgid: return the previous fs id; never fail. One the host
+ * refuses answers the current id, which is how the call reports a change not
+ * made. */
+static u64 cred_setfsid(struct Machine *m, int gid, u32 v) {
+    if (!m->fake_id) {
+        long r = host_setfsid(gid, v);
+        return r == -1 && errno == ENOSYS ? host_ids(gid).fs : (u64)(u32)r;
+    }
     task_lock();
-    u32 old = m->cred.fsgid;
-    if (g != ID_KEEP && (cred_priv(&m->cred) || g == m->cred.rgid ||
-                         g == m->cred.egid || g == m->cred.sgid ||
-                         g == m->cred.fsgid))
-        m->cred.fsgid = g;
+    const Ids i = cred_ids(&m->cred, gid);
+    if (v != ID_KEEP && (cred_priv(&m->cred) || ids_have(&i, v)))
+        *(gid ? &m->cred.fsgid : &m->cred.fsuid) = v;
     task_unlock();
-    return old;
+    return i.fs;
 }
+SYSDEF(setfsuid) { return cred_setfsid(c->m, 0, (u32)a0); }
+SYSDEF(setfsgid) { return cred_setfsid(c->m, 1, (u32)a0); }
 
 SYSDEF(getresuid) {
     uid_t r, e, s;

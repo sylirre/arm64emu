@@ -305,9 +305,14 @@ static long do_setregid(struct cng_cred *c, int priv, unsigned r,
     return 0;
 }
 
-/* setresuid(2): unprivileged may set each of r/e/s only to a current id. */
+/* setresuid(2): unprivileged may set each of r/e/s only to a current id. A
+ * call with nothing to change returns before it touches the fs id, which stays
+ * apart from the effective one if it was (measured, 7.0). */
 static long do_setresuid(struct cng_cred *c, int priv, unsigned r,
                          unsigned e, unsigned s) {
+    if ((r == ID_KEEP || r == c->ruid) && (s == ID_KEEP || s == c->suid) &&
+        (e == ID_KEEP || (e == c->euid && e == c->fsuid)))
+        return 0;
     if (!priv) {
         if (r != ID_KEEP && !in_uset(c, r))
             return -EPERM;
@@ -327,6 +332,9 @@ static long do_setresuid(struct cng_cred *c, int priv, unsigned r,
 }
 static long do_setresgid(struct cng_cred *c, int priv, unsigned r,
                          unsigned e, unsigned s) {
+    if ((r == ID_KEEP || r == c->rgid) && (s == ID_KEEP || s == c->sgid) &&
+        (e == ID_KEEP || (e == c->egid && e == c->fsgid)))
+        return 0;
     if (!priv) {
         if (r != ID_KEEP && !in_gset(c, r))
             return -EPERM;
