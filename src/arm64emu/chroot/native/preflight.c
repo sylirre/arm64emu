@@ -21,7 +21,6 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -32,6 +31,7 @@
 
 /* The seccomp UAPI, the few values the probe filter needs (not every
  * toolchain's sysroot carries <linux/seccomp.h>). */
+#define PF_PR_SET_DUMPABLE 4
 #define PF_PR_SET_NO_NEW_PRIVS 38
 #define PF_PR_SET_SECCOMP 22
 #define PF_SECCOMP_MODE_FILTER 2
@@ -105,9 +105,6 @@ static _Noreturn void pf_report(int fd, int stage, int err, int err2) {
 }
 
 static _Noreturn void pf_child(int fd, const char *host_prog, int file_backed) {
-    /* A core of the probe is not wanted, and the trap below is its end. */
-    struct rlimit z = {0, 0};
-    setrlimit(RLIMIT_CORE, &z);
     if (prctl(PF_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         pf_report(fd, PF_NNP, errno, 0);
 
@@ -146,7 +143,14 @@ static _Noreturn void pf_child(int fd, const char *host_prog, int file_backed) {
     /* The filter: getppid traps, the rest is let through. SIGSYS at its
      * default and unblocked, so the trap ends the child by it -- which is the
      * pass. A kernel that refuses the filter says so; one that accepts it and
-     * lets getppid through is an emulator that does not apply a guest's. */
+     * lets getppid through is an emulator that does not apply a guest's.
+     *
+     * A death by SIGSYS is a core dump, and this one is nobody's crash, so the
+     * child is made undumpable. RLIMIT_CORE does not do it: the kernel passes
+     * over the limit where core_pattern is a pipe, and the host's crash
+     * handler (Ubuntu's apport) ran at every start of the tier, the wait for
+     * the child waiting for it too. */
+    prctl(PF_PR_SET_DUMPABLE, 0, 0, 0, 0);
     unsigned long dfl[4] = {0, 0, 0, 0}, sys = 1UL << (SIGSYS - 1);
     syscall(SYS_rt_sigaction, SIGSYS, dfl, 0, 8);
     syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &sys, 0, 8);

@@ -28,7 +28,9 @@ and `--strace-full`, the step diagnostics (`--debug`, `--reg-trace`,
 rest itself, before anything that cannot be undone (`preflight.c`): the
 process has one thread; a forked child of it can set `no_new_privs`, install a
 seccomp filter, and is then trapped by it (an emulator underneath may accept a
-filter and ignore it); guest code can be made executable there -- anonymous
+filter and ignore it; the trap is the child's death, and it is undumpable, or
+a host that pipes its cores to a crash handler would run that at every start);
+guest code can be made executable there -- anonymous
 memory turned executable, the loader's anonymous strategy, or the program's
 file mapped executable, the file-backed one; and a program linked at a fixed
 address (`ET_EXEC`) finds that address free. The view (the rootfs, the binds,

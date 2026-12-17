@@ -142,6 +142,23 @@ elif guest_cc_report "$GDIR/stackuse" tests/arm64emu/chroot/native/guests/stacku
         "$(printf '%s: the frame at most\n' getppid rt_sigaction rt_sigprocmask openat execve)" "$out"
 fi
 
+# --- the probe's end is nobody's crash ----------------------------------------
+# The preflight's child dies of the filter's trap, and a death by SIGSYS is a
+# core dump. Where the host pipes its cores to a crash handler (Ubuntu's
+# apport) RLIMIT_CORE does not stop it: the handler ran at every start, 5 s of
+# it in the AArch64 VM. Where core_pattern is a file name the row can only
+# fail under a `ulimit -c` that lets a core be written.
+if guest_cc_report "$GDIR/probecore" tests/arm64emu/chroot/native/guests/probecore.c &&
+    guest_cc_report "$GDIR/m29hello" tests/arm64emu/chroot/native/guests/hello.c; then
+    out=$(emu_t 120 "$GDIR/probecore" "$ARM64EMU_NATIVE_BIN" chroot --native / \
+        "$PWD/$GDIR/m29hello" 2>&1)
+    case "$out" in
+    *SKIP*) skip "the probe's end: $out" ;;
+    *) check "the startup probe's child dies without a core dump" \
+        "the probe's child: no core" "$out" ;;
+    esac
+fi
+
 # --- the first program, a #! script -----------------------------------------
 # As an execve's: the emulator routes its first program through its execve,
 # and the tier follows the chain the same way its execve does (run.c,
