@@ -15,6 +15,14 @@
  *   one put back on the way out -- by then, whatever the C side has left in
  *   the save slot, which is how an emulated execve hands the new program none
  *   and a tracer's NT_ARM_TLS write takes effect (sigsys.c, struct cng_tps).
+ *   A seccomp trap's handler runs on this thread's scratch stack from the
+ *   start (sigsys.c, cng_hentry_stack), so that the guest's own holds the
+ *   kernel's frame and nothing else -- unless the frame went to an alternate
+ *   stack of the guest's, which it leaves later. Any other signal's stays
+ *   where the kernel put it: a guest's handler run from there may never come
+ *   back.
+ *   What is kept until then is in x19-x24, which are free here: the way out is
+ *   rt_sigreturn, and it takes every register from the frame.
  *   x18 is the host's for the handler too, Bionic's shadow call stack, and
  *   comes back with the rest of the frame at sigreturn, as do the FP/SIMD
  *   registers, which the C side is free to spend.
@@ -27,25 +35,43 @@
     .type cng_hentry, %function
 cng_hentry:
     hint    #34                     /* bti c: entered as if by blr */
-    stp     x29, x30, [sp, #-80]!
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x30
+    mov     x23, sp
+    mov     x24, xzr
+    cmp     w0, #31                 /* a seccomp trap: SIGSYS, */
+    b.ne    1f
+    ldr     w9, [x1, #8]            /* si_code SYS_SECCOMP */
+    cmp     w9, #1
+    b.ne    1f
+    mov     x0, x2
+    bl      cng_hentry_stack        /* -> {top, its busy flag}, or {0, 0} */
+    cbz     x0, 1f
+    mov     sp, x0
+    mov     x24, x1
+1:  stp     x29, x22, [sp, #-48]!
     mov     x29, sp
-    stp     x0, x1, [sp, #16]
-    str     x2, [sp, #32]
     bl      cng_hentry_ctx          /* -> {tp, x18} */
     ldp     x10, x11, [x0]
     mrs     x9, tpidr_el0
-    stp     x9, xzr, [sp, #48]      /* {tp, prev} */
-    str     x10, [sp, #64]          /* host */
+    stp     x9, xzr, [sp, #16]      /* {tp, prev} */
+    str     x10, [sp, #32]          /* host */
     msr     tpidr_el0, x10
     mov     x18, x11
-    ldp     x0, x1, [sp, #16]
-    ldr     x2, [sp, #32]
-    add     x3, sp, #48
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x21
+    add     x3, sp, #16
     bl      cng_handler_run
-    ldr     x9, [sp, #48]
+    ldr     x9, [sp, #16]
     msr     tpidr_el0, x9
-    ldp     x29, x30, [sp], #80
-    ret
+    mov     x30, x22
+    mov     sp, x23
+    cbz     x24, 2f
+    str     wzr, [x24]              /* off the stack: it is free again */
+2:  ret
     .size cng_hentry, . - cng_hentry
 
 /* A context to come back to, and the way back (thread.c: a guest thread's

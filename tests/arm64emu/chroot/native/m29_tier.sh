@@ -129,6 +129,19 @@ else
     rm -rf "$M29S"
 fi
 
+# --- what a trapped call costs the caller's stack ------------------------------
+# The kernel's signal frame and nothing more (hentry.S): the child of musl's
+# posix_spawn has room for that and some 400 bytes, with the exec's arguments
+# right below.
+if [ -z "$M29A" ] || [ ! -x "$M29A/bin/busybox" ]; then
+    skip "a trapped call's stack use: no alpine rootfs"
+elif guest_cc_report "$GDIR/stackuse" tests/arm64emu/chroot/native/guests/stackuse.c; then
+    # shellcheck disable=SC2086  # $ARM64EMU_NATIVE_GUEST_BINDS is a deliberately split arg list
+    out=$(run_t 60 $ARM64EMU_NATIVE_GUEST_BINDS -b "$PWD/$GDIR:/m29" "$M29A" /m29/stackuse 2>/dev/null)
+    check "a trapped call takes the kernel's frame of the caller's stack, and no more" \
+        "$(printf '%s: the frame at most\n' getppid rt_sigaction rt_sigprocmask openat execve)" "$out"
+fi
+
 # --- the first program, a #! script -----------------------------------------
 # As an execve's: the emulator routes its first program through its execve,
 # and the tier follows the chain the same way its execve does (run.c,

@@ -513,19 +513,25 @@ in between, a tracer's kick or a kill(2), would be written at that stack's top,
 over the frames there. A plain fork is the libc's `fork()`, the
 tid words then the guest's call's. The handler's entry switches to the host
 context of the thread it lands on -- the pthread's TCB and shadow call stack --
-found by tid. What the libc made for such a thread is the host's, and an
-exec's sweep leaves it while the thread lives (a fork child's one thread goes
-on as the process): glibc and musl carve their thread record and TLS from
-the stack we give them, while bionic carves only the record there and maps
-the rest (its TLS, a shadow call stack, an alternate stack), so each thread
-marks an address inside each of those -- its thread pointer, x18, the
-alternate stack bionic set -- and the sweep keeps the mapping a mark lies in
-with the guards that abut it. bionic's fork child keeps every thread's record
-on its list of threads, so it keeps the other threads' stacks too. Of the
-scratch stacks the handler's work runs on, keyed by tid, a fork child keeps
-the forking thread's, which the handler making the fork stands on and holds by
-its index: the child takes it over under its own tid at that index, and gives
-the other threads' back.
+found by tid. A trap's handler is also on the thread's scratch stack from its
+first instructions (`cng_hentry_stack`): below the guest's stack pointer goes
+the kernel's signal frame, some 4.7 KiB, and nothing of ours, since a guest can
+leave little more than that -- the child of musl's `posix_spawn` has 5120
+bytes, its arguments right under them. A frame on an alternate stack of the
+guest's stays the handler's until SIGSYS is blocked and that stack disarmed, or
+a SIGSYS sent from elsewhere would be put over it. What the libc made for such
+a thread is the host's, and an exec's sweep leaves it while the thread lives (a
+fork child's one thread goes on as the process): glibc and musl carve their
+thread record and TLS from the stack we give them, while bionic carves only the
+record there and maps the rest (its TLS, a shadow call stack, an alternate
+stack), so each thread marks an address inside each of those -- its thread
+pointer, x18, the alternate stack bionic set -- and the sweep keeps the mapping
+a mark lies in with the guards that abut it. bionic's fork child keeps every
+thread's record on its list of threads, so it keeps the other threads' stacks
+too. Of the scratch stacks the handler's work runs on, keyed by tid, a fork
+child keeps the forking thread's, which the handler making the fork stands on
+and holds by its index: the child takes it over under its own tid at that
+index, and gives the other threads' back.
 
 **The filter is the whole of the interception.** When it cannot be installed
 there is nothing left that intercepts, and the invocation — a rootfs, binds,
