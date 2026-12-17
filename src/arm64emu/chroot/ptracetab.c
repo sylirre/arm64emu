@@ -685,6 +685,7 @@ static int pt_service_loop(CPU *c, PtLink *e, u32 seen, u8 *si) {
     g_tls.uaccess = 0;
     int r = pt_service_loop_run(c, e, seen, si);
     g_tls.uaccess = ua;
+    sig_chld_settle();   /* a child's notice the tracer made ours meanwhile */
     return r;
 }
 
@@ -2333,6 +2334,33 @@ static void pt_release_held(PtLink *e) {
     ptrace_wake_waiters();   /* a wait of the parent's looks again */
 }
 
+/* The tracer collects the exit on link `e`, and the death is the real
+ * parent's from here. The kernel's parent has the notice by the time the
+ * wait is back with the tracer (wait_task_zombie: do_notify_parent before the
+ * status is returned), so one the tracer holds in a stop takes its SIGCHLD
+ * before it runs on. Here the exit is published first and the process dies
+ * after, the notice can be read only off the zombie, and the parent's side
+ * may take it in two steps, its SIGCHLD watcher first (signal.c): a parent
+ * resumed at once was an execve further on when it came. So both are waited
+ * for: the process's own teardown, then the parent's word that it has the
+ * notice (JCA_DEATH_TOLD) -- what the watcher still holds then, the parent's
+ * stop waits for as it ends (sig_chld_settle). A parent that cannot say so --
+ * stopped by the host, dying -- costs the tracer no more than the bound. */
+static int pt_task_zombie(s32 t);
+static void pt_release_collected(PtLink *e) {
+    s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+    s32 rp = __atomic_load_n(&e->rparent, __ATOMIC_ACQUIRE);
+    int held = t > 0 && t == e->tgid && rp > 0 && rp != __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE);
+    if (held)
+        for (int i = 0; i < 2000 && kill((pid_t)t, 0) == 0 && !pt_task_zombie(t); i++)
+            usleep(100);
+    pt_release_held(e);
+    if (held)
+        for (int i = 0; i < 500 && !(proctab_jc_art(t) & JCA_DEATH_TOLD) &&
+                        kill((pid_t)t, 0) == 0 && kill((pid_t)rp, 0) == 0; i++)
+            usleep(100);
+}
+
 int ptrace_death_held(s32 pid, int sure) {
     if (!g_tab || pid <= 0 || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
         return 0;
@@ -2474,7 +2502,7 @@ int ptrace_collect(PtWaitSel sel, int flags, int *status, s32 *outpid, PtRusage 
             *outpid = t;
             if (ru) *ru = e->ru;   /* before pt_free: the slot is reusable after */
             if (!(flags & PT_WAIT_KEEP)) {
-                pt_release_held(e);   /* the real parent's turn now */
+                pt_release_collected(e);   /* the real parent's turn now */
                 pt_free(e);
             }
             return 1;

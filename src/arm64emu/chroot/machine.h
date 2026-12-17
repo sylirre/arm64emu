@@ -836,6 +836,7 @@ u64  sig_cld_times_tv(const struct timeval *ut, const struct timeval *st);
  * makes a child whose death the host's SIGCHLD does not report as the
  * guest's -- before the child is forked. */
 void sig_chld_watch(void);
+void sig_chld_settle(void);   /* let a SIGCHLD the watcher took reach this thread */
 /* The host mask of a thread the emulator runs of its own (the tracer
  * watchdog, the SIGCHLD watcher): every signal but the host libc's own, 32 up
  * to its SIGRTMIN -- glibc's set*id broadcast (SIGSETXID) and musl's

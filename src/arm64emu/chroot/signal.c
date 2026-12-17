@@ -1981,18 +1981,14 @@ static int chld_released(PendSig *p, s32 kid) {
         return 0;
     u64 ut = (u64)kru.utime_sec * 100 + (u64)kru.utime_usec / 10000;
     u64 st = (u64)kru.stime_sec * 100 + (u64)kru.stime_usec / 10000;
+    memset(p, 0, sizeof *p);   /* a signal of its own, no stop behind it */
     p->signo = SIGCHLD;
     p->code = x.si_code;
-    p->err = 0;
     p->pid = (int)kid;
     p->uid = (int)sig_ruid_of(kid);
     p->status = x.si_status;
     p->utime = (s64)(ut > 0xffffffffu ? 0xffffffffu : ut);
     p->stime = (s64)(st > 0xffffffffu ? 0xffffffffu : st);
-    p->addr = 0;
-    p->value = 0;
-    p->thr = 0;
-    p->poll = 0;
     int es = clonekid_exit_signal(kid);   /* a traced clone child: its own */
     if (es >= 0) {
         if (es == 0 || es > 64 || !clonekid_tell(kid)) return 0;
@@ -3245,6 +3241,25 @@ static int cw_overtake(PendSig *p) {
     }
     cw_taken();
     return 0;
+}
+
+/* A tracee leaves a stop: a SIGCHLD that came while it was parked is the
+ * process's since then, and the kernel has it taken before the tracee runs
+ * on. One the watcher took is on its way back to the process instead, so it
+ * is waited for -- the watcher to be done with it, then this thread's capture
+ * to have it, if it is this thread's to take. Nothing to wait for is two
+ * loads; a hand-back another thread or a block holds is not waited out. */
+void sig_chld_settle(void) {
+    for (int i = 0; i < 40; i++) {
+        u32 tok = __atomic_load_n(&cw_tok, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&cw_hold, __ATOMIC_SEQ_CST)) {
+            host_futex_wait(&cw_hold, 1, 1);
+            continue;
+        }
+        if (!tok) tok = __atomic_load_n(&cw_tok, __ATOMIC_SEQ_CST);
+        if (!tok || (g_tls.sigmask & (1ULL << (SIGCHLD - 1)))) return;
+        host_futex_wait(&cw_tok, tok, 1);
+    }
 }
 
 /* Is the calling thread the watcher? Async-signal-safe. */

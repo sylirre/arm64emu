@@ -2354,7 +2354,15 @@ returned before `strace` had heard of its child's exit. So
   wait then passes by too: `chld_autoreaped`). A tracer may collect an exit as
   it is published, before the child is a zombie to read; the host's own notice,
   which comes once it is, is then the one told. Either goes once
-  (`JCA_DEATH_FREE`, `JCA_DEATH_TOLD`). The death of a tracer that is the
+  (`JCA_DEATH_FREE`, `JCA_DEATH_TOLD`). And it is there when the tracer's
+  wait returns, as the kernel's is (`wait_task_zombie` notifies the parent
+  before it hands the status over): the collection waits for the process to be
+  a zombie and for the parent to have taken the notice
+  (`pt_release_collected`, with a bound), and a tracee leaving a stop for one
+  its watcher is still handing back (`sig_chld_settle`). A parent the tracer
+  holds in a stop so takes its `SIGCHLD` first when it is resumed; it used to
+  be past the next `execve` by then, which lost the notice
+  (`tests/arm64emu/chroot/ptrace/chldorder.c`). The death of a tracer that is the
   parent's own child releases its held children first, as `exit_ptrace` does
   before the tracer's own notice — which then finds `SIGCHLD` pending already
   (`ptrace_tracer_died`). The watcher's look can release them as the tracer
