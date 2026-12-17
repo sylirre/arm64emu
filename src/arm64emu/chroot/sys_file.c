@@ -4827,16 +4827,19 @@ static int utime_nsec_valid(s64 n) {
  * no flags at all; AT_FDCWD there is a name lookup of NULL, EFAULT), by
  * descriptor again for an empty path under AT_EMPTY_PATH (the working
  * directory when that descriptor is AT_FDCWD), by name otherwise. A bad
- * nanosecond field is EINVAL only after the lookup (vfs_utimes), so it is
- * judged on the guest's 64-bit value -- a 32-bit host's long could make a
- * valid one of it -- and then handed to the host as a value no kernel
- * accepts, which keeps the host's own ordering: ENOENT or EBADF first.
+ * nanosecond field is EINVAL only after the lookup (vfs_utimes): it is judged
+ * here, on the guest's 64-bit value -- a 32-bit host's long could make a valid
+ * one of it -- and the file then looked for without the host's utimensat,
+ * which on an older kernel (4.19, measured) judges the times first. That
+ * made a name that leads nowhere ENOENT where the walk found it out and EINVAL
+ * where the host did.
  *
  * It used to stamp a file named beside a stray flag bit, answer EBADF where
  * the kernel answers EFAULT or EINVAL, and refuse the AT_EMPTY_PATH form with
  * ENOENT, so a guest's futimens(2) of an O_PATH descriptor never landed. */
 SYSDEF(utimensat) {
     struct timespec ts[2], *tsp = NULL;
+    int bad = 0;                     /* a field no kernel takes */
     u64 ro_err = (u64)(s64)-EROFS;   /* a :ro bind's, after a bad field's */
     if (a2) {
         GTimespec g[2];
@@ -4844,8 +4847,8 @@ SYSDEF(utimensat) {
         if (g[0].tv_nsec == G_UTIME_OMIT && g[1].tv_nsec == G_UTIME_OMIT) return 0;
         ts[0].tv_sec = (time_t)g[0].tv_sec; ts[0].tv_nsec = (long)g[0].tv_nsec;
         ts[1].tv_sec = (time_t)g[1].tv_sec; ts[1].tv_nsec = (long)g[1].tv_nsec;
-        if (!utime_nsec_valid(g[0].tv_nsec) || !utime_nsec_valid(g[1].tv_nsec))
-            ts[0].tv_nsec = ts[1].tv_nsec = -1, ro_err = (u64)(s64)-EINVAL;
+        bad = !utime_nsec_valid(g[0].tv_nsec) || !utime_nsec_valid(g[1].tv_nsec);
+        if (bad) ro_err = (u64)(s64)-EINVAL;
         tsp = ts;
     }
     unsigned gf = (unsigned)a3;
@@ -4855,6 +4858,10 @@ SYSDEF(utimensat) {
         if (dfd == G_AT_FDCWD) return (u64)(s64)-EFAULT;
         if (gf) return (u64)(s64)-EINVAL;
         if (fd_ro(c->m, dfd)) return ro_err;
+        if (bad) {
+            int fl = fcntl(dfd, F_GETFL);
+            return (u64)(s64)(fl < 0 || (fl & O_PATH) ? -EBADF : -EINVAL);
+        }
         return futimens(dfd, tsp) < 0 ? host_err() : 0;
     }
     char gpath[PATH_MAX];
@@ -4864,6 +4871,7 @@ SYSDEF(utimensat) {
         /* Named by descriptor, so the bind is asked about the fd (fchownat's
          * AT_EMPTY_PATH form does the same; there is no path for host_ro). */
         if (fd_ro(c->m, dfd)) return ro_err;
+        if (bad) return (u64)(s64)(fcntl(dfd, F_GETFD) < 0 ? -EBADF : -EINVAL);
         return utimensat(dfd, "", tsp, AT_EMPTY_PATH) < 0 ? host_err() : 0;
     }
     PathPin pin;
@@ -4885,7 +4893,10 @@ SYSDEF(utimensat) {
     if (gf & G_AT_SYMLINK_NOFOLLOW) l2s_deref_pin(c->m, &pin);
     int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
     u64 ret = ro_refusal(c->m, &pin);
+    struct stat st;
     if (ret == (u64)(s64)-EROFS) ret = ro_err;
+    else if (!ret && bad)
+        ret = fstatat(pin.dfd, pin.name, &st, hf) < 0 ? host_err() : (u64)(s64)-EINVAL;
     else if (!ret && utimensat(pin.dfd, pin.name, tsp, hf) < 0) ret = host_err();
     path_unpin(&pin);
     return ret;
