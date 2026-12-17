@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -156,9 +157,9 @@ int main(int argc, char **argv) {
     un = (uint64_t)(uintptr_t)(m + 3 * pg + 12);
     mis = (uint64_t)(uintptr_t)fc_ld + 2;
     /* A file one page long, mapped two: the second is past end-of-file. */
-    FILE *f = tmpfile();
-    if (!f || ftruncate(fileno(f), pg)) return 1;
-    unsigned char *fm = mmap(0, 2 * pg, PROT_READ, MAP_SHARED, fileno(f), 0);
+    int f = (int)syscall(SYS_memfd_create, "eof", 0);
+    if (f < 0 || ftruncate(f, pg)) return 1;
+    unsigned char *fm = mmap(0, 2 * pg, PROT_READ, MAP_SHARED, f, 0);
     if (fm == MAP_FAILED) return 1;
     eof = (uint64_t)(uintptr_t)(fm + pg);
     volatile unsigned char sink = fm[0] + ((volatile unsigned char *)ro)[0];

@@ -86,6 +86,7 @@ diff_verdict() {   # diff_verdict <name> <out_q> <rc_q> <out_e> <rc_e> <argv0|""
     diff <(echo "$oq") <(echo "$oe") | head -6 | sed 's/^/     /'
 }
 
+RUN_SCRATCH=
 run_diff() {   # run_diff <name> <binary> [args...]
     local name="$1"; shift
     local out_q out_e rc_q rc_e
@@ -98,8 +99,11 @@ run_diff() {   # run_diff <name> <binary> [args...]
     # a wedged one absorbs the SIGTERM and plain `timeout` then waits on it
     # forever -- which is how one deadlocked c/timers(dyn) child stopped a
     # whole device run instead of failing one row.
-    out_q=$(oracle_run "$@" 2>/dev/null); rc_q=$?
-    out_e=$(timeout -k 5 60 "$EMU" chroot / "$@" 2>/dev/null); rc_e=$?
+    # RUN_SCRATCH: the directory a WANTS-SCRATCH test makes its files in.
+    out_q=$([ -z "$RUN_SCRATCH" ] || export TMPDIR="$RUN_SCRATCH"
+            oracle_run "$@" 2>/dev/null); rc_q=$?
+    out_e=$(timeout -k 5 60 "$EMU" chroot ${RUN_SCRATCH:+-E "TMPDIR=$RUN_SCRATCH"} \
+            / "$@" 2>/dev/null); rc_e=$?
     if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
         pass=$((pass+1)); echo "PASS $name"
     else
@@ -249,7 +253,12 @@ for cfile in tests/arm64emu/chroot/c/*.c; do
     cflags=$(grep -m1 -o 'BUILDFLAGS:[^*]*' "$cfile" | sed 's/^BUILDFLAGS: *//')
     "$AGCC" -static -O2 $cflags -o "$bs" "$cfile" $ARM64EMU_TESTLIBS 2>/dev/null || {
         skip_build "$cfile"; continue; }
+    # The static row's rootfs is "/", and Android has no /tmp there: a test
+    # that asks for it is handed the harness's scratch directory, as a fixture
+    # is (check_fixture). The dyn row has the glibc rootfs's own /tmp.
+    grep -qm1 'WANTS-SCRATCH' "$cfile" && RUN_SCRATCH=$ARM64EMU_SCRATCH
     run_diff "c/${base}(static)" "$bs"
+    RUN_SCRATCH=
     GLIBC_ROOT="$ARM64EMU_TEST_ROOT/glibc"
     # A test that writes its own /tmp paths needs one on the host too: the
     # emulator side has the rootfs's, the live oracle side runs on the host and
@@ -731,7 +740,10 @@ if [ -x "$ALPINE/bin/busybox" ]; then
         got_c=$("$EMU" chroot "$ALPINE" /tmp/ci_noticefd moved /tmp/ci_noticefd.f 2>"$nerr")
         err_c=$(cat "$nerr")
         case "$err_c" in *"syscall 244 "*) ok_c=0 ;; *"unimplemented syscall 245 "*) ok_c=1 ;; *) ok_c=0 ;; esac
-        if [ "$rc_a" = 0 ] && [ "$ok_a" = 1 ] && [ "$got_b" = "fd=2 size=0" ] &&
+        # Bionic opens /dev/null at a standard descriptor that is closed, before
+        # main: the emulator's own libc then, so the file lands above it.
+        want_b="fd=2 size=0"; [ -n "${ANDROID_ROOT:-}" ] && want_b="fd=3 size=0"
+        if [ "$rc_a" = 0 ] && [ "$ok_a" = 1 ] && [ "$got_b" = "$want_b" ] &&
            [ "$got_c" = "size=0" ] && [ "$ok_c" = 1 ]; then
             pass=$((pass+1)); echo "PASS noticefd: notices on the session's stderr, never in the guest's fd 2"
         else
@@ -3454,7 +3466,10 @@ fi
 
 # The root is no name: no trailing-slash rule for its O_CREAT (c/dotlast has
 # the rest of the family; qemu-user under a prefix cannot be asked this one).
-check_fixture rootcreat $'excl=17\nexcl2=17\ncreat=21\ncreat_write=21'
+# Under O_EXCL an older kernel (3.18 and 4.19, measured) says EISDIR of it, so
+# the host is asked which of the two it says.
+rc_x=17; a64_emu_syscall_ok root-excl-exists || rc_x=21
+check_fixture rootcreat $'excl='$rc_x$'\nexcl2='$rc_x$'\ncreat=21\ncreat_write=21'
 # A NULL one of two names has its EFAULT in its turn (c/nameorder has the rest;
 # qemu-user reads both names before it makes the call).
 check_fixture nullname $'rename to: there=14 missing=14 nodir=2 notdir=20 badfd=9 filefd=20 empty=2 flags=22 from: there=14 nodir=14 null=14 flags=22\nlink to: there=14 missing=2 nodir=2 notdir=20 badfd=9 filefd=20 empty=2 flags=22 from: there=14 nodir=14 null=14 flags=22'

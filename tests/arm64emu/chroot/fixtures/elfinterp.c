@@ -18,6 +18,13 @@
 static unsigned char *img;
 static size_t len;
 
+/* The scratch directory is the harness's (WANTS-SCRATCH): Android has no /tmp
+ * an app may write in. */
+static const char *tmpd(void) {
+    const char *t = getenv("TMPDIR");
+    return t && *t ? t : "/tmp";
+}
+
 static void one(const char *name, unsigned long off, unsigned long sz, int fill) {
     unsigned char *b = malloc(len);
     memcpy(b, img, len);
@@ -31,7 +38,8 @@ static void one(const char *name, unsigned long off, unsigned long sz, int fill)
     x->p_filesz = x->p_memsz = sz;
     if (fill)
         memset(b + off, 'x', sz);
-    char p[] = "/tmp/elfinterp.x";
+    char p[256];
+    snprintf(p, sizeof p, "%s/elfinterp.x", tmpd());
     unlink(p);
     int fd = open(p, O_CREAT | O_WRONLY, 0755);
     if (write(fd, b, len) != (ssize_t)len)

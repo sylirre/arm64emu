@@ -243,10 +243,19 @@ static const struct { int e; char c; } let[] = {
 
 static int ncalls, nbad;
 
+/* Two of the answers depend on the host's kernel, which gives them: an older
+ * one (3.18 and 4.19, measured; 5.15 answers as 7.0) says EISDIR of a
+ * directory named with a final "." or ".." under O_EXCL, and judges the times
+ * before it looks at the name. Asked of it outside the mount. */
+static int excl_isdir, times_first;
+
 static void judge(const char *op, const char *want, const char *user, const char *root,
                   int i, long r, int e) {
     int nshared = NN - 9;
     char w = !want[1] ? want[0] : i < nshared ? want[i] : (geteuid() ? user : root)[i - nshared];
+    if (excl_isdir && w == 'E' && strstr(op, "excl") && names[i][strlen(names[i]) - 1] == '.')
+        w = 'S';
+    if (times_first && !strcmp(op, "utimesbad")) w = 'I';
     char got = r >= 0 ? '.' : '!';
     if (r < 0)
         for (unsigned k = 0; k < sizeof let / sizeof let[0]; k++)
@@ -299,6 +308,8 @@ int main(int argc, char **argv) {
     if (argc > 3) return setup();
     int cwd = open(".", O_PATH | O_DIRECTORY);
     int relink = 1;
+    excl_isdir = open(at_rw("/."), O_RDONLY | O_CREAT | O_EXCL, 0644) < 0 && errno == EISDIR;
+    times_first = S(SYS_utimensat, C, at_rw("/gone/x"), bad, 0) < 0 && errno == EINVAL;
 #define X(op, call, want, user, root)                          \
     for (int i = 0; i < NN; i++) {                             \
         char pb[600];                                          \

@@ -32,8 +32,18 @@ static int mk(int type, const char *name) {
     return s;
 }
 
+/* The scratch directory's template, under $TMPDIR if it is set and the name
+ * fits, /tmp otherwise: Android has no /tmp an app may write in, so the
+ * harness names one (WANTS-SCRATCH). */
+static void scratch_template(char *out, size_t n, const char *tag) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || (size_t)snprintf(out, n, "%s/%sXXXXXX", tmp, tag) >= n)
+        snprintf(out, n, "/tmp/%sXXXXXX", tag);
+}
+
 int main(void) {
-    char dir[] = "/tmp/sunnameXXXXXX";
+    char dir[64];      /* short: a sun_path holds 108 bytes */
+    scratch_template(dir, sizeof dir, "sunname");
     if (!mkdtemp(dir) || chdir(dir) != 0) return 1;
     char abs_srv[200], abs_cli[200];
     snprintf(abs_srv, sizeof abs_srv, "%s/srv.sock", dir);

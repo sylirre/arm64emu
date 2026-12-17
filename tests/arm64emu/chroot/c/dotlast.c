@@ -34,8 +34,18 @@ static long ren2(const char *a, const char *b, unsigned fl) {
     return syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, fl);
 }
 
+/* The scratch directory's template, under $TMPDIR if it is set and the name
+ * fits, /tmp otherwise: Android has no /tmp an app may write in, so the
+ * harness names one (WANTS-SCRATCH). */
+static void scratch_template(char *out, size_t n, const char *tag) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || (size_t)snprintf(out, n, "%s/%sXXXXXX", tmp, tag) >= n)
+        snprintf(out, n, "/tmp/%sXXXXXX", tag);
+}
+
 int main(void) {
-    char dir[] = "/tmp/dotlastXXXXXX";
+    char dir[256];
+    scratch_template(dir, sizeof dir, "dotlast");
     if (!mkdtemp(dir) || chdir(dir) != 0) return 1;
     mkdir("d", 0755);
     mkdir("d/e", 0755);

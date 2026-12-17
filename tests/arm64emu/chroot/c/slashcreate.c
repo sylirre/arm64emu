@@ -17,8 +17,18 @@ static void say(const char *what, long r) {
     printf("%s=%d\n", what, r < 0 ? errno : 0);
 }
 
+/* The scratch directory's template, under $TMPDIR if it is set and the name
+ * fits, /tmp otherwise: Android has no /tmp an app may write in, so the
+ * harness names one (WANTS-SCRATCH). */
+static void scratch_template(char *out, size_t n, const char *tag) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || (size_t)snprintf(out, n, "%s/%sXXXXXX", tmp, tag) >= n)
+        snprintf(out, n, "/tmp/%sXXXXXX", tag);
+}
+
 int main(void) {
-    char dir[] = "/tmp/slashcreateXXXXXX";
+    char dir[256];
+    scratch_template(dir, sizeof dir, "slashcreate");
     if (!mkdtemp(dir) || chdir(dir) != 0) return 1;
     close(open("f", O_WRONLY | O_CREAT, 0644));
     mkdir("d", 0755);

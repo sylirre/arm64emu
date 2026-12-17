@@ -43,7 +43,16 @@
 #define RENAME_NOREPLACE 1
 #endif
 
-static char dir[] = "/tmp/closednumXXXXXX";
+/* The scratch directory's template, under $TMPDIR if it is set and the name
+ * fits, /tmp otherwise: Android has no /tmp an app may write in, so the
+ * harness names one (WANTS-SCRATCH). */
+static void scratch_template(char *out, size_t n, const char *tag) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || (size_t)snprintf(out, n, "%s/%sXXXXXX", tmp, tag) >= n)
+        snprintf(out, n, "/tmp/%sXXXXXX", tag);
+}
+
+static char dir[200];
 
 static const char *at(const char *rel) {
     static char buf[4][256];
@@ -137,6 +146,7 @@ static void scm_send(const char *row, int tx, int rx, const char *to, int fd) {
 }
 
 int main(void) {
+    scratch_template(dir, sizeof dir, "closednum");
     if (!mkdtemp(dir)) {
         printf("mkdtemp=%d\n", errno);
         return 1;

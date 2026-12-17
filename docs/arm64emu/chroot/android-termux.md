@@ -557,6 +557,22 @@ has both a `/tmp` and a `/` the app may open.
   `EPERM`. Both were `ENOSYS`, with a notice on stderr for every busybox
   applet, which drops a set-id bit it may have been started with.
 
+### What an older kernel answers
+
+Three answers are the host kernel's to give, asked by a probe or by the fixture
+itself outside what it tests, and never read off a version number:
+
+* `open("/", O_CREAT|O_EXCL)`, and any directory named with a final `.` or
+  `..`, is `EISDIR` on 3.18 and 4.19 and `EEXIST` later (`rootcreat` by the
+  probe `root-excl-exists`, `roname`).
+* 3.18 and 4.19 judge `utimensat`'s times before they look for the file. The
+  emulator looks first whatever the host does; the native tier hands the call
+  to the host's kernel, so `roname` asks which of the two it runs on.
+* A 4.19 Android kernel has `pidfd_open` backported and neither
+  `waitid(P_PIDFD)` nor `pidfd_getfd`, which the emulator does not make up for.
+  The `pidfd` probe asks for all of the family, so a test of what a pidfd does
+  skips there, naming it.
+
 ### Scratch files: `$TMPDIR` first, `/tmp` after it
 
 Seven rows of that run skipped rather than failed, for the same reason as the
@@ -606,8 +622,18 @@ tries a real hardlink in the scratch directory once (`ARM64EMU_HOST_HARDLINK`), 
 `--link2symlink` block names that refusal where it is what stops the rows, and
 the three sources carry a `NEEDS-HOST-LINK` marker so the C loop's own rows
 skip with `host denies: link(2)`, beside the `NEEDS-HOST-READ` and
-`NEEDS-HOST-IOCTL` facts it asks for in the same place. They are the only
-three tests that make a real hardlink.
+`NEEDS-HOST-IOCTL` facts it asks for in the same place. `c/nameorder`, which
+asks link(2) about its two names, carries it as well, and the native suite's
+m26 leaves out the `-l` legs of the two tests there that make hard links.
+
+The C tests of names (`closednum`, `dotlast`, `lastname`, `mapname`,
+`nameorder`, `slashcreate`, `sunname`, `wayto`) make their files under a
+directory of their own and print none of its name, so they carry
+`WANTS-SCRATCH` too: the C loop hands their static row, whose rootfs is `/`,
+the directory on both sides. The dynamic row has the glibc rootfs's own
+`/tmp`. Three fixtures that named `/tmp` themselves (`shebangdepth`,
+`elfinterp`, `recvname0`) take it as well. All of them failed at their first
+file on a device that has no `/tmp`.
 
 The proot-group rows (`tests/arm64emu/chroot/l2s_proot.sh`, sourced by `run_tests.sh`) need no
 oracle: the same guest program is run over real hardlinks on a real kernel once

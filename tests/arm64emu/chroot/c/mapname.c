@@ -60,8 +60,18 @@ static void check(const char *label, const char *path) {
     munmap(p, 4096);
 }
 
+/* The scratch directory's template, under $TMPDIR if it is set and the name
+ * fits, /tmp otherwise: Android has no /tmp an app may write in, so the
+ * harness names one (WANTS-SCRATCH). */
+static void scratch_template(char *out, size_t n, const char *tag) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || (size_t)snprintf(out, n, "%s/%sXXXXXX", tmp, tag) >= n)
+        snprintf(out, n, "/tmp/%sXXXXXX", tag);
+}
+
 int main(void) {
-    char dir[] = "/tmp/mapnameXXXXXX";
+    char dir[256];
+    scratch_template(dir, sizeof dir, "mapname");
     if (!mkdtemp(dir)) return 1;
     char path[3000];
     snprintf(path, sizeof path, "%s/f", dir);

@@ -164,6 +164,8 @@ openat2=ok" "$out"
     # included: a link to "nope/../f" opened f for the kernel's ENOENT
     # (c/wayto.c). What the way leads to is what is asked about, however it is
     # named: a /proc file through a link was the host's (fixtures/procvialink.c).
+    : >"$M26D/ln.a"
+    if ln "$M26D/ln.a" "$M26D/ln.b" 2>/dev/null; then m26ln=1; else m26ln=0; fi
     for _ct in closednum nameorder nullname dotlast lastname wayto procvialink; do
         _cs=tests/arm64emu/chroot/c/$_ct.c
         case $_ct in
@@ -184,7 +186,16 @@ openat2=ok" "$out"
             continue
         fi
         cn_k=""
-        if [ -n "$ARM64EMU_NATIVE_EMU" ]; then
+        if [ "$_ct" = procvialink ]; then
+            # Self-checking, and a host that keeps /proc/version from an app
+            # (Android's policy) is no reference for a guest, which reads it.
+            for _pn in version self/cmdline self/mounts self/environ; do
+                cn_k="$cn_k$_pn: link=same through=same dotdot=same both=same
+"
+            done
+            cn_k="${cn_k}exe: same
+clean=0"
+        elif [ -n "$ARM64EMU_NATIVE_EMU" ]; then
             cn_k=$(emu "$M26D/$_ct" 2>/dev/null)
         elif have cc && cc -O1 -o "$M26D/cn_host" "$_cs" 2>/dev/null; then
             cn_k=$(kref "$M26D/cn_host" 2>/dev/null)
@@ -194,6 +205,15 @@ openat2=ok" "$out"
             continue
         fi
         for _pf in fast walk whole l2s; do
+            # -l makes the hard links these two make, which Android's policy
+            # refuses the reference (EACCES): no kernel to compare with there.
+            case $_pf:$_ct in
+            l2s:nameorder | l2s:lastname)
+                if [ "$m26ln" = 0 ]; then
+                    skip "m26 ($_pf) $_cd: this host refuses every hardlink (EACCES)"
+                    continue
+                fi ;;
+            esac
             R=$(mktemp -d); mkdir -p "$R/bin" "$R/tmp"
             cp "$M26D/$_ct" "$R/bin/$_ct"
             case $_pf in

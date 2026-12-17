@@ -68,7 +68,13 @@ l2sp_snap() {
      find . -type f -print0 | sort -z | xargs -0 cat 2>/dev/null | md5sum | cut -c1-16)
 }
 
-l2sp_run() { timeout -k 5 60 "$EMU" chroot --link2symlink "$@" 2>&1; }
+# Both streams, less the line a session under a seccomp filter starts with: an
+# Android app's is always under one (main.c, seccomp_notice).
+l2sp_run() {
+    timeout -k 5 60 "$EMU" chroot --link2symlink "$@" 2>&1 |
+        grep -av '^arm64emu: seccomp filter active on this process; '
+    return "${PIPESTATUS[0]}"
+}
 
 # The groups the differential fixture works on (see l2s_proot.c).
 l2sp_layout() {   # l2sp_layout <rootfs> <guest binary>

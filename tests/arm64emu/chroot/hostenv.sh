@@ -472,7 +472,9 @@ fi
 # on a device where the emulator was fine. They take this directory instead:
 # bindrace as an argument, and a fixture that carries a WANTS-SCRATCH marker
 # as the guest's TMPDIR, which check_fixture hands it (the emulator gives the
-# guest a clean environment, so a fixture cannot read the host's own).
+# guest a clean environment, so a fixture cannot read the host's own). A C test
+# that carries the marker, and prints nothing of the directory's name, is
+# handed it for its static row, the oracle as well (run_tests.sh, RUN_SCRATCH).
 #
 # $TMPDIR comes FIRST here: it is the host's own answer to "where does scratch
 # go", a host that sets it means it, and on Android it is the only answer there
@@ -662,14 +664,18 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   probes run too (ARM64EMU_EMU_WRAP). Where it is refused the
 #                   emulator answers the guest's pidfd_open ENOSYS, and a test
 #                   of what a pidfd does has nothing to compare.
+#                   The rest of the family is asked for as well: waitid(P_PIDFD)
+#                   (5.4), pidfd_getfd (5.6) and PIDFD_NONBLOCK (5.10).
+#                   Android's 4.19 kernels have pidfd_open backported and none
+#                   of these.
 #
 #   set-ids         setgid/setuid reach the kernel at all. Android's app
 #                   seccomp filter traps both (host syscalls 144 and 146 on
-#                   arm64), which the emulator turns back into ENOSYS -- so a
-#                   guest there cannot change its ids whatever the emulator
-#                   does, and a test of a process doing so has nothing to
-#                   check. Asked of the ids the caller already has, which a
-#                   kernel always grants.
+#                   arm64), and the emulator answers by the kernel's rules --
+#                   EPERM for a change: a guest there cannot change its ids
+#                   whatever the emulator does, and a test of one doing so has
+#                   nothing to check. Asked of the ids the caller already has,
+#                   which a kernel always grants.
 #
 # One more names a rule the host kernel follows rather than a call it has:
 #
@@ -685,6 +691,11 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   guest's own pages and the host kernel decides, so this is
 #                   not a tier it can implement: the rows that measure it take
 #                   the answer the probe measured (rwfault, iovroom).
+#
+#   root-excl-exists
+#                   open("/", O_CREAT|O_EXCL) is EEXIST; on an older kernel
+#                   (4.19) EISDIR. Not a marker: run_tests.sh takes the answer
+#                   the probe measured.
 #
 # A test that needs one says so with a marker line
 #
@@ -778,7 +789,12 @@ int main(void) {
     if (ef < 0) return 1;
     if (!(read(ef, p + pg - 4, 8) < 0 && errno == EFAULT)) return 1;
     uint64_t c;
-    return !(read(ef, &c, 8) < 0 && errno == EAGAIN);   /* consumed */
+    if (!(read(ef, &c, 8) < 0 && errno == EAGAIN)) return 1;   /* consumed */
+    /* A vector whose first part is empty is one read, not one a part: an
+     * older kernel (4.19) asks the eventfd for 0 bytes and is told EINVAL. */
+    struct iovec w[2] = { { p, 0 }, { p + pg, 8 } };
+    if (write(ef, &(uint64_t){ 7 }, 8) != 8) return 1;
+    return !(readv(ef, w, 2) < 0 && errno == EFAULT);
 }
 EOF
         ;;
@@ -939,8 +955,9 @@ int main(void) {
     char *a = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (a == MAP_FAILED) return 1;
     memset(a, 7, 8192);
-    if (madvise(a, 4096, MADV_REMOVE)) return 1;
-    return a[0] != 0 || a[4096] != 7;
+    if (madvise(a, 4096, MADV_REMOVE) || a[0] != 0 || a[4096] != 7) return 1;
+    /* ...and through a mapping made read-only, EACCES on an older kernel. */
+    return mprotect(a, 4096, PROT_READ) || madvise(a, 4096, MADV_REMOVE);
 }
 EOF
         ;;
@@ -1011,11 +1028,18 @@ int main(void) {
 EOF
         ;;
     pidfd) cat <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 int main(void) {
-#ifdef SYS_pidfd_open
-    return syscall(SYS_pidfd_open, getpid(), 0) < 0;
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
+    siginfo_t si;
+    int p = syscall(SYS_pidfd_open, getpid(), 04000);       /* PIDFD_NONBLOCK */
+    if (p < 0 || syscall(SYS_pidfd_getfd, p, 0, 0) < 0) return 1;
+    return syscall(SYS_waitid, 3, p, &si, WEXITED, 0) != -1 || errno != ECHILD;
 #else
     return 1;
 #endif
@@ -1031,6 +1055,14 @@ int main(void) {
      * a libc setgid may carry its own cross-thread protocol. */
     if (syscall(SYS_setgid, getgid())) return 1;
     return syscall(SYS_setuid, getuid()) != 0;
+}
+EOF
+        ;;
+    root-excl-exists) cat <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
+int main(void) {
+    return open("/", O_RDONLY | O_CREAT | O_EXCL, 0644) >= 0 || errno != EEXIST;
 }
 EOF
         ;;

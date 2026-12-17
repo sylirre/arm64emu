@@ -10,10 +10,18 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* The scratch directory is the harness's (WANTS-SCRATCH): Android has no /tmp
+ * an app may write in. */
+static const char *tmpd(void) {
+    const char *t = getenv("TMPDIR");
+    return t && *t ? t : "/tmp";
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "ran"))
         return 42;
-    char dir[] = "/tmp/shdXXXXXX", p[64], line[128];
+    char dir[64], p[80], line[128];     /* a #! line is short */
+    snprintf(dir, sizeof dir, "%s/shdXXXXXX", tmpd());
     if (!mkdtemp(dir))
         return 1;
     for (int i = 1; i <= 6; i++) {

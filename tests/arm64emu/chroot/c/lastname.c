@@ -156,8 +156,18 @@ static long ask(enum op op, const char *n) {
     }
 }
 
+/* The scratch directory's template, under $TMPDIR if it is set and the name
+ * fits, /tmp otherwise: Android has no /tmp an app may write in, so the
+ * harness names one (WANTS-SCRATCH). */
+static void scratch_template(char *out, size_t n, const char *tag) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || (size_t)snprintf(out, n, "%s/%sXXXXXX", tmp, tag) >= n)
+        snprintf(out, n, "/tmp/%sXXXXXX", tag);
+}
+
 int main(void) {
-    char dir[] = "/tmp/lastnameXXXXXX", was[NW + 1], now[NW + 1];
+    char dir[256], was[NW + 1], now[NW + 1];
+    scratch_template(dir, sizeof dir, "lastname");
     if (!mkdtemp(dir) || chdir(dir) != 0) {
         printf("setup=%d\n", errno);
         return 1;

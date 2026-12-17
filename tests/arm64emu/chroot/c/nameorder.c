@@ -24,7 +24,7 @@
  * one: a row an old name, a column a new one; and each with flags no call has,
  * which are refused before either. (A NULL name's turn is fixtures/nullname's:
  * qemu-user reads both names itself, and answers EFAULT before the kernel is
- * asked.) */
+ * asked.) NEEDS-HOST-LINK */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -55,7 +55,16 @@ static const struct name {
 };
 #define N ((int)(sizeof names / sizeof names[0]))
 
-static char dir[] = "/tmp/nameorderXXXXXX";
+/* The scratch directory's template, under $TMPDIR if it is set and the name
+ * fits, /tmp otherwise: Android has no /tmp an app may write in, so the
+ * harness names one (WANTS-SCRATCH). */
+static void scratch_template(char *out, size_t n, const char *tag) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || (size_t)snprintf(out, n, "%s/%sXXXXXX", tmp, tag) >= n)
+        snprintf(out, n, "/tmp/%sXXXXXX", tag);
+}
+
+static char dir[200];
 static int filefd, dirfd_, closedfd;
 
 static int aim(const struct name *n, char *out, size_t sz) {
@@ -80,6 +89,7 @@ int main(void) {
     for (size_t i = 0; i + 1 < sizeof longname; i++)
         longname[i] = i & 1 ? '/' : 'y';
     memset(longcomp, 'z', sizeof longcomp - 1);
+    scratch_template(dir, sizeof dir, "nameorder");
     if (!mkdtemp(dir) || chdir(dir) != 0) {
         printf("setup=%d\n", errno);
         return 1;

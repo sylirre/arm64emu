@@ -64,7 +64,16 @@ static const char *const ops[] = {
     "connect", "exec",  "mkdir", "mknod",   "unlink", "rmdir", "rename from", "rename to"};
 
 static int work;
-static char dir[] = "/tmp/waytoXXXXXX";
+/* The scratch directory's template, under $TMPDIR if it is set and the name
+ * fits, /tmp otherwise: Android has no /tmp an app may write in, so the
+ * harness names one (WANTS-SCRATCH). */
+static void scratch_template(char *out, size_t n, const char *tag) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || (size_t)snprintf(out, n, "%s/%sXXXXXX", tmp, tag) >= n)
+        snprintf(out, n, "/tmp/%sXXXXXX", tag);
+}
+
+static char dir[200];
 
 static void file(const char *n) { close(open(n, O_WRONLY | O_CREAT, 0644)); }
 
@@ -75,7 +84,7 @@ static void grow(void) {
     mkdir("so", 0755), file("so/in"), chmod("so", 0311);
     for (int i = 0; i < NL; i++) {
         const char *t = links[i][0];
-        char b[64];
+        char b[sizeof dir + 64];
         if (*t == '@') snprintf(b, sizeof b, "%s/%s", dir, t + 1), t = b;
         if (symlink(t, links[i][1])) printf("link %s: %d\n", links[i][1], errno);
     }
@@ -155,6 +164,7 @@ static long ask(enum op op, const char *n) {
 
 int main(void) {
     umask(022);
+    scratch_template(dir, sizeof dir, "wayto");
     if (!mkdtemp(dir) || chdir(dir) || (work = open(".", O_PATH | O_DIRECTORY)) < 0) {
         printf("setup=%d\n", errno);
         return 1;

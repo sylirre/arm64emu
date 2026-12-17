@@ -338,6 +338,13 @@ cng_guest_binds() {
         [ -d "$_d" ] || continue
         ARM64EMU_NATIVE_GUEST_BINDS="$ARM64EMU_NATIVE_GUEST_BINDS -b $_d:$_d"
     done
+    # Android 14 on lets an app read the linker's configuration and not stat
+    # the directory it is in: the file is bound then. Without it every guest's
+    # linker warns on stderr.
+    _d=/linkerconfig/ld.config.txt
+    if [ ! -d /linkerconfig ] && [ -r "$_d" ]; then
+        ARM64EMU_NATIVE_GUEST_BINDS="$ARM64EMU_NATIVE_GUEST_BINDS -b $_d:$_d"
+    fi
 }
 
 # cng_outside_binds DIR — where a scratch tree may be put in front of the
