@@ -871,8 +871,7 @@ static void *thread_entry(void *arg) {
     c->host_fzmode = HOST_FZMODE_UNKNOWN;
     c->icount = 0;              /* its own count (--max-insn), from its start */
     sig_sync_host_mask(c->m);   /* the creator's mask, as clone gives it -- the
-                                 * host thread inherited the creator's host
-                                 * mask, gate bits and all; make it this one's */
+                                 * host thread started with everything held */
     if (t->flags & G_CLONE_SETTLS) c->tpidr[0] = t->tls;
     /* CLONE_CHILD_SETTID / CLONE_PARENT_SETTID: the kernel stores the new tid
      * before the child runs AND before clone returns in the creator; write
@@ -2025,7 +2024,12 @@ SYSDEF(clone) {
          * is drained only while this address space has one thread, so the
          * count must never lag behind reality. */
         as_thread_enter(&m->as);
+        /* Started with every signal held, as a process is (sig_hold_all): one
+         * caught before the thread's queue exists would be dropped. It opens
+         * its mask itself (thread_entry, sig_sync_host_mask). */
+        u64 held = sig_hold_all();
         int e = pthread_create(&t->host, &at, thread_entry, t);
+        sig_release(held);
         pthread_attr_destroy(&at);
         if (e) { as_thread_enter_undo(&m->as); free(t); return (u64)(s64)-EAGAIN; }
         s32 tid;
@@ -2160,9 +2164,11 @@ SYSDEF(clone) {
                                                 pt_options, pt_seize) : NULL;
 
     emu_fork_check("the guest fork/clone syscall");
+    u64 held = sig_hold_all();        /* until sig_fork_child, in the child */
     pid_t pid = fork();
+    int e = errno;
+    if (pid != 0) sig_release(held);
     if (pid < 0) {
-        int e = errno;
         ptrace_fork_publish(pt_slot, -1);
         if (box) munmap(box, VF_BOX_SIZE);
         proctab_release(rsv);
@@ -2242,7 +2248,8 @@ SYSDEF(clone) {
             if (flags & G_CLONE_VM) as_vfork_track_begin(&m->as);
         }
         ptimers_fork_clear();             /* POSIX timers are not inherited */
-        sig_fork_child();                 /* nor is the pending-signal set */
+        sig_fork_child();                 /* nor is the pending-signal set:
+                                           * signals reach this child from here */
         /* The forking thread is the child's main thread: its personality is
          * the child's base, and nothing of it is in the broker (seeded into
          * the slot by the parent, above). */

@@ -427,13 +427,13 @@ static void sigq_sync(void) {
     if (sigq_gated) sigq_ungate();
 }
 
-/* Give up any grown buffer and empty the queue. Ordinary context (exec, thread
- * exit); signals are blocked across it because the handler may still fire on
- * this thread afterwards -- it lands back in the static floor. */
+/* Give up any grown buffer and empty the queue. Ordinary context (a fork
+ * child, thread exit); signals are blocked across it because the handler may
+ * still fire on this thread afterwards -- it lands back in the static floor. */
 static void sigq_reset(void) {
     /* Before the mask is captured below, so the restore cannot put the gate's
-     * blocks back: this thread is starting over (a new image, or an ending
-     * thread) and nothing here is holding anything for the kernel. */
+     * blocks back: this thread is starting over (a fork child) or ending, and
+     * nothing here is holding anything for the kernel. */
     sigq_ungate_now();
     u64 prev = host_block_all();
     PendSig *old = sigq == sigq_base ? NULL : sigq;
@@ -458,12 +458,26 @@ void sig_tls_release(void) { sigq_reset(); }
  * copy, so the child would deliver signals aimed at its parent. A shell that
  * blocks SIGINT or SIGCHLD around fork -- which is what a shell does -- is all
  * it takes: whatever was pending at that moment ran in the child too, at its
- * next unblock. Also lifts anything the gate had blocked host-side, since the
- * child holds nothing back for the kernel. */
+ * next unblock.
+ *
+ * A signal sent to the CHILD is its own from the moment it has a pid, though,
+ * and the copied queue cannot tell the two apart: caught before the queue was
+ * emptied, the child's went with its parent's. That was no narrow window, the
+ * child setting itself up first: a kill() right after the fork was lost every
+ * time, and `cmd & kill $!` left cmd running. So the host's signals are held
+ * from before the fork (sig_hold_all) until the queue is the child's own: the
+ * parent's are in the copy or never reach the child, and the child's wait in
+ * the kernel until this opens the mask, to the guest's own blocked set -- what
+ * the gate had blocked host-side for the parent is not held back here. */
 static void rq_fork_child(void);
 static u32 cw_on, cw_tok;   /* (the SIGCHLD watcher's, below) */
+static u64 sig_host_blockmask(void);
+
+u64 sig_hold_all(void) { return host_block_all(); }
+void sig_release(u64 mask) { host_set_mask(mask); }
 
 void sig_fork_child(void) {
+    sig_gate_forget();   /* or the reset would open it ahead of time */
     sigq_reset();
     rq_fork_child();
     /* No watcher came across (no thread does), and nothing of its is ours. */
@@ -473,6 +487,7 @@ void sig_fork_child(void) {
      * POSIX timer does): this thread, the child's only one, makes its own
      * (the inherited handle is not deleted -- it is not ours to delete). */
     sig_kick_timer_init();
+    host_set_mask(sig_host_blockmask());
 }
 
 /* Append one captured signal. Async-signal-safe: no allocation, no lock, and
@@ -3937,6 +3952,19 @@ void sig_inherit_host_dispositions(struct Machine *m) {
         sig_host_update(m, s);
 }
 
+/* The pending set survives an execve -- what came in while it ran is the new
+ * image's, by the dispositions it starts with -- but for what a POSIX timer
+ * sent (flush_itimer_signals). The queue used to be emptied here: a SIGTERM
+ * caught between the execve's SVC and this point was gone, and `cmd & kill $!`
+ * left cmd running whenever the kill came in time to meet the exec. */
+static void sigq_exec(void) {
+    u64 prev = host_block_all();
+    for (int t = sigq_tail; t != sigq_head; t = sigq_next(t))
+        if (sigq[t].code == SI_TIMER) sigq_take(t);   /* older ones move up:
+                                                       * t is next to visit */
+    host_set_mask(prev);
+}
+
 void sig_reset_for_exec(struct Machine *m) {
     EMU_LOCK(&sigact_lock, EMU_LK_SIGACT);
     for (int s = 1; s <= 64; s++) {
@@ -3954,7 +3982,7 @@ void sig_reset_for_exec(struct Machine *m) {
         if (was_handler || had_flags) sig_host_update_locked(m, s);
     }
     EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
-    sigq_reset();   /* this thread's queue; post-exec is single-threaded */
+    sigq_exec();
     g_tls.sig_altstack_sp = g_tls.sig_altstack_size = 0;   /* execve drops the
                                                             * stack, keeps the
                                                             * flags word */

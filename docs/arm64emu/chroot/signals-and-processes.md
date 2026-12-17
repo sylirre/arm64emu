@@ -166,6 +166,20 @@ that syscall returns, with no signal at all. The guest's disposition is
 unaffected — it is applied by the run loop from `pend_exc`, as
 for every synchronous fault.
 
+**Across a fork and an execve.** A fork child starts with an empty queue: it has
+its parent's by copy, and a child inherits no pending signal. But what is sent
+to the *child* is its own from the moment `fork` returns a pid, and the child
+runs a good deal of setup before it empties the copy, so whatever it had caught
+by then went too: a `kill` right after a fork was lost every time, and
+`cmd & kill $!` left `cmd` running. The host's signals are therefore held from
+before the host `fork` (`sig_hold_all`) until the child's queue is its own
+(`sig_fork_child`), and wait in the kernel meanwhile; a new thread is started
+the same way. An execve keeps the pending set, less what a POSIX timer sent
+(`sigq_exec`, the kernel's `flush_itimer_signals`), and the new image has it by
+the dispositions it starts with. It used to empty the queue, which lost a signal
+that came in during the execve
+(`tests/arm64emu/chroot/fixtures/earlysig.c`).
+
 ### Guest delivery
 
 At each loop boundary, if `g_sig_npend` is set, `sig_deliver_pending` delivers one

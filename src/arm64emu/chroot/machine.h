@@ -1031,6 +1031,12 @@ void sig_tls_release(void);
 /* And the same for a fork child, which inherits its parent's queue by copy
  * and must start with an empty pending set. */
 void sig_fork_child(void);
+/* Hold every host signal on this thread, for a fork or a new thread: what is
+ * sent to the child must wait in the kernel until its queue is its own, when
+ * it opens its mask itself (sig_fork_child; thread_entry). Returns the mask
+ * before, for the creator's sig_release. */
+u64 sig_hold_all(void);
+void sig_release(u64 mask);
 /* Give up the emulator's claim on the host signals its pending-signal gate is
  * holding, without unblocking them (signal.c). For a caller that has taken the
  * host mask over itself. */
