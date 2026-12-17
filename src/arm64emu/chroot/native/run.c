@@ -343,6 +343,13 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
     cng_g_shared_proc = o->shared_proc;
     read_knobs(environ);
 
+    /* Which syscalls the host's own filter refuses, measured in a forked child
+     * (blocklist.c) before this process makes its first lookup: the path layer
+     * below asks with calls such a filter traps (openat2, which Android's app
+     * filter refuses), and with no SIGSYS handler of ours in yet, one made
+     * here is the end of the process. After the knobs, which add marks. */
+    cng_probe_blocked();
+
     /* Key the System V shm namespace to this invocation (unless --shared-proc
      * widens it to the rootfs). Seeded here, in the root process while we are
      * still single-threaded, and fork-inherited — so one launch's whole process

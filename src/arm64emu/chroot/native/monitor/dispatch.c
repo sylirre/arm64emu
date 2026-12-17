@@ -5562,6 +5562,12 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * what "check-then-write" tools (package managers, `test -w`) rely on. */
     case __NR_faccessat:
     case __NR_faccessat2: {
+        /* Where the ambient filter refuses faccessat2 (Android's does) there is
+         * no such call, whatever it is asked about: ENOSYS, which libc falls
+         * back from, and no name looked at first -- a kernel judges the flags
+         * before the name, and none is there to judge them. */
+        if (nr == __NR_faccessat2 && cng_blocked[nr])
+            return reissue(a0, a1, a2, a3, a4, a5, nr);
         /* faccessat2 has a real flags word, so unlike its predecessor it can ask
          * about the symlink itself. Resolving the final component here would
          * hand the kernel the target and answer for the wrong file. */
@@ -5674,6 +5680,10 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     /* fchmodat2(dirfd, path, mode, flags): same as fchmodat but with a real
      * flags word, so unlike its predecessor it can chmod a symlink itself. */
     case __NR_fchmodat2: {
+        /* No such call where the ambient filter refuses it, as for faccessat2:
+         * nor may one be made of the host from the handler, as just below. */
+        if (cng_blocked[nr])
+            return reissue(a0, a1, a2, a3, a4, a5, nr);
         /* Flags that are none are refused ahead of the name, and by the host:
          * one without the call says so. Not chattr_result's to fake. */
         if ((int)a3 & ~(CNG_AT_SYMLINK_NOFOLLOW | CNG_AT_EMPTY_PATH))

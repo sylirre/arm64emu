@@ -596,8 +596,9 @@ long cng_user_strcopyin(char *dst, const char *src, unsigned long cap);
 /* Ambient-seccomp block-list: cng_blocked[nr] != 0 means Android blocks that
  * syscall, so dispatch emulates ENOSYS instead of re-issuing it — or, for the
  * few with an answer of their own (accept, the uid/gid setters), gives that.
- * Populated by cng_probe_blocked() at monitor install (a no-op result off
- * Android). */
+ * Populated by cng_probe_blocked() at startup, before the first path lookup
+ * (a no-op result off Android): until then nothing is marked, and a call the
+ * ambient filter refuses ends the process. */
 #define CNG_NR_MAX 512
 extern unsigned char cng_blocked[CNG_NR_MAX];
 void cng_probe_blocked(void);

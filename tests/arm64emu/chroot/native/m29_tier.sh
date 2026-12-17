@@ -86,13 +86,55 @@ if guest_cc_report "$GDIR/denyfilter" tests/arm64emu/chroot/native/guests/denyfi
     fi
 fi
 
+# --- a host whose filter traps what it refuses --------------------------------
+# Android's does: a call newer than the filter is a SIGSYS, not an errno, and
+# the tier makes such calls of its own -- for the lookups that find the rootfs,
+# the work dir, the program and a #! line's interpreter, all before its handler
+# is in. So what the filter refuses is measured first (run.c), and one made
+# before that ends the process here as it does on a device. The knobs that
+# force a refusal (ARM64EMU_OPENAT2_FORCE_DENY) only mark the call, which no
+# order of events can show.
+M29A="${ARM64EMU_NATIVE_ALPINE:-}"
+if [ ! -x "$GDIR/denyfilter" ]; then
+    skip "a filter that traps: no guest compiler"
+elif [ -z "$M29A" ] || [ ! -x "$M29A/bin/busybox" ]; then
+    skip "a filter that traps: no alpine rootfs"
+else
+    M29S=$(mktemp -d)
+    mkdir "$M29S/d"
+    printf '#!/bin/sh -e\necho "script: $0 $*"; pwd; cat /etc/alpine-release; /bin/ls /m29\n' >"$M29S/s"
+    chmod 0755 "$M29S/s"
+    m29_trap() {
+        emu_t 120 "$GDIR/denyfilter" trap "$ARM64EMU_NATIVE_BIN" chroot --native "$@" 2>&1
+    }
+    out=$(m29_trap -b "$M29S:/m29" -w /m29/d "$M29A" /m29/s a)
+    rc=$?
+    case "$out" in
+    SKIP*) skip "a filter that traps: none can be installed here" ;;
+    *)
+        check "a filter that traps openat2: the tier starts under it" 0 $rc
+        check "...with the program, the work dir and the guest's own lookups" \
+            "$(printf 'script: /m29/s a\n/m29/d\n%s\nd\ns' "$(cat "$M29A/etc/alpine-release")")" "$out"
+        out=$(m29_trap / "$PWD/$GDIR/m29hello" m29)
+        check_contains "...and over the host's own root" "guest: argv1=m29" "$out"
+        if guest_cc_report "$M29S/absent2" tests/arm64emu/chroot/native/guests/absent2.c; then
+            # shellcheck disable=SC2086  # $ARM64EMU_NATIVE_GUEST_BINDS is a deliberately split arg list
+            out=$(emu_t 120 "$GDIR/denyfilter" trap "$ARM64EMU_NATIVE_BIN" chroot --native \
+                $ARM64EMU_NATIVE_GUEST_BINDS -b "$M29S:/m29" "$M29A" /m29/absent2 2>/dev/null)
+            check "...a call it refuses is absent whatever it is asked" \
+                "$(printf 'faccessat2: 38 38 38 38 38 38\nfchmodat2: 38 38 38 38 38 38')" "$out"
+        fi
+        ;;
+    esac
+    rm -rf "$M29S"
+fi
+
 # --- the first program, a #! script -----------------------------------------
 # As an execve's: the emulator routes its first program through its execve,
 # and the tier follows the chain the same way its execve does (run.c,
 # first_chain) -- npm, the first program of `arm64emu chroot --native rootfs
 # /usr/bin/npm`, is a script. Each level's interpreter and argument go in
 # ahead of the program as it was named, the deepest first, argv[0] dropped.
-M29A="${ARM64EMU_NATIVE_ALPINE:-}"
 if [ -z "$M29A" ] || [ ! -x "$M29A/bin/busybox" ]; then
     skip "a #! script as the first program: no alpine rootfs"
 else

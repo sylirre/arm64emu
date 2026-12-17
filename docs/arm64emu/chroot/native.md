@@ -565,9 +565,11 @@ Two layers handle this:
   so this does not depend on nested signal delivery.
 - **Block-list probe (for re-issued path syscalls).** Some syscalls we *do*
   re-issue (translated path syscalls) are also Android-blocked — notably
-  `fchownat` and `mknodat`. At monitor install we measure the ambient filter:
-  fork a child that (with only Android's filter active) invokes each candidate
-  with harmless NULL args and records which trap. The dispatcher then emulates
+  `fchownat` and `mknodat`. At startup, before the rootfs or the program is
+  looked up (those lookups use such calls themselves, and nothing catches a
+  trap yet), we measure the ambient filter: fork a child that (with only
+  Android's filter active) invokes each candidate with harmless NULL args and
+  records which trap. The dispatcher then emulates
   the blocked ones as `-ENOSYS` instead of re-issuing. This runs in the child's
   normal flow (not nested), so it does not depend on nested SIGSYS delivery, and
   off Android nothing is blocked so everything re-issues normally.

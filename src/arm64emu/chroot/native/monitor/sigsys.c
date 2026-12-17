@@ -1854,12 +1854,11 @@ int cng_install_monitor(struct cng_fs *fs) {
      * it ever traces anything: it is how a tracer reaches a running task
      * (PTRACE_ATTACH), and how a process is told its child asked to be traced. */
     cng_pt_sig_install_kick();
-    /* Measure which syscalls Android blocks (before our own filter is active)
-     * so dispatch emulates them rather than trapping on a re-issue. */
-    cng_probe_blocked();
-    /* ...and settle which guest-pointer probe this host supports, here rather
-     * than on the first trapped syscall: the question is itself a syscall, and
-     * asking it from inside the handler would need nested SIGSYS delivery. */
+    /* Which syscalls Android blocks is measured already (run.c, before the
+     * first lookup). Settle which guest-pointer probe this host supports, here
+     * rather than on the first trapped syscall: the question is itself a
+     * syscall, and asking it from inside the handler would need nested SIGSYS
+     * delivery. */
     cng_uaccess_probe_setup();
     int r = cng_install_seccomp();
     /* NO_NEW_PRIVS is now set; on Android that can revoke anon executable memory,
