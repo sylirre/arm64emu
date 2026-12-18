@@ -1142,7 +1142,9 @@ static void vfork_parent_wait(CPU *c, struct VforkBox *b, pid_t child) {
  * and a wait sees it only under __WCLONE (or __WALL), while a wait without
  * either sees only the others (eligible_child). A guest process is a host fork,
  * whose exit signal is always SIGCHLD, so the host knows none of this: its
- * SIGCHLD comes for every child, and its waits see them all alike.
+ * SIGCHLD comes for every child, and its waits see them all alike. Nor is the
+ * host asked with __WALL, then, which selects nothing more there, and which a
+ * kernel before 4.7 refuses in waitid (EINVAL) (host_wait_opts).
  *
  * So a parent keeps a table of its children -- every one, ordinary ones too,
  * for the waits below -- and consults it where the difference shows:
@@ -1473,7 +1475,7 @@ void clonekids_tell_dead(void) {
         memset(&x, 0, sizeof x);
         memset(&ru, 0, sizeof ru);
         if (syscall(SYS_waitid, P_PID, (id_t)k->pid, &x,
-                    WEXITED | WNOHANG | WNOWAIT | __WALL, &ru) != 0 ||
+                    WEXITED | WNOHANG | WNOWAIT, &ru) != 0 ||
             x.si_pid != k->pid)
             continue;
         u32 z = 0;
@@ -1488,15 +1490,27 @@ void clonekids_tell_dead(void) {
     }
 }
 
+/* A wait's options as the host is to be asked them. To the host every child
+ * is an ordinary one, so __WALL selects there what no flag does, and goes, with
+ * the __WCLONE it overrides: a kernel before 4.7 refuses all three of __WALL,
+ * __WCLONE and __WNOTHREAD in waitid (EINVAL), which the waits here are made
+ * of (held_waitid, ck_waitid_any) -- a tracer's wait4(__WALL), the everyday
+ * one, failed there with EINVAL. What is left of the three reaches such a
+ * kernel still: __WCLONE alone, for a child that is not a clone child, and
+ * __WNOTHREAD. */
+static u32 host_wait_opts(u32 opts) {
+    return (opts & G_WALL) ? opts & ~(G_WALL | G_WCLONE) : opts;
+}
+
 /* Does a wait with these options find `pid`, as the kernel's eligible_child
  * decides? A clone child only under __WCLONE, any other child only without it;
  * __WALL finds both. `*host_opts` is what to ask the host with: to it every
- * child is an ordinary one, so __WCLONE must not reach it. */
+ * child is an ordinary one, so __WCLONE must not reach it (host_wait_opts). */
 static int clonekid_wait_ok(struct Machine *m, s32 pid, u32 opts, u32 *host_opts) {
-    *host_opts = opts;
+    *host_opts = host_wait_opts(opts);
     struct CloneKid *k = clonekid_live(m, pid);
     if (!k) return 1;                          /* the host decides alike */
-    *host_opts = opts & ~G_WCLONE;
+    *host_opts &= ~G_WCLONE;
     if (opts & G_WALL) return 1;
     return (opts & G_WCLONE) != 0;
 }
@@ -1620,7 +1634,7 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
         siginfo_t w;
         memset(&w, 0, sizeof w);
         int kinds = hopts & (WEXITED | WSTOPPED | WCONTINUED | (int)G_WNOTHREAD);
-        if (syscall(SYS_waitid, P_ALL, 0, &w, kinds | WNOWAIT | __WALL, NULL) < 0) {
+        if (syscall(SYS_waitid, P_ALL, 0, &w, kinds | WNOWAIT, NULL) < 0) {
             if (errno == ECHILD) continue;     /* gone meanwhile: look again */
             return -1;                         /* EINTR: the caller's to handle */
         }
@@ -3994,7 +4008,7 @@ SYSDEF(wait4) {
         }
         /* A clone child is found only where the kernel's rule would find it,
          * and the host is never asked with __WCLONE (clonekid_wait_ok). */
-        u32 hopts = (u32)options;
+        u32 hopts = host_wait_opts((u32)options);
         int ck_any = 0;   /* a wait for any child the host cannot answer */
         if (wpid > 0) {
             if (!clonekid_wait_ok(c->m, (s32)wpid, (u32)options, &hopts))
@@ -4207,7 +4221,7 @@ SYSDEF(waitid) {
     if ((u32)options & G_WNOTHREAD) sel.thread = (s32)g_tls.tid;   /* see wait4 */
     /* A clone child is found only where the kernel's rule would find it, and
      * the host is never asked with __WCLONE (clonekid_wait_ok). */
-    u32 hopts = (u32)options;
+    u32 hopts = host_wait_opts((u32)options);
     int ck_any = 0;   /* a wait for any child the host cannot answer */
     {
         if (who > 0) {

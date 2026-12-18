@@ -1976,8 +1976,8 @@ static int chld_released(PendSig *p, s32 kid) {
     KRusage kru;
     memset(&x, 0, sizeof x);
     memset(&kru, 0, sizeof kru);
-    if (syscall(SYS_waitid, P_PID, (id_t)kid, &x, WEXITED | WNOHANG | WNOWAIT | __WALL,
-                &kru) != 0 || x.si_pid != kid)
+    if (syscall(SYS_waitid, P_PID, (id_t)kid, &x, WEXITED | WNOHANG | WNOWAIT, &kru) != 0 ||
+        x.si_pid != kid)
         return 0;
     u64 ut = (u64)kru.utime_sec * 100 + (u64)kru.utime_usec / 10000;
     u64 st = (u64)kru.stime_sec * 100 + (u64)kru.stime_usec / 10000;
@@ -1999,7 +1999,7 @@ static int chld_released(PendSig *p, s32 kid) {
      * reaped now, at its release (do_notify_parent's autoreap): the host
      * cannot have, the zombie having been kept for the tracer. */
     if (sig_chld_reaps(&g_machine) &&
-        syscall(SYS_waitid, P_PID, (id_t)kid, &x, WEXITED | WNOHANG | __WALL, &kru) == 0 &&
+        syscall(SYS_waitid, P_PID, (id_t)kid, &x, WEXITED | WNOHANG, &kru) == 0 &&
         x.si_pid == kid) {
         proctab_helper_charge_k(&kru);   /* as below */
         proctab_reaped(kid);

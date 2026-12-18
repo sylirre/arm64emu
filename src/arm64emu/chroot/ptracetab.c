@@ -2417,8 +2417,8 @@ s32 ptrace_tracer_died(s32 r) {
         /* Alive, it is only detached by the death -- nothing was held back. */
         siginfo_t x;
         memset(&x, 0, sizeof x);
-        if (syscall(SYS_waitid, P_PID, (id_t)t, &x, WEXITED | WNOHANG | WNOWAIT | __WALL,
-                    NULL) != 0 || x.si_pid != t)
+        if (syscall(SYS_waitid, P_PID, (id_t)t, &x, WEXITED | WNOHANG | WNOWAIT, NULL) != 0 ||
+            x.si_pid != t)
             continue;
         /* Released already -- a look of ours found the tracer gone first
          * (ptrace_held_kids) -- and not yet told of: still this notice's to
