@@ -3273,6 +3273,25 @@ int proctab_ident(s32 pid, u32 *ruid) {
 
 static int slot_current(struct ProcEnt *e, s32 pid);
 
+/* Is host task `pid` there, ours to signal, and yet hidden from us by the
+ * host's /proc? A /proc mounted hidepid=1 or 2 -- Android's, since 7 --
+ * shows a task only to whoever may ptrace it, and a kernel before 4.10 lets
+ * nobody but CAP_SYS_PTRACE at a task with no mm, a zombie among them: a
+ * same-uid zombie, whose /proc/<pid> is still there on a newer kernel, is
+ * missing on such a host (a Galaxy S7's 3.18), while kill(pid, 0), getpgid
+ * and getsid still find it. A live task is hidden from a same-uid reader only
+ * when it is no longer dumpable, and no guest process ever is on the host
+ * (PR_SET_DUMPABLE is recorded, not applied: sys_proc.c), so a guest pid the
+ * host hides is one with no mm left -- a zombie, or a task on its way to
+ * being one. stat, which takes no descriptor: a guest whose table is full
+ * must not make a live process look hidden. */
+static int task_hidden(s32 pid) {
+    char path[64];
+    struct stat st;
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    return stat(path, &st) != 0 && kill(pid, 0) == 0;
+}
+
 /* The single-letter state of host task `pid` (its /proc stat): 0 when it
  * cannot be read. */
 static char task_state(s32 pid) {
@@ -3298,7 +3317,7 @@ int proctab_zombie(s32 pid) {
             if (__atomic_load_n(&g_tab[i].exited, __ATOMIC_ACQUIRE)) return 1;
             /* Killed outright (SIGKILL): nothing of it ran to say so. */
             char st = task_state(pid);
-            return st == 'Z' || st == 'X';
+            return st ? st == 'Z' || st == 'X' : task_hidden(pid);
         }
     return 0;
 }
@@ -3325,7 +3344,15 @@ int proctab_zombie(s32 pid) {
  *
  * A host that cannot answer starttime at all reads 0 both here and in the
  * registrar, so the check degrades to plain membership rather than hiding
- * every guest process from every other. */
+ * every guest process from every other. One that will not answer it for this
+ * pid alone -- a zombie that a hidepid /proc hides (task_hidden) -- reads 0
+ * here and not in the registrar; the slot is current then if the host still
+ * has a task under the number that is ours to signal. A number can come round
+ * only once its task is reaped, and the registry's reaper clears the slot;
+ * what is left is a guest process reaped where the emulator does not see it,
+ * whose number the host has handed to one of its own that is hidden from us
+ * as well -- a same-uid zombie, or a same-uid process that made itself
+ * undumpable. */
 static int slot_current(struct ProcEnt *e, s32 pid) {
     for (int t = 0; t < 64; t++) {
         u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
@@ -3333,8 +3360,10 @@ static int slot_current(struct ProcEnt *e, s32 pid) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         u64 start = e->start;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1)
-            return start == proc_starttime(pid);
+        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1) {
+            u64 now = proc_starttime(pid);
+            return start == now || (!now && task_hidden(pid));
+        }
     }
     return 1;
 }
