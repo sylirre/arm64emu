@@ -1092,17 +1092,13 @@ static int proc_fd_dir(const char *canon) {
 }
 
 /* Is `canon` one of the links of a process the guest sees whose target the view
- * supplies — exe, cwd, root — and itself a name of the host's /proc? */
+ * supplies — exe, cwd, root? */
 static int proc_view_link(const char *canon) {
     size_t pl = proc_pid_prefix(canon, 0);
     if (!pl || !proc_pid_visible(canon))
         return 0;
     const char *rest = canon + pl;
-    if (strcmp(rest, "exe") && strcmp(rest, "cwd") && strcmp(rest, "root"))
-        return 0;
-    char host[CNG_PATH_MAX];
-    return cng_fs_translate(cng_g_fs, canon, host, sizeof host) == 0 &&
-           strcmp(host, canon) == 0;
+    return !strcmp(rest, "exe") || !strcmp(rest, "cwd") || !strcmp(rest, "root");
 }
 
 static int proc_magic(char *cur, size_t sz) {
@@ -1791,7 +1787,10 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
         }
         /* ...and exe, cwd and root not followed are the kernel's symlinks to
          * describe or refuse, as an fd link is below: lstat of /proc/self/exe
-         * described the program's file, and an unlink of it removed that. */
+         * described the program's file, and an unlink of it removed that.
+         * Where /proc is the rootfs's (--no-proc) or a bind's, so is the name:
+         * a rename of it moved the program. What readlink says of one that is
+         * not there is rl_viewlink's. */
         if (last && !deref_final && !want_dir && proc_view_link(canon))
             continue;
         int magic = proc_magic(canon, sizeof canon);
@@ -3462,6 +3461,37 @@ static int rl_canon(long dirfd, const char *gp, const char *p, char *out,
     if (gp[0])
         return proc_name(dirfd, gp, p, out, sz);
     return dirfd_host((int)dirfd, out, sz) == 0 && proc_pid_prefix(out, 0);
+}
+
+/* readlinkat's answer out of a buffer of ours, cut to bufsiz as the kernel cuts
+ * its own. The kernel never sees the guest's buffer here, so a bad one has to
+ * come back -EFAULT rather than fault in the handler, where SIGSEGV is masked
+ * and fatal. */
+static long rl_answer(const char *val, long n, long ubuf, int bufsiz) {
+    if (n > bufsiz)
+        n = bufsiz;
+    return cng_user_copyout((void *)ubuf, val, (unsigned long)n) < 0 ? -EFAULT
+                                                                     : n;
+}
+
+/* readlinkat of a name that is not there (`err`), which may be exe, cwd or root
+ * in a /proc that is not the host's: the rootfs's under --no-proc, or a bind's.
+ * Opening one of the three, or running it, works there all the same
+ * (proc_magic), and so does this. A dynamic linker reads exe before the program
+ * has run an instruction, and Android 8's aborts without it: so does the crash
+ * handler that is started for that, one after the other for as long as there is
+ * memory. Anything else is `err` still. Out of line for its buffers, which are
+ * no part of the dispatcher's frame. */
+__attribute__((noinline)) static long rl_viewlink(const char *p, long ubuf,
+                                                  int bufsiz, long err) {
+    char guest[CNG_PATH_MAX], val[CNG_PATH_MAX];
+    const char *b = p && p[0] == '/' ? strrchr(p, '/') : 0;
+    if (!b || (strcmp(b, "/exe") && strcmp(b, "/cwd") && strcmp(b, "/root")) ||
+        cng_fs_untranslate(cng_g_fs, p, guest, sizeof guest) != 0 ||
+        !proc_view_link(guest))
+        return err;
+    long n = proc_self_fixup(guest, val, sizeof val);
+    return n < 0 ? err : rl_answer(val, n, ubuf, bufsiz);
 }
 
 /* 1 if the open fd refers to the host's real /proc — the directory whose
@@ -5971,16 +6001,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             char canon[CNG_PATH_MAX], val[CNG_PATH_MAX];
             if (rl_canon(a0, gp, p, canon, sizeof canon)) {
                 long fx = proc_self_fixup(canon, val, sizeof val);
-                if (fx >= 0) {
-                    if (fx > bufsiz)
-                        fx = bufsiz;
-                    /* Our own copy_to_user. The kernel never sees this buffer,
-                     * so a bad one has to come back -EFAULT rather than fault
-                     * in the handler, where SIGSEGV is masked and fatal. */
-                    if (cng_user_copyout((void *)a2, val, (unsigned long)fx) < 0)
-                        return -EFAULT;
-                    return fx;
-                }
+                if (fx >= 0)
+                    return rl_answer(val, fx, a2, bufsiz);
             }
         }
         /* A link2symlink entry presents as a regular file: readlink must fail
@@ -6025,7 +6047,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                     return rl_fdlink(a0, p, a2, bufsiz);
             }
         }
-        return reissue(a0, (long)p, a2, a3, a4, a5, __NR_readlinkat);
+        long r = reissue(a0, (long)p, a2, a3, a4, a5, __NR_readlinkat);
+        return r == -ENOENT || r == -ENOTDIR ? rl_viewlink(p, a2, bufsiz, r) : r;
     }
 
     /* symlinkat(target, newdirfd, linkpath): translate only the linkpath. */

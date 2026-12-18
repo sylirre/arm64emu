@@ -76,6 +76,11 @@ environment being out of its reach.
   where it is denied.
 - **Fidelity beyond chroot+bind:** fake user identity (`-u`/`--fake-id`), `/proc`
   emulation (`--no-proc` to disable), and `link2symlink` (`-l`/`--link2symlink`).
+  Without it, or under a bind at `/proc`, the `exe`, `cwd` and `root` links of
+  a guest process are still answered where that `/proc` has no such file:
+  `readlink` gives the view's target, and opening or running one follows it.
+  A dynamic linker may need `exe` before the program starts (Android 8's
+  aborts without it). As names they are the rootfs's or the bind's.
 
 ## Threat model — containment, not a sandbox
 

@@ -480,6 +480,51 @@ if [ "$m11_ready" -eq 1 ]; then
         'cat /proc/loadavg 2>/dev/null || echo none' 2>/dev/null)
     check_contains "--no-proc leaves the guest without /proc" "none" "$got"
 
+    # ...but exe, cwd and root are still answered, as opening and running exe
+    # is: readlink of them was EINVAL for a while (42046a86), and Android 8's
+    # dynamic linker aborts without exe. It is the crash handler's linker too,
+    # which Android starts for an abort: the one m25 row that runs a guest so
+    # filled the phone's memory with crash handlers until Termux was killed,
+    # twice. A rename of exe, on the other hand, moved the program itself. A
+    # bind's own file of that name is the bind's to answer.
+    NPR=$(mktemp -d)
+    if guest_cc_report "$NPR/procless" tests/arm64emu/chroot/native/guests/procless.c; then
+        ln -s /proc/self "$NPR/self"
+        # shellcheck disable=SC2086  # $ARM64EMU_NATIVE_GUEST_BINDS is a deliberately split arg list
+        got=$(run_t 60 --no-proc $ARM64EMU_NATIVE_GUEST_BINDS "$NPR" /procless 2>/dev/null)
+        check "--no-proc: the links of /proc/self answer, and are no files" \
+            "exe: /procless
+cwd: /
+root: /
+by pid: /procless
+through a link: /procless
+no such link: errno=2
+cut: /pr
+bad buffer: 14
+lstat: 2
+rename: 2
+unlink: 2
+the program is there: 0" "$got"
+        NPB=$(mktemp -d); mkdir "$NPB/self"; ln -s /binds-own "$NPB/self/exe"
+        # shellcheck disable=SC2086
+        got=$(run_t 60 -b "$NPB:/proc" $ARM64EMU_NATIVE_GUEST_BINDS "$NPR" /procless 2>/dev/null)
+        check "an explicit -b DIR:/proc answers for its own exe" \
+            "exe: /binds-own
+cwd: /
+root: /
+by pid: /procless
+through a link: /binds-own
+no such link: errno=2
+cut: /bi
+bad buffer: 14
+lstat: 0
+rename: 0
+unlink: 2
+the program is there: 0" "$got"
+        rm -rf "$NPB"
+    fi
+    rm -rf "$NPR"
+
     # --shared-proc: two INDEPENDENT invocations over one rootfs share the
     # process view through the per-rootfs broker — ps in the second lists the
     # first's guest process, with the cmdline the sleeper published. Without
