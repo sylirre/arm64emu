@@ -3676,7 +3676,13 @@ check_fixture fiemapio $'one_run=0 mapped=1 last=1 untouched=1\none_run_badr=53 
 # the same answers over that, a BOTHER rate and a rate set through the pty's
 # master included.
 check_fixture termios2 $'get2=0 errno=0 whole=1 tail=1 prefix=1\nset2=0 errno=0 readback=1\nsetsw2=0 errno=0 readback=1\nsetsf2=0 errno=0 readback=1\nmaster_set2=0 errno=0 readback=1\nmaster_get2=0 speed=1\nget2_fault=-1 errno=14\nset2_fault=-1 errno=14\npipe=-1 errno=25\ndone' \
-    "ARM64EMU_TERMIOS2_FORCE_DENY=1" "denied tier"
+    "ARM64EMU_TERMIOS2_FORCE_DENY=1" "denied tier" \
+    "ARM64EMU_TERMIOS2_FORCE_DENY=1 ARM64EMU_TCSETSF_FORCE_DENY=1" "Android 8 tier"
+# tcsetattr(TCSAFLUSH), which Android 8's policy refuses on a pty where it lets
+# TCSETS, TCSETSW and TCFLSH through: served from those two (sys_file.c,
+# tc_setsf_refused), with a kernel's answers either way.
+check_fixture tcsetsf $'setsf=0 errno=0 readback=1 typed=1 left=-11\nsetsw=0 typed=1 left=6\nsetsf_fault=-1 errno=14\npipe=-1 errno=25\ndir=-1 errno=25\ndone' \
+    "ARM64EMU_TCSETSF_FORCE_DENY=1" "denied tier"
 # TIOCGSID (tcgetsid): the session of a terminal over a real pty -- ENOTTY with
 # no session, a child that setsid()s and takes the pty reads its own pid from
 # the slave and from the master, the parent reads it from the master and is

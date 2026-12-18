@@ -137,6 +137,15 @@ is not the oracle for most, so the expected block is a native run's):
   classic command answers `ENOTTY` itself for a descriptor that is no terminal.
   `ARM64EMU_TERMIOS2_FORCE_DENY` forces the tier on any host, and the suite runs
   `termios2` over it (`(denied tier)`), a rate set through the master included.
+- `TCSETSF` (`tcsetattr` with `TCSAFLUSH`, which every password prompt asks
+  for; `tc_setsf_refused`, `sys_file.c`): Android 8's policy lets `TCSETS`,
+  `TCSETSW` and `TCFLSH` through on a pty and refuses this one with `EACCES`,
+  and `TCSETSF2` above falls back to it. On a descriptor `TCGETS` shows to be
+  a terminal it is served as `TCFLSH(TCIFLUSH)` and then `TCSETSW` -- a pty
+  slave has no output queue for `TCSETSF` to wait on -- and the refusal is
+  remembered once the pair has worked. `ARM64EMU_TCSETSF_FORCE_DENY` forces it
+  on any host (the knob the native tier has too); the suite runs `tcsetsf` over
+  it, and `termios2` with both knobs (`(Android 8 tier)`).
 - `TIOCGSID` (`tcgetsid(3)`; `tty_tiocgsid`, `sys_file.c`) is served the same
   way, for the same reason: Android's SELinux policy answers `EACCES` to it on
   a pty slave and on a pipe (the ptmx master it allows), where a kernel gives

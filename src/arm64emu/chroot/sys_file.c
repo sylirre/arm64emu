@@ -2764,6 +2764,13 @@ static const IoctlEnt ioctl_tab[] = {
 
 static int ttyio_force_deny = -1;     /* as tc2_host_lacks below: -1 = knob unread */
 
+/* TCSETSF, tcsetattr(TCSAFLUSH): refused by an older policy on a pty and served
+ * without it (tc_setsf_refused). 1 = not asked of the host any more -- once
+ * that refusal is proved to be about TCSETSF, or forced by
+ * ARM64EMU_TCSETSF_FORCE_DENY; -1 = the knob is not read yet. */
+#define TC_SETSF 0x5404u
+static int tcsf_host_lacks = -1;
+
 /* What a descriptor is, as far as answering a refused ioctl goes. A pty slave
  * is any of the UNIX98 slave majors (136..143, the kernel's
  * UNIX98_PTY_SLAVE_MAJOR + UNIX98_PTY_MAJOR_COUNT): the ptys an app has. */
@@ -2807,6 +2814,11 @@ static int pts_policy_allows(u32 cmd) {
  * the policy's EACCES. Only for a descriptor the command could reach at all:
  * one that is not open, or open O_PATH, is the host's EBADF either way. */
 static int ioctl_host(int fd, u32 cmd, unsigned long arg, int kind) {
+    if (cmd == TC_SETSF &&
+        PROBE_ONCE(tcsf_host_lacks, getenv("ARM64EMU_TCSETSF_FORCE_DENY") != NULL) > 0) {
+        errno = EACCES;
+        return -1;
+    }
     if (kind != IOK_FILE &&
         PROBE_ONCE(ttyio_force_deny, getenv("ARM64EMU_TTYIOCTL_FORCE_DENY") != NULL) > 0) {
         int fl = fcntl(fd, F_GETFL);
@@ -2821,6 +2833,7 @@ static int ioctl_host(int fd, u32 cmd, unsigned long arg, int kind) {
 }
 
 static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret);
+static int tc_setsf_refused(int fd, unsigned long arg, u64 *ret);
 
 /* What the host's refusal (errno) of `cmd` with `arg` -- the very argument the
  * host was handed -- is to the guest: see above. */
@@ -2834,6 +2847,7 @@ static u64 ioctl_refused(int fd, u32 cmd, int kind, unsigned long arg) {
     int fdk = fd_kind(fd);
     if (!fd_answers(fdk, kind)) return (u64)(s64)-ENOTTY;
     u64 ret;
+    if (cmd == TC_SETSF && tc_setsf_refused(fd, arg, &ret)) return ret;
     if (fdk == FDK_PTS && pts_refused(fd, cmd, arg, &ret)) return ret;
     return (u64)(s64)-EACCES;
 }
@@ -2868,9 +2882,11 @@ static u64 ioctl_refused(int fd, u32 cmd, int kind, unsigned long arg) {
  * termios2 (it worked on the same descriptor) is remembered, and the
  * remaining calls go straight to the fallback instead of being denied -- and
  * logged by the policy -- every time. ARM64EMU_TERMIOS2_FORCE_DENY forces the tier
- * on any host. */
+ * on any host. TCSETSF2 falls back to TCSETSF, which an older policy refuses
+ * as well, and which is then served in turn (tc_setsf_refused). */
 #define TC_GETS    0x5401u
 #define TC_SETS    0x5402u
+#define TC_SETSW   0x5403u
 #define TC_GETS2   0x802c542au
 #define TC_SETS2   0x402c542bu
 #define TC_SETSW2  0x402c542cu
@@ -2980,8 +2996,10 @@ static u64 tty_termios2(CPU *c, int fd, u32 cmd, u64 gp) {
             memcpy(&ispeed, buf + 36, 4);
             memcpy(&ospeed, buf + 40, 4);
             u32 hcmd = TC_SETS + (cmd - TC_SETS2);          /* TCSETS, TCSETSW, TCSETSF */
-            if (ioctl_host(fd, hcmd, (unsigned long)buf, IOK_TTY) < 0)
-                return ioctl_refused(fd, hcmd, IOK_TTY, (unsigned long)buf);
+            if (ioctl_host(fd, hcmd, (unsigned long)buf, IOK_TTY) < 0) {
+                u64 rr = ioctl_refused(fd, hcmd, IOK_TTY, (unsigned long)buf);
+                if (rr) return rr;                          /* TCSETSF may be served */
+            }
             if (((cflag & TC_CBAUD) == TC_BOTHER ||
                  ((cflag >> TC_IBSHIFT) & TC_CBAUD) == TC_BOTHER) && (key = tc_key(fd)))
                 tc_shadow_put(key, ispeed, ospeed);
@@ -3079,7 +3097,8 @@ static u64 tty_tiocgsid(CPU *c, int fd, u64 gp) {
  *   - TIOCNOTTY: ENOTTY unless the slave is the caller's controlling terminal,
  *     which TIOCGPGRP tells (the kernel's own test). Nothing else can take a
  *     controlling terminal away, so on the caller's own it stays refused.
- * TIOCGSID and the termios2 commands have fallbacks of their own, above. */
+ * TIOCGSID and the termios2 commands have fallbacks of their own, above, and so
+ * has TCSETSF, which an older policy leaves off the list (tc_setsf_refused). */
 #define TC_FLSH      0x540bu
 #define TC_FLSH_NONE 0x7fffffffUL   /* no queue: TCIFLUSH 0, TCOFLUSH 1, TCIOFLUSH 2 */
 #define TC_CLOCAL    0x800u         /* c_cflag (asm-generic 0004000, as everywhere) */
@@ -3087,6 +3106,39 @@ static u64 tty_tiocgsid(CPU *c, int fd, u64 gp) {
 #define TC_CC        17             /* c_cc's offset in the 36-byte termios */
 #define TC_VSTART    8
 #define TC_VSTOP     9
+
+/* A refused TCSETSF, tcsetattr(TCSAFLUSH), with `arg` the termios handed to the
+ * host (0: the guest's could not be read). Android 8's policy lets TCSETS,
+ * TCSETSW and TCFLSH through on a pty and refuses this one (measured on a 3.18
+ * device), which every password prompt asks for, and which TCSETSF2 falls back
+ * to where termios2 is refused too. The kernel's TCSETSF is TCSETSW's wait for
+ * the output to drain, then an input flush, then the change; on a pty slave,
+ * the only terminal such a policy is about, there is no output queue to wait
+ * for, and it is served as TCFLSH(TCIFLUSH) and then TCSETSW -- on a
+ * descriptor that TCGETS shows to be a terminal, whose answer is the guest's
+ * otherwise (EBADF, ENOTTY, or the refusal), as the kernel says it before it
+ * reads the termios. The pair working is the proof that the refusal is about
+ * TCSETSF, and the host is not asked again (tcsf_host_lacks), as the native
+ * tier does (native/monitor/tty.c). */
+static int tc_setsf_refused(int fd, unsigned long arg, u64 *ret) {
+    u8 t[IOC_TERMIOS_SZ];
+    if (ioctl_host(fd, TC_GETS, (unsigned long)t, IOK_TTY) < 0) {
+        *ret = (u64)(s64)-errno;
+        return 1;
+    }
+    if (!arg) {
+        *ret = (u64)(s64)-EFAULT;
+        return 1;
+    }
+    if (ioctl_host(fd, TC_FLSH, 0 /* TCIFLUSH */, IOK_TTY) < 0 ||
+        ioctl_host(fd, TC_SETSW, arg, IOK_TTY) < 0) {
+        *ret = (u64)(s64)-errno;
+        return 1;
+    }
+    __atomic_store_n(&tcsf_host_lacks, 1, __ATOMIC_RELAXED);
+    *ret = 0;
+    return 1;
+}
 
 /* tty_check_change, as TCSBRK and TCXONC make it: 0 when it passes, else its
  * answer -- EIO for an orphaned group, or the SIGTTOU it sent the caller's. */

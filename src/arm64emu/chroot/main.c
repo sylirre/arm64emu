@@ -263,6 +263,10 @@ static void help(void) {
                         "so they are served from TCGETS/TCSETS -- without "
                         "which a glibc 2.42+ guest's isatty() is false and "
                         "an interactive bash prints no prompt."},
+        {"ARM64EMU_TCSETSF_FORCE_DENY", "Refuse TCSETSF (tcsetattr with "
+                        "TCSAFLUSH) with EACCES before the host is asked, as "
+                        "Android 8's policy does on a pty, so it is served "
+                        "from TCFLSH and TCSETSW -- and so is TCSETSF2."},
         {"ARM64EMU_TIOCGSID_FORCE_DENY", "Refuse TIOCGSID (tcgetsid) with EACCES, "
                         "as Android's policy does on a pty slave and a pipe, "
                         "so it is served from TCGETS, TIOCGPGRP and getsid."},
@@ -353,10 +357,6 @@ static void help(void) {
                         "Android's policy refuses an app the reopen of a "
                         "memfd, so the read-only view is served from a file "
                         "in a private directory under $TMPDIR."},
-        {"ARM64EMU_TCSETSF_FORCE_DENY", "Refuse TCSETSF (tcsetattr with "
-                        "TCSAFLUSH) with EACCES before the host is asked, as "
-                        "Android 8's policy does on a pty, so it is served "
-                        "from TCFLSH and TCSETSW -- and so is TCSETSF2."},
         {"ARM64EMU_SETID_FORCE_DENY", "Without -u, take the uid and gid "
                         "setters as refused by the host, as Android's app "
                         "filter refuses them, so they are answered from the "
@@ -429,7 +429,8 @@ static void help(void) {
                  "ARM64EMU_PROCSTAT_FORCE_SYNTH, ARM64EMU_OVERFLOWID_FORCE_SYNTH, "
                  "ARM64EMU_PROCSYNTH_FORCE_STAT_DENY, ARM64EMU_NETLINK_FORCE_BLOCK, "
                  "ARM64EMU_PROCTAB_FORCE_FILE, ARM64EMU_SHM_FORCE_FILE, "
-                 "ARM64EMU_TERMIOS2_FORCE_DENY and ARM64EMU_TIOCGSID_FORCE_DENY:",
+                 "ARM64EMU_TERMIOS2_FORCE_DENY, ARM64EMU_TCSETSF_FORCE_DENY and "
+                 "ARM64EMU_TIOCGSID_FORCE_DENY:",
               w, 2, 0);
     fputc('\n', f);
     help_defs(f, env_native, HELP_N(env_native), w);

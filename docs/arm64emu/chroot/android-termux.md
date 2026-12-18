@@ -206,6 +206,9 @@ unfiltered:
   the `c_cflag` rate, or a per-terminal record of an arbitrary one), and the
   first refusal is remembered so the policy is not asked again. See
   `docs/arm64emu/chroot/syscalls.md`; `ARM64EMU_TERMIOS2_FORCE_DENY` forces the tier anywhere.
+  Android 8's policy refuses the classic `TCSETSF` as well (`tcsetattr` with
+  `TCSAFLUSH`, a password prompt's), which is answered from `TCFLSH` and
+  `TCSETSW` (`ARM64EMU_TCSETSF_FORCE_DENY`).
 
 * **`TIOCGSID`** (`tcgetsid(3)`) is denied on a pty slave and on a pipe, and
   allowed on the ptmx master: `EACCES` where a kernel answers the session or
