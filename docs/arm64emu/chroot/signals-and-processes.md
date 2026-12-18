@@ -1065,8 +1065,26 @@ it for one from outside, whose pid a kernel would zero. On a host that cannot
 carry a private code (the known-layout tier above), a guest's queued siginfo
 goes through the receiver's inbox instead (`SIG_CARRY_QUEUED`), which only a
 guest posts to; one that found no room there, and so came as the host carries
-it, is taken for a guest's if it names a guest process. Kept as is
-everywhere: the siginfo
+it, is taken for a guest's if it names a guest process.
+
+Both marks lie past sixteen bits, and a kernel before 4.16 hands a `signalfd`
+reader only sixteen bits of a code: `signalfd_copyinfo` stored
+`(short)si_code`, where a handler and `sigwaitinfo` get the whole of a
+negative one. On a Galaxy S7's 3.18 a guest's own `sigqueue` read through a
+`signalfd` came back with a code of 511, and its queued `SI_SIGIO` with 507
+and no band or fd. The rest of such a record is what the full code would
+have given it, an `SI_QUEUE`'s pid, uid and value, so only the code is lost.
+The startup probe that asks whether the host carries a mark at all also
+reads one back through a `signalfd` (`sig_probe_sfd16`). Where the code
+comes back cut, each record's code is made whole before anything else reads
+it (`sig_sfd_code`): a positive 129 to 255 is what a thread mark leaves, and
+385 to 511 is what an origin mark leaves. No kernel sends those codes; a
+guest that queues one of them to itself, with a code of its own choosing,
+reads it back as a mark's there. `ARM64EMU_SIGNALFD_FORCE_CODE16` cuts the
+code as such a kernel does, on any host, and the suite runs `sigpoll` and
+`c/sigqwide` over it (`(short-code tier)`).
+
+Kept as is everywhere: the siginfo
 the inbox and the job-control carriers bring, which only a guest sends, with
 the sender's real uid in it for a `kill`. And the siginfos a ptrace stop
 makes up — a trap's, the tracee's own uid; a substituted signal's, the

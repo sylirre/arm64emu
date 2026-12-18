@@ -2359,6 +2359,26 @@ for base in memfd_seals memfd_ro_share; do
 done
 NEEDS_ORACLE=
 
+# ---- a signalfd that keeps 16 bits of si_code: short-code tier ----
+# A kernel before 4.16 hands a signalfd reader (short)si_code, and the marks
+# the emulator puts on a guest's queued siginfo lie past sixteen bits: a
+# guest's own sigqueue read back with a code of 511. Made whole again from what
+# is left (signal.c, sig_sfd_code); ARM64EMU_SIGNALFD_FORCE_CODE16 cuts the code
+# as such a kernel does, and sigqwide's signalfd lines must still be the
+# oracle's.
+for base in sigqwide; do
+    SQBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
+    [ -x "$SQBIN" ] && rec_have "$SQBIN" || continue
+    out_q=$(oracle_run "$SQBIN" 2>/dev/null); rc_q=$?
+    out_e=$(ARM64EMU_SIGNALFD_FORCE_CODE16=1 timeout -k 5 60 "$EMU" chroot / "$SQBIN" 2>/dev/null); rc_e=$?
+    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+        pass=$((pass+1)); echo "PASS c/${base}(short-code tier)"
+    else
+        diff_verdict "c/${base}(short-code tier)" "$out_q" "$rc_q" \
+                     "$out_e" "$rc_e" "" "$SQBIN"
+    fi
+done
+
 # ---- grown file mappings: pipe-probe fallback tier ----
 # A page a file has since grown into is filled lazily, and whether the kernel
 # will hand it over is asked without faulting -- process_vm_readv normally,
@@ -4177,7 +4197,8 @@ check_fixture chldinfo $'handler: code=1 status=7 pid=child times ok\nsigwaitinf
 # signalfd: an ILP32 host's long is 4 bytes, and the layout it hands over is
 # not the guest's (signal.c, sig_poll_layout). Self-checking: the block is
 # the kernel's.
-check_fixture sigpoll $'O_ASYNC, handler: code=1 band=0x41 fd the right one\nO_ASYNC, sigwaitinfo: code=1 band=0x41 fd the right one\nO_ASYNC, signalfd: code=1 band=0x41 fd the right one\nSI_SIGIO, handler: code=-5 band=0x1234567 fd=42\nSI_SIGIO, sigwaitinfo: code=-5 band=0x1234567 fd=42\nSI_SIGIO, signalfd: code=-5 band=0x1234567 fd=42\ndone'
+check_fixture sigpoll $'O_ASYNC, handler: code=1 band=0x41 fd the right one\nO_ASYNC, sigwaitinfo: code=1 band=0x41 fd the right one\nO_ASYNC, signalfd: code=1 band=0x41 fd the right one\nSI_SIGIO, handler: code=-5 band=0x1234567 fd=42\nSI_SIGIO, sigwaitinfo: code=-5 band=0x1234567 fd=42\nSI_SIGIO, signalfd: code=-5 band=0x1234567 fd=42\ndone' \
+    "ARM64EMU_SIGNALFD_FORCE_CODE16=1" "short-code tier"
 # Whose a signal is: the si_pid and si_uid of kill, tgkill, a child's notice,
 # a signalfd record, waitid, a queued siginfo and SIGPIPE -- the sender as the
 # guest sees it, its pid and its real uid (signal.c, sig_ident; proctab.c,

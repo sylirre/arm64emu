@@ -891,6 +891,10 @@ int  sig_pgrp_session(int pg);   /* session of a process group, -1 if none is fo
  * stored guest value, and whether the timer signals one thread
  * (SIGEV_THREAD_ID). Async-signal-safe (plain loads); 1 = live slot. */
 int  ptimer_siginfo(s32 slot, u64 *val, int *thread);
+/* signal.c: a signalfd record's code made whole where the host's signalfd
+ * keeps only its low sixteen bits (a kernel before 4.16), which a mark of
+ * ours on a queued siginfo lies past. First of all, before what follows. */
+void sig_sfd_code(GSignalfdSiginfo *r);
 /* signal.c: a signalfd record of a signal a thread handed back to the process
  * (sig_retarget), or one whose siginfo came through this process's inbox
  * (sig_carry_send), rewritten as the signal it stands for. Called before the

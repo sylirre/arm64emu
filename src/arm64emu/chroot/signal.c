@@ -953,6 +953,9 @@ static int g_sig_sicode_ok = 1;   /* a private si_code, si_errno and si_value
 static int g_sig_chld_delay;      /* ARM64EMU_SIGCHLD_DELAY, ms (sig_chld_notice) */
 static int g_sig_nocld_ok = 1;    /* SA_NOCLDWAIT reaps and SA_NOCLDSTOP
                                    * spares the notices */
+static int g_sig_sfd16;           /* a signalfd hands si_code back as its low
+                                   * sixteen bits (1), or is made to (2):
+                                   * sig_probe_sfd16, sig_sfd_code */
 
 /* rt_tgsigqueueinfo's mark on the host siginfo it sends (sys_sig.c). The
  * kernel queues such a signal on the one thread's own list, and a signal on
@@ -1474,6 +1477,55 @@ static int sig_probe_sicode(void) {
     return ok;
 }
 
+/* ...and what a signalfd hands back of such a code. A kernel before 4.16
+ * stores (short)si_code in ssi_code (signalfd_copyinfo, gone with the
+ * internal __SI_ class bits), so a mark -- which lies past sixteen bits --
+ * reached a guest's signalfd read as its low half, a positive number no
+ * kernel sends: a guest's queued SI_QUEUE read as 511 and its SI_SIGIO as
+ * 507 on a Galaxy S7's 3.18 (a handler and sigwaitinfo get the whole code
+ * there, which the probe above asks). The rest of the record is what it
+ * would be for the full code: that kernel lays a negative code out as an
+ * SI_QUEUE's, pid, uid and value, which are what the mark's siginfo carries.
+ * So the code is asked back through a signalfd, once, beside the probe
+ * above, and a record read on such a host has its code made whole again
+ * (sig_sfd_code). 2 under ARM64EMU_SIGNALFD_FORCE_CODE16, which cuts the
+ * code as such a kernel does on any host. Only where the mark is sent. */
+static int sig_probe_sfd16(void) {
+    if (getenv("ARM64EMU_SIGNALFD_FORCE_CODE16")) return 2;
+    int sig = g_sig_kicksig;
+    struct sigaction ign, old;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;   /* nothing left over can ever act */
+    if (sigaction(sig, &ign, &old) != 0) return 0;
+    sigset_t one, prev;
+    sigemptyset(&one);
+    sigaddset(&one, sig);
+    sigprocmask(SIG_BLOCK, &one, &prev);   /* blocked: queued, ignored or not */
+
+    u64 mask = 1ull << (sig - 1);
+    int cut = 0;
+    int fd = (int)syscall(SYS_signalfd4, -1, &mask, (size_t)8, O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        siginfo_t si;
+        memset(&si, 0, sizeof si);
+        si.si_signo = sig;
+        si.si_code = sig_origin_code(SI_QUEUE);
+        si.si_pid = getpid();
+        si.si_uid = getuid();
+        GSignalfdSiginfo r;
+        if (syscall(SYS_rt_sigqueueinfo, (pid_t)getpid(), sig, &si) == 0 &&
+            read(fd, &r, sizeof r) == (ssize_t)sizeof r)
+            cut = r.ssi_code != si.si_code && r.ssi_code == (s32)(s16)si.si_code;
+        close(fd);
+    }
+    struct timespec zero = { 0, 0 };
+    siginfo_t got;
+    while (syscall(SYS_rt_sigtimedwait, &one, &got, &zero, (size_t)8) > 0) ;
+    sigprocmask(SIG_SETMASK, &prev, NULL);
+    sigaction(sig, &old, NULL);
+    return cut;
+}
+
 static int sig_probe_nocld(void) {
     if (getenv("ARM64EMU_NOCLDWAIT_FORCE_EMULATE")) return 0;
     struct sigaction sa, old;
@@ -1558,6 +1610,7 @@ static int sig_probe_procpnd(void) {
 
 static void sig_probe_host(void) {
     g_sig_sicode_ok = sig_probe_sicode();
+    if (g_sig_sicode_ok) g_sig_sfd16 = sig_probe_sfd16();
     g_sig_nocld_ok = sig_probe_nocld();
     if (!g_sig_sicode_ok) g_sig_pnd_trust = sig_probe_procpnd();
     const char *d = getenv("ARM64EMU_SIGCHLD_DELAY");
@@ -3443,6 +3496,31 @@ void sig_send_clone_notice(int es, int code, int status, s32 pid, u64 times) {
 
 u64 sig_cld_times_tv(const struct timeval *ut, const struct timeval *st) {
     return (u64)tv_ticks(ut) << 32 | tv_ticks(st);
+}
+
+/* A mark's code as a signalfd on a host that keeps sixteen bits of it hands it
+ * back (sig_probe_sfd16): the low half of -(bias + k), k from 1 up to
+ * SIG_THR_SPAN, as a short -- 0x10000 - (bias & 0xffff) - k, positive -- and
+ * the full code again, or 0 for a value no mark of `bias` leaves. */
+static s32 sfd_code_whole(s32 cut, u32 bias) {
+    s32 k = (s32)(0x10000u - (bias & 0xffffu)) - cut;
+    return k >= 1 && k <= SIG_THR_SPAN ? -(s32)(bias + (u32)k) : 0;
+}
+
+/* The first thing a signalfd record read from the host has done to it: on a
+ * host whose signalfd cuts ssi_code to sixteen bits, a code a thread mark or
+ * an origin mark left is made whole, so the rest of the translation reads it
+ * as the mark it is. The values it takes back -- 129 to 255, 385 to 511 --
+ * are none a kernel sends; a guest that queues one of them to itself, with
+ * a code of its own choosing, reads it back as a mark's there, the one code a
+ * guest could tell. */
+void sig_sfd_code(GSignalfdSiginfo *r) {
+    if (!g_sig_sfd16) return;
+    s32 c = r->ssi_code;
+    if (g_sig_sfd16 == 2) c = (s32)(s16)c;   /* ARM64EMU_SIGNALFD_FORCE_CODE16 */
+    s32 w = sfd_code_whole(c, SIG_THR_BIAS);
+    if (!w) w = sfd_code_whole(c, SIG_ORG_BIAS);
+    r->ssi_code = w ? w : c;
 }
 
 /* A signalfd record of a handed-back signal, or of one whose siginfo came

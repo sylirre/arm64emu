@@ -299,6 +299,11 @@ static void help(void) {
                         "receiver's registry inbox instead, and a job-control "
                         "signal to a traced process rides the kick as "
                         "SI_QUEUE."},
+        {"ARM64EMU_SIGNALFD_FORCE_CODE16", "Cut the si_code of every signalfd "
+                        "record read from the host to its low 16 bits, as a "
+                        "kernel before 4.16 does, so that the emulator's "
+                        "marks on a queued siginfo are made whole again from "
+                        "what is left (the tier such a host is served by)."},
         {"ARM64EMU_NOCLDWAIT_FORCE_EMULATE", "Reap an SA_NOCLDWAIT parent's "
                         "children and drop an SA_NOCLDSTOP parent's stop "
                         "notices in the emulator instead of leaving it to the "

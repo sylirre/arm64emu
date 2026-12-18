@@ -466,6 +466,7 @@ int sigfd_track_dup(struct Machine *m, int oldfd, int newfd) {
 /* One record, translated in place: 1 to hand it to the guest, 0 when it is
  * none of the guest's (sig_sfd_chld). */
 static int sigfd_record(GSignalfdSiginfo *r) {
+    sig_sfd_code(r);                     /* a code the host cut to 16 bits */
     if (sig_sfd_requeued(r)) return 1;   /* handed back or carried: as sent */
     if (!sig_sfd_chld(r)) return 0;      /* a host SIGCHLD that is no guest's */
     if (sig_sfd_cld(r)) return 1;        /* a notice no host sends */
