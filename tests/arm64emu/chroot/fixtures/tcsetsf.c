@@ -15,7 +15,10 @@
  * TCSETSF and the change has been made (VMIN/VTIME read back), the same line
  * survives a TCSETSW (so the first answer is the flush, not the line never
  * having arrived), an unmapped termios is EFAULT, and a pipe and a directory
- * are ENOTTY.
+ * are ENOTTY. The directory is the working one -- the tree the suite runs
+ * from -- and not "/", as in the native suite's copy: the suite runs this
+ * over the rootfs "/", and Android lets an app open no "/" of its own (EACCES,
+ * which made the ioctl's answer EBADF).
  *
  * The termios is the kernel's 36-byte one, set by the raw command, so no libc
  * gets to choose the command for it. The expected output is what this program
@@ -115,7 +118,7 @@ int main(void) {
     r = ioctl(p[0], T_SETSF, &t);
     printf("pipe=%d errno=%d\n", r, r < 0 ? errno : 0);
 
-    int d = open("/", O_RDONLY);
+    int d = open(".", O_RDONLY);
     errno = 0;
     r = ioctl(d, T_SETSF, &t);
     printf("dir=%d errno=%d\n", r, r < 0 ? errno : 0);
