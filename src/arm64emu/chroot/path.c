@@ -208,6 +208,9 @@ int fdname_get(struct Machine *m, int fd, const char *host_target, char *canon_o
  * listing fd names so it can splice in virtual bind mount points. */
 int dirfd_guest_path(struct Machine *m, int dirfd, char *out) {
     char link[64], buf[PATH_MAX];
+    /* A directory the emulator serves in a host's place: its backing has no
+     * name, and the view's is the one (sys_procfs.c, procfs_fd_dirname). */
+    if (procfs_fd_dirname(m, dirfd, out)) return 0;
     snprintf(link, sizeof link, "/proc/self/fd/%d", dirfd);
     ssize_t n = readlink(link, buf, sizeof buf - 1);
     if (n < 0) return -EBADF;
@@ -482,6 +485,9 @@ const char *proc_other_tail(const char *canon, s32 *pid) {
     snprintf(probe, sizeof probe, "/proc/%d/task/%.*s",
              (int)*pid, (int)(t - (tail + 5)), tail + 5);
     if (!access(probe, F_OK)) return t + 1;
+    /* A zombie the host hides has the one task, which is itself
+     * (sys_procfs.c, "a zombie the host hides"). */
+    if (strtol(tail + 5, NULL, 10) == *pid && proctab_zombie_hidden(*pid)) return t + 1;
     return tail;
 }
 
@@ -789,6 +795,19 @@ static int special_host_path(struct Machine *m, const char *canon, char *host_ou
             if (numeric && (proc_num_bad(canon + 6) ||
                             (pid != (long)getpid() && !proctab_has_task((s32)pid))))
                 return 0;
+            /* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE: the host hides a guest
+             * zombie, as a hidepid /proc before 4.10 does (proctab.c,
+             * task_hidden): everything under its /proc/<pid> is asked of a
+             * name the host does not have, /proc/0, and what the emulator
+             * serves for it in its place (sys_procfs.c) runs on any host. */
+            if (numeric && pid != (long)getpid() && proctab_hide_forced() &&
+                proctab_zombie((s32)pid)) {
+                const char *rest = canon + 6;
+                while (*rest >= '0' && *rest <= '9') rest++;
+                if (7 + strlen(rest) + 1 > PATH_MAX) return 0;
+                snprintf(host_out, PATH_MAX, "/proc/0%s", rest);
+                return 1;
+            }
         }
         strcpy(host_out, canon);   /* host /proc passthrough */
         return 1;
@@ -954,6 +973,24 @@ int a64_anonfd(const char *name) {
     if (fd < 0) return -1;
     unlink(p);
     fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+/* ...and an anonymous DIRECTORY, for a view that is one (sys_procfs.c, "a
+ * zombie the host hides"): empty and unlinked, from the same writable-dir
+ * chain, so no name reaches it, nothing can be made in it, and while it is
+ * open its inode is no one else's -- which is how the view's table knows the
+ * descriptor for its own (pf_find_locked). There is no memfd of a directory. */
+int a64_anondir(void) {
+    const char *base = tmpfs_base();
+    if (!base) { errno = ENOENT; return -1; }
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/a64-dir.XXXXXX", base);
+    if (!mkdtemp(p)) return -1;
+    int fd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int e = errno;
+    rmdir(p);
+    errno = e;
     return fd;
 }
 

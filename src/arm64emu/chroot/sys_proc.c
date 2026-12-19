@@ -4842,7 +4842,11 @@ SYSDEF(prctl) {
             char name[16] = {0};
             if (copy_from_guest(c, name, a1, 16) < 0) return (u64)(s64)-EFAULT;
             name[15] = 0;
-            return prctl(PR_SET_NAME, name) < 0 ? host_err() : 0;
+            if (prctl(PR_SET_NAME, name) < 0) return host_err();
+            /* The main thread's is the process's, which a zombie the host
+             * hides is still named by (proctab_zombie_get). */
+            if (g_tls.tid == (s32)getpid()) proctab_comm_publish();
+            return 0;
         }
         /* The dumpable flag is recorded, not applied: clearing it on the host
          * turns the host's /proc/self entries root-owned, and the emulator reads its

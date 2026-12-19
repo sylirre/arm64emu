@@ -54,6 +54,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -139,6 +140,22 @@ struct ProcEnt {
      * before which the host's own fields are exact. */
     s64 cutime_us, cstime_us;
     u8  ctime_net;
+
+    /* What a zombie is told by where the host's /proc no longer tells it
+     * (proctab_zombie_hidden, sys_procfs.c "a zombie the host hides"): its
+     * comm -- the main thread's, as /proc/<pid> names a process -- its parent
+     * and the CPU time it used. Seeded into a fork child's reservation by its
+     * parent (the comm the forking thread has, the parent the fork gives it),
+     * then the owner's: the comm at every exec and every PR_SET_NAME of its
+     * main thread, and all of them once more as it exits, which is when a
+     * write to /proc/<pid>/comm, a reparenting and the time it ran are known.
+     * One killed outright keeps what it had. Words stored and loaded atomically;
+     * a reader racing a rename may read half of each name, as the kernel's
+     * own unlocked comm reads can. */
+    u64 comm[2];                 /* 15 bytes and a NUL */
+    s32 zppid;
+    u32 zpad;
+    u64 zutime_us, zstime_us;
 
     /* personality(2) of the owner's threads, for another process reading
      * /proc/<pid>/personality or /proc/<pid>/task/<tid>/personality
@@ -372,7 +389,7 @@ _Static_assert(sizeof(struct SigBlk) % 8 == 0 && sizeof(struct SunName) % 4 == 0
 
 /* The table's layout, as a version both of its shared backings are named by
  * (proctab_open_shared, broker_addr): the history is at the first. */
-#define PROCTAB_LAYOUT "21"
+#define PROCTAB_LAYOUT "22"
 
 static void tab_adopt(void *p) {
     g_tab = p;
@@ -523,7 +540,8 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * v16 the signal of its host stop; v17 its blocked set, and the other
      * threads' past the graves; v18 the number of its held rootfs; v19 its
      * bindings' directories; v20 the names they were bound as, past the
-     * blocked sets; v21 its image generation.) */
+     * blocked sets; v21 its image generation; v22 its comm, parent and CPU
+     * time, for a zombie the host hides.) */
     snprintf(path, sizeof path, "%s/arm64emu-proctab.v" PROCTAB_LAYOUT ".%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
@@ -2909,6 +2927,21 @@ static struct ProcEnt *g_mem_ent;
  * somewhere its parent can write to) would otherwise have to guess how long to
  * wait, or race the parent for a free slot and end up with two. Returns a slot
  * index, or -1 when the table is full (callers fall back to searching). */
+/* The calling thread's comm, as two words for a slot (PR_GET_NAME: 16
+ * bytes, NUL-terminated). */
+static void comm_words(u64 w[2]) {
+    char name[17];
+    memset(name, 0, sizeof name);
+    if (prctl(PR_GET_NAME, name) != 0) name[0] = 0;
+    name[15] = 0;
+    memcpy(w, name, 16);
+}
+
+static void comm_store(struct ProcEnt *e, const u64 w[2]) {
+    __atomic_store_n(&e->comm[0], w[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&e->comm[1], w[1], __ATOMIC_RELEASE);
+}
+
 int proctab_reserve(void) {
     if (!g_tab) return -1;
     /* The first slot that is free -- or that an exited process left whose
@@ -2952,6 +2985,16 @@ int proctab_reserve(void) {
         __atomic_store_n(&e->pers_main, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->pers_base, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->pers_npub, 0, __ATOMIC_RELAXED);
+        /* The child's comm is the forking thread's, and its parent us: a
+         * CLONE_PARENT is not given a forked child (sys_proc.c). */
+        {
+            u64 w[2];
+            comm_words(w);
+            comm_store(e, w);
+        }
+        __atomic_store_n(&e->zppid, (s32)getpid(), __ATOMIC_RELAXED);
+        __atomic_store_n(&e->zutime_us, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->zstime_us, 0, __ATOMIC_RELAXED);
         jc_clear(e);
         carry_clear(e);
         slot_used(i);
@@ -3095,6 +3138,18 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
      * child, the ids it forked with -- which a reservation already holds,
      * and which the child may have changed since it began to run. */
     if (pid == (s32)getpid() || !reserved) {
+        /* Ours: the comm the exec is about to set is published after it
+         * (proctab_comm_publish), the parent stands. A child registered
+         * without a reservation: the forking thread's, and us. */
+        u64 w[2];
+        comm_words(w);
+        comm_store(e, w);
+        __atomic_store_n(&e->zppid, pid == (s32)getpid() ? (s32)getppid() : (s32)getpid(),
+                         __ATOMIC_RELAXED);
+        if (pid != (s32)getpid() || claimed) {
+            __atomic_store_n(&e->zutime_us, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->zstime_us, 0, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&e->ruid, own_ruid(), __ATOMIC_RELEASE);
         __atomic_store_n(&e->kid, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&e->chldact, sig_chldact_bits(), __ATOMIC_RELEASE);
@@ -3203,6 +3258,35 @@ void proctab_set_cwd(s32 pid, const char *cwd) {
     }
 }
 
+/* What the zombie we are about to be will be told by, where the host hides
+ * it (sys_procfs.c, "a zombie the host hides"): the main thread's comm as it
+ * stands -- /proc/self/comm, which a write through /proc may have changed
+ * since a PR_SET_NAME -- the parent we have now, and the CPU time we used. */
+static void zombie_final(struct ProcEnt *e) {
+    char name[32];
+    memset(name, 0, sizeof name);
+    fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
+    int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, name, sizeof name - 1) : -1;
+    if (fd >= 0) close(fd);
+    fdwin_leave();
+    if (n > 0) {
+        if (name[n - 1] == '\n') name[n - 1] = 0;
+        name[15] = 0;
+        u64 w[2];
+        memcpy(w, name, 16);
+        comm_store(e, w);
+    }
+    __atomic_store_n(&e->zppid, (s32)getppid(), __ATOMIC_RELAXED);
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        __atomic_store_n(&e->zutime_us, (u64)ru.ru_utime.tv_sec * 1000000u +
+                         (u64)ru.ru_utime.tv_usec, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->zstime_us, (u64)ru.ru_stime.tv_sec * 1000000u +
+                         (u64)ru.ru_stime.tv_usec, __ATOMIC_RELAXED);
+    }
+}
+
 /* The owner is exiting: its slot stays, marked, for as long as its zombie
  * does. A kernel's exited task is still a task until its parent reaps it --
  * kill(pid, 0) finds it, getpgid answers for it, /proc/<pid> shows it -- and
@@ -3214,9 +3298,11 @@ void proctab_set_cwd(s32 pid, const char *cwd) {
  * back by the full-table reclaim. */
 void proctab_unregister(s32 pid) {
     if (!g_tab || pid <= 0) return;
-    if (pid == (s32)getpid()) { g_own_slot = -1; g_mem_ent = NULL; }
+    int own = pid == (s32)getpid();
+    if (own) { g_own_slot = -1; g_mem_ent = NULL; }
     for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
+            if (own) zombie_final(&g_tab[i]);
             __atomic_store_n(&g_tab[i].exited, 1, __ATOMIC_RELEASE);
             return;
         }
@@ -3327,6 +3413,63 @@ int proctab_zombie(s32 pid) {
             return st ? st == 'Z' || st == 'X' : task_hidden(pid);
         }
     return 0;
+}
+
+/* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE: every guest zombie is one the host
+ * hides, as a hidepid /proc before 4.10 hides them (task_hidden) -- path.c
+ * sends the host's /proc/<pid> for one to a name that is not there, and
+ * the /proc listing leaves it out -- so that what the emulator serves for
+ * one in its place runs on any host. */
+int proctab_hide_forced(void) {
+    static int on = -1;
+    return PROBE_ONCE(on, getenv("ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE") != NULL);
+}
+
+/* Is `pid` a guest zombie whose /proc/<pid> the host does not show? Where
+ * the host shows it, the host's files are its kernel's own answers, which
+ * the emulator rewrites as it does a live process's; where it does not, the
+ * emulator serves them in their place (sys_procfs.c). The host is asked
+ * first: one stat, before any of the registry, for every name under a live
+ * process's /proc/<pid> that comes this way. */
+int proctab_zombie_hidden(s32 pid) {
+    if (!g_tab || pid <= 0 || pid == (s32)getpid()) return 0;
+    if (!proctab_hide_forced()) {
+        char path[64];
+        struct stat st;
+        snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+        if (stat(path, &st) == 0) return 0;
+    }
+    return proctab_zombie(pid) && kill(pid, 0) == 0;
+}
+
+int proctab_zombie_get(s32 pid, ProcZombie *z) {
+    if (!g_tab || pid <= 0) return 0;
+    for (int i = 0, n = slots_used(); i < n; i++) {
+        struct ProcEnt *e = &g_tab[i];
+        if (__atomic_load_n(&e->pid, __ATOMIC_ACQUIRE) != pid) continue;
+        if (!slot_current(e, pid)) return 0;
+        u64 w[2];
+        w[1] = __atomic_load_n(&e->comm[1], __ATOMIC_ACQUIRE);
+        w[0] = __atomic_load_n(&e->comm[0], __ATOMIC_RELAXED);
+        memcpy(z->comm, w, 16);
+        z->comm[15] = 0;
+        z->ppid = __atomic_load_n(&e->zppid, __ATOMIC_RELAXED);
+        z->start = e->start;
+        z->utime_us = __atomic_load_n(&e->zutime_us, __ATOMIC_RELAXED);
+        z->stime_us = __atomic_load_n(&e->zstime_us, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return 0;
+}
+
+/* Our comm changed -- an exec named us for the program, or our main thread
+ * named itself: our slot says so. */
+void proctab_comm_publish(void) {
+    struct ProcEnt *e = own_entry();
+    if (!e) return;
+    u64 w[2];
+    comm_words(w);
+    comm_store(e, w);
 }
 
 /* Does the slot that matched `pid` still belong to the process that wrote it?

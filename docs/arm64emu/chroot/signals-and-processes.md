@@ -1214,7 +1214,19 @@ nothing of it having run to say so): an empty `cmdline`, `maps`, `smaps` and
 `environ`, `auxv`, `mem` and `pagemap`, `ESRCH` for `smaps_rollup`, `EINVAL`
 for `mounts`, `ENOENT` for `exe`, `cwd` and `root` — where one killed outright
 used to be shown alive, with the command line and sizes it had. `ptrace`
-refuses to attach one (`EPERM`). `tests/arm64emu/chroot/fixtures/zombieproc.c`.
+refuses to attach one (`EPERM`). A host whose `/proc` is mounted hidepid and
+older than 4.10 does not show a zombie even to its parent — nobody without
+`CAP_SYS_PTRACE` may look at a task with no mm there — so the emulator serves
+its `/proc/<pid>` in the host's place (`sys_procfs.c`, "a zombie the host
+hides"): the directory, its `task` and `task/<pid>` (unlinked stand-ins with
+this kernel's listing, through whose descriptor a name is looked up by the
+view's own), its entry at the end of the `/proc` listing, and `status`,
+`stat` and `statm` built as the host's would read, from what its slot keeps
+— its comm, its parent, its starttime and the CPU time it used, written as it
+exits (`proctab_zombie_get`) — and what the host still answers for it (its
+process group, session and scheduling; its exit code to its parent's
+`WNOWAIT` wait). `tests/arm64emu/chroot/fixtures/zombieproc.c`, and its
+`(hidden-zombie tier)` row under `ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE`.
 
 What counts as a guest task: our own thread group (a process must be able to
 signal itself even with no registry slot — and one `tgkill(getpid(), tid, 0)`

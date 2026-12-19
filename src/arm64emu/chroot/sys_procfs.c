@@ -53,6 +53,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -60,6 +62,7 @@
 #include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 
 #include "sys.h"
 #include "ptrace.h"
@@ -73,7 +76,15 @@ enum {
     PF_LOCKS, PF_PERS,
     PF_SNAPSHOT,   /* an open-time snapshot with no refresh of its own */
     PF_MEM,        /* /proc/<pid>/mem: not a view at all (procfs_mem_rw) */
+    /* The directories of a zombie the host hides ("a zombie the host
+     * hides"): /proc/<pid>, its task, and task/<pid>. */
+    PF_ZDIR, PF_ZTASK, PF_ZTID,
 };
+static int pf_is_dir(int kind) { return kind >= PF_ZDIR && kind <= PF_ZTID; }
+
+/* A status file's buffer: the first size, and the ceiling it may grow to. */
+#define STATUS_MAX 16384    /* a status file is ~2 KB; Groups: is the long line */
+#define STATUS_CAP (1u << 20)   /* refuse to rewrite anything past this */
 
 /* put_mounts format selector. */
 enum { MNT_MOUNTS = 0, MNT_MOUNTINFO = 1, MNT_MOUNTSTATS = 2 };
@@ -1211,6 +1222,16 @@ int procfs_fd_name(struct Machine *m, int fd, char *out) {
     return ok;
 }
 
+int procfs_fd_dirname(struct Machine *m, int fd, char *out) {
+    if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
+    EMU_LOCK(&pf_lock, EMU_LK_PF);
+    int i = pf_find_locked(m, fd);
+    int ok = i >= 0 && pf_is_dir(m->pf_fds[i].kind) && m->pf_fds[i].name[0];
+    if (ok) strcpy(out, m->pf_fds[i].name);
+    EMU_UNLOCK(&pf_lock, EMU_LK_PF);
+    return ok;
+}
+
 int procfs_fd_synth(struct Machine *m, int fd, int *acc) {
     if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
     EMU_LOCK(&pf_lock, EMU_LK_PF);
@@ -2028,6 +2049,399 @@ static u64 rss_line_kb(const ProcMem *pm, const AsMem *mi, int k,
  * could take one -- for another process, or on a host that will not answer
  * mincore(2), the host file's figures stand, bounded (see rss_bound). Returns
  * 0, or -1 when the host file could not be read. */
+/* ---- a zombie the host hides ----
+ *
+ * A /proc mounted hidepid=1 or 2 -- Android's, since 7 -- shows a task only to
+ * whoever may ptrace it, and a kernel before 4.10 lets nobody but
+ * CAP_SYS_PTRACE at a task with no mm. So a guest's zombie, whose /proc/<pid>
+ * a later kernel still shows (fixtures/zombieproc.c), is not there on such a
+ * host -- a Galaxy S7's 3.18 -- while kill(2), getpgid(2) and getsid(2) still
+ * find it (proctab_zombie_hidden). The guest is told a modern kernel, and is
+ * shown one there as such a kernel shows it: the directories (/proc/<pid>, its
+ * task and task/<pid>; an unlinked empty directory stands for each, whose
+ * listing is served here and whose name an *at call or fchdir goes by,
+ * procfs_fd_dirname), its place in the /proc listing (procfs_zombie_dents),
+ * and its status, stat and statm -- the files ps and a wait loop read --
+ * each built the way the host's own file would read and then rewritten as
+ * any other guest's is (put_status, put_pidstat, put_statm). The rest under
+ * it answers as it did: cmdline, environ and the links as a zombie's do
+ * anywhere, the files the emulator does not serve as the host does, ENOENT.
+ *
+ * What a zombie is told by comes from where it can still be had: the host
+ * answers for its process group, session, scheduling class and nice value;
+ * its slot keeps its comm, its parent, its starttime and the CPU time it used
+ * (proctab_zombie_get); its parent's wait, which does not reap it (WNOWAIT),
+ * gives its exit code. What else a kernel prints for one -- its fault and
+ * switch counts, the CPU it last ran on, its signal dispositions -- nobody
+ * but the host has, and reads 0. The lines that are the user's or the
+ * system's rather than the task's (the ids, capabilities, affinity, SigQ,
+ * the limit on its resident set) are the reader's own: every guest process
+ * runs as the one host user, with what it inherited.
+ *
+ * ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE hides every guest zombie, on any host
+ * (proctab_hide_forced; path.c sends the host's own name for one elsewhere). */
+
+/* The pid of the hidden zombie whose /proc/<pid> `canon` is or is under, or 0. */
+static s32 zombie_of(const char *canon) {
+    if (strncmp(canon, "/proc/", 6)) return 0;
+    const char *p = canon + 6;
+    if (*p < '0' || *p > '9' || proc_num_bad(p)) return 0;
+    s64 n = 0;
+    for (; *p >= '0' && *p <= '9'; p++)
+        if ((n = n * 10 + (*p - '0')) > 0x7fffffff) return 0;
+    if (*p && *p != '/') return 0;
+    return proctab_zombie_hidden((s32)n) ? (s32)n : 0;
+}
+
+/* The host file a rewrite of `canon` starts from, as an open would find it --
+ * where the forcing knob hides what this host shows, not there. Asked outside
+ * the window the open goes in (fdwin_enter): zombie_of reads a file of its own. */
+static int zombie_forced(const char *canon) {
+    return proctab_hide_forced() && zombie_of(canon);
+}
+
+/* All of a file of the host's own into a buffer (NUL-terminated, `*n` the
+ * length), grown up to `capmax`; NULL past that, or for an empty or unreadable
+ * one -- with *oerr the open's errno when there was no file to read, else 0
+ * (oerr may be NULL). In a window of its own. */
+static char *read_whole(const char *path, size_t cap, size_t capmax, size_t *n,
+                        int *oerr) {
+    if (oerr) *oerr = 0;
+    fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (oerr) *oerr = errno;
+        fdwin_leave();
+        return NULL;
+    }
+    char *buf = malloc(cap);
+    *n = 0;
+    while (buf) {
+        ssize_t r = read(fd, buf + *n, cap - 1 - *n);
+        if (r <= 0) break;
+        *n += (size_t)r;
+        if (*n < cap - 1) continue;
+        char *nb = cap >= capmax ? NULL : realloc(buf, cap * 2);
+        if (!nb) { free(buf); buf = NULL; break; }
+        buf = nb;
+        cap *= 2;
+    }
+    close(fd);
+    fdwin_leave();
+    if (buf && !*n) { free(buf); buf = NULL; }
+    if (buf) buf[*n] = 0;
+    return buf;
+}
+
+/* Does this status line carry exactly this key? Defined with the rest of the
+ * status handling below. */
+static int is_key(const char *line, const char *key);
+
+/* A hidden zombie's status as the host's own file for it would read: the
+ * reader's own, in this kernel's spelling, with what is the task's replaced
+ * by what a kernel prints for a zombie, and what a task without an mm or a
+ * filesystem context does not have left out (Umask; the Vm, Rss and Hugetlb
+ * block; CoreDumping, THP_enabled, untag_mask), as a kernel leaves them out.
+ * NULL when the zombie is gone (reaped) or the reader's file cannot be read. */
+static char *zombie_status(s32 pid, size_t *len) {
+    ProcZombie z;
+    if (!proctab_zombie_get(pid, &z)) return NULL;
+    size_t n;
+    char *own = read_whole("/proc/self/status", STATUS_MAX, STATUS_CAP, &n, NULL);
+    if (!own) return NULL;
+    char *out = malloc(n + 512);
+    if (!out) { free(own); return NULL; }
+    s32 pgid = (s32)getpgid(pid), sid = (s32)getsid(pid);
+    size_t w = 0;
+    for (char *p = own; *p; ) {
+        char *nl = strchr(p, '\n');
+        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+        char *next = nl ? nl + 1 : p + ll;
+        int put = -1;
+        char *o = out + w;
+        size_t room = n + 512 - w;
+#define ZL(...) (put = snprintf(o, room, __VA_ARGS__))
+        if (is_key(p, "Name"))                         ZL("Name:\t%s\n", z.comm);
+        else if (is_key(p, "Umask"))                   put = 0;
+        else if (is_key(p, "State"))                   ZL("State:\tZ (zombie)\n");
+        else if (is_key(p, "Tgid") || is_key(p, "Pid") ||
+                 is_key(p, "NStgid") || is_key(p, "NSpid"))
+            ZL("%.*s\t%d\n", (int)(strchr(p, ':') - p + 1), p, (int)pid);
+        else if (is_key(p, "Ngid"))                    ZL("Ngid:\t0\n");
+        else if (is_key(p, "PPid"))                    ZL("PPid:\t%d\n", (int)z.ppid);
+        else if (is_key(p, "TracerPid"))               ZL("TracerPid:\t0\n");
+        else if (is_key(p, "FDSize"))                  ZL("FDSize:\t0\n");
+        else if (is_key(p, "NSpgid"))                  ZL("NSpgid:\t%d\n", pgid > 0 ? (int)pgid : 0);
+        else if (is_key(p, "NSsid"))                   ZL("NSsid:\t%d\n", sid > 0 ? (int)sid : 0);
+        else if (is_key(p, "Threads"))                 ZL("Threads:\t1\n");
+        else if (is_key(p, "SigPnd") || is_key(p, "ShdPnd") || is_key(p, "SigBlk") ||
+                 is_key(p, "SigIgn") || is_key(p, "SigCgt"))
+            ZL("%.6s:\t0000000000000000\n", p);
+        else if (is_key(p, "voluntary_ctxt_switches"))    ZL("voluntary_ctxt_switches:\t0\n");
+        else if (is_key(p, "nonvoluntary_ctxt_switches")) ZL("nonvoluntary_ctxt_switches:\t0\n");
+        else if (!strncmp(p, "Vm", 2) || !strncmp(p, "Rss", 3) ||
+                 is_key(p, "HugetlbPages") || is_key(p, "CoreDumping") ||
+                 is_key(p, "THP_enabled") || is_key(p, "untag_mask"))
+            put = 0;
+#undef ZL
+        if (put < 0) {                           /* the user's, or the system's */
+            memcpy(o, p, ll);
+            o[ll] = '\n';
+            put = (int)ll + 1;
+        }
+        if ((size_t)put >= room) { free(own); free(out); return NULL; }
+        w += (size_t)put;
+        p = next;
+    }
+    free(own);
+    out[w] = 0;
+    *len = w;
+    return out;
+}
+
+/* A hidden zombie's stat line, as the host's would read (see above): into
+ * `out`, NUL-terminated; 0, or -1 when the zombie is gone or the reader's
+ * own line cannot be read. */
+static int zombie_stat_line(s32 pid, char *out, size_t cap) {
+    ProcZombie z;
+    if (!proctab_zombie_get(pid, &z)) return -1;
+    size_t n;
+    char *own = read_whole("/proc/self/stat", 1024, 8192, &n, NULL);
+    if (!own) return -1;
+    /* Ours, from field 3 on: the tty and its foreground group are a
+     * session's, the flags and the limit on the resident set inherited. */
+    char *rp = strrchr(own, ')');
+    const char *fld[64] = { 0 };
+    int nf = 3;
+    char *save = NULL;
+    if (rp)
+        for (char *tok = strtok_r(rp + 1, " \n", &save); tok && nf < 64;
+             tok = strtok_r(NULL, " \n", &save))
+            fld[nf++] = tok;
+    s32 pgid = (s32)getpgid(pid), sid = (s32)getsid(pid);
+    int same = sid > 0 && sid == (s32)getsid(0);
+    const char *tty = same && fld[7] ? fld[7] : "0";
+    const char *tpgid = same && fld[8] ? fld[8] : "-1";
+    unsigned flags = (fld[9] ? (unsigned)strtoul(fld[9], NULL, 10) : 0) | 0x4u; /* PF_EXITING */
+    char rsslim[32];
+    snprintf(rsslim, sizeof rsslim, "%s", fld[25] ? fld[25] : "18446744073709551615");
+    free(own);
+    errno = 0;
+    int nice = getpriority(PRIO_PROCESS, (id_t)pid);
+    if (errno) nice = 0;
+    int policy = sched_getscheduler(pid);
+    struct sched_param sp;
+    memset(&sp, 0, sizeof sp);
+    if (policy < 0 || sched_getparam(pid, &sp) != 0) { policy = policy < 0 ? 0 : policy; sp.sched_priority = 0; }
+    int rt = policy == SCHED_FIFO || policy == SCHED_RR;
+    int prio = rt ? -1 - sp.sched_priority : policy == 6 /* SCHED_DEADLINE */ ? -101 : 20 + nice;
+    /* Its exit code, which the kernel prints to whoever may read it: had from
+     * the wait of its parent, if that is us, without reaping it. */
+    int code = 0;
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == pid)
+        code = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 :
+               si.si_code == CLD_DUMPED ? (si.si_status & 0x7f) | 0x80 : si.si_status & 0x7f;
+    int k = snprintf(out, cap,
+        "%d (%s) Z %d %d %d %s %s %u 0 0 0 0 %lld %lld 0 0 %d %d 1 0 %llu 0 0 %s "
+        "0 0 0 0 0 0 0 0 0 0 0 0 17 0 %u %u 0 0 0 0 0 0 0 0 0 0 %d\n",
+        (int)pid, z.comm, (int)z.ppid, pgid > 0 ? (int)pgid : 0, sid > 0 ? (int)sid : 0,
+        tty, tpgid, flags,
+        (long long)cpu_us_to_ticks((s64)z.utime_us), (long long)cpu_us_to_ticks((s64)z.stime_us),
+        prio, nice, (unsigned long long)z.start, rsslim,
+        rt ? (unsigned)sp.sched_priority : 0u, (unsigned)policy, code);
+    return k > 0 && (size_t)k < cap ? 0 : -1;
+}
+
+/* /proc/<pid>, /proc/<pid>/task or /proc/<pid>/task/<pid> of a hidden
+ * zombie: its pid, and the kind of view (*kind); 0 for any other name. */
+static s32 zombie_dir(const char *canon, int *kind) {
+    if (strncmp(canon, "/proc/", 6)) return 0;
+    const char *p = canon + 6;
+    if (*p < '0' || *p > '9') return 0;
+    long pid = strtol(p, NULL, 10);
+    while (*p >= '0' && *p <= '9') p++;
+    int k;
+    if (!*p) k = PF_ZDIR;
+    else if (!strcmp(p, "/task")) k = PF_ZTASK;
+    else if (!strncmp(p, "/task/", 6) && p[6] >= '0' && p[6] <= '9') {
+        char *end;
+        if (strtol(p + 6, &end, 10) != pid || *end || proc_num_bad(p + 6)) return 0;
+        k = PF_ZTID;
+    } else return 0;
+    s32 zp = zombie_of(canon);
+    if (zp) *kind = k;
+    return zp;
+}
+
+/* A directory's link count as this kernel's procfs gives one of its kind:
+ * a process's and a thread's, as ours are; a task directory, two and its
+ * one thread. */
+static nlink_t zombie_nlink(int kind) {
+    struct stat s;
+    char path[64];
+    if (kind == PF_ZTASK) return 3;
+    if (kind == PF_ZTID)
+        snprintf(path, sizeof path, "/proc/self/task/%d/", (int)g_tls.tid);
+    else
+        snprintf(path, sizeof path, "/proc/self/");
+    return stat(path, &s) == 0 ? s.st_nlink : 2;
+}
+
+/* One linux_dirent64 into buf at *used, if it fits within cap: 1, or 0. */
+static int dent_put(u8 *buf, size_t *used, size_t cap, u64 ino, s64 off,
+                    u8 type, const char *name) {
+    size_t nl = strlen(name);
+    size_t reclen = (19 + nl + 1 + 7) & ~(size_t)7;
+    if (*used + reclen > cap) return 0;
+    u8 *rec = buf + *used;
+    memset(rec, 0, reclen);
+    memcpy(rec, &ino, 8);
+    memcpy(rec + 8, &off, 8);
+    u16 rl = (u16)reclen;
+    memcpy(rec + 16, &rl, 2);
+    rec[18] = type;
+    memcpy(rec + 19, name, nl + 1);
+    *used += reclen;
+    return 1;
+}
+
+/* A procfs-style inode number for `name` in directory `dir` (synth_attrs). */
+static u64 zombie_ino(const char *dir, const char *name) {
+    char full[PATH_MAX];
+    snprintf(full, sizeof full, "%s/%s", dir, name);
+    return 0xF0000000u + fnv1a32(full) % 0x0FFFFFFFu;
+}
+
+/* The names in a directory of the host's own: what every process's directory
+ * of that kind holds on this kernel. Records as getdents64 gives them, into
+ * a malloc'd buffer (*n bytes); NULL when it cannot be read. */
+static u8 *host_dents(const char *path, size_t *n) {
+    size_t cap = 16384;
+    u8 *b = malloc(cap);
+    if (!b) return NULL;
+    *n = 0;
+    fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    while (fd >= 0) {
+        if (cap - *n < 4096) {
+            u8 *nb = cap >= (1u << 20) ? NULL : realloc(b, cap * 2);
+            if (!nb) break;
+            b = nb;
+            cap *= 2;
+        }
+        long r = syscall(SYS_getdents64, fd, b + *n, cap - *n);
+        if (r <= 0) break;
+        *n += (size_t)r;
+    }
+    if (fd >= 0) close(fd);
+    fdwin_leave();
+    if (fd < 0 || !*n) { free(b); return NULL; }
+    return b;
+}
+
+int procfs_zdir_dents(struct Machine *m, int fd, u8 *buf, size_t cap, long *res) {
+    if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
+    EMU_LOCK(&pf_lock, EMU_LK_PF);
+    int i = pf_find_locked(m, fd);
+    int kind = i >= 0 ? m->pf_fds[i].kind : -1;
+    s32 pid = i >= 0 ? m->pf_fds[i].pid : 0;
+    char name[sizeof m->pf_fds->name];
+    if (i >= 0) strcpy(name, m->pf_fds[i].name);
+    EMU_UNLOCK(&pf_lock, EMU_LK_PF);
+    if (!pf_is_dir(kind)) return 0;
+    /* The position is the backing's own, an index into the entries: a
+     * rewind (lseek to 0) starts the listing over, as it does a kernel's. */
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    if (pos < 0) pos = 0;
+    size_t used = 0;
+    long idx = 0;
+    int full = 0;    /* the next record did not fit */
+    char parent[sizeof name];
+    snprintf(parent, sizeof parent, "%s", name);
+    char *sl = strrchr(parent, '/');
+    if (sl && sl != parent) *sl = 0;
+    if (kind == PF_ZTASK) {
+        char tid[16];
+        snprintf(tid, sizeof tid, "%d", (int)pid);
+        const char *names[3] = { ".", "..", tid };
+        const u64 inos[3] = { zombie_ino(name, ""), zombie_ino(parent, ""),
+                              zombie_ino(name, tid) };
+        for (; idx < 3; idx++) {
+            if (idx < pos) continue;
+            if (!dent_put(buf, &used, cap, inos[idx], idx + 1, DT_DIR, names[idx])) {
+                full = 1;
+                break;
+            }
+        }
+    } else {
+        char path[64];
+        if (kind == PF_ZTID) snprintf(path, sizeof path, "/proc/self/task/%d", (int)g_tls.tid);
+        else snprintf(path, sizeof path, "/proc/self");
+        size_t hn;
+        u8 *h = host_dents(path, &hn);
+        if (!h) { *res = -ENOENT; return 1; }
+        for (size_t o = 0; o + 19 <= hn; idx++) {
+            u16 rl;
+            memcpy(&rl, h + o + 16, 2);
+            if (!rl || o + rl > hn) break;
+            const char *nm = (const char *)(h + o + 19);
+            u8 type = h[o + 18];
+            o += rl;
+            if (idx < pos) continue;
+            u64 ino = !strcmp(nm, ".") ? zombie_ino(name, "") :
+                      !strcmp(nm, "..") ? zombie_ino(parent, "") : zombie_ino(name, nm);
+            if (!dent_put(buf, &used, cap, ino, idx + 1, type, nm)) {
+                full = 1;
+                break;
+            }
+        }
+        free(h);
+    }
+    /* Not one record fits: the kernel's answer for too small a buffer. */
+    if (!used && full) { *res = -EINVAL; return 1; }
+    if (used) lseek(fd, idx, SEEK_SET);   /* the next one's index */
+    *res = (long)used;
+    return 1;
+}
+
+/* Where the /proc listing's own end is past, the hidden zombies' entries are
+ * counted from: a position the host's procfs takes (its root seeks anywhere a
+ * loff_t of a non-LFS file reaches) and reads nothing at -- the pids end at
+ * PID_MAX_LIMIT plus two, at most 2^22 + 2 -- so a reader whose next call
+ * comes back here finds the host's listing over and goes on with ours. */
+#define ZDENT_POS 0x40000000L
+
+long procfs_zombie_dents(int fd, u8 *buf, size_t cap) {
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    long skip = pos >= ZDENT_POS ? (long)(pos - ZDENT_POS) : 0;
+    size_t used = 0;
+    long idx = 0;
+    int full = 0;
+    for (int i = 0, n = proctab_slots(); i < n && !full; i++) {
+        s32 pid = proctab_pid_at(i);
+        if (pid <= 0 || !proctab_zombie_hidden(pid)) continue;
+        /* A pid in two slots -- one a dead process left, the number since
+         * handed out again -- is listed once: by the first, as every lookup
+         * finds it. */
+        int dup = 0;
+        for (int j = 0; j < i && !dup; j++) dup = proctab_pid_at(j) == pid;
+        if (dup) continue;
+        if (idx++ < skip) continue;
+        char nm[16];
+        snprintf(nm, sizeof nm, "%d", (int)pid);
+        if (!dent_put(buf, &used, cap, zombie_ino("/proc", nm), ZDENT_POS + idx,
+                      DT_DIR, nm)) {
+            full = 1;
+            idx--;
+        }
+    }
+    if (!used && full) return -EINVAL;
+    lseek(fd, ZDENT_POS + (used ? idx : skip), SEEK_SET);
+    return (long)used;
+}
+
 static int put_statm(int fd, struct Machine *m, const ProcMem *pm,
                      const AsMem *mi, const char *canon) {
     u64 text, lib;
@@ -2036,11 +2450,19 @@ static int put_statm(int fd, struct Machine *m, const ProcMem *pm,
     if (mi) {
         shared = (mi->rss_file + mi->rss_shmem) >> 12;
         resident = shared + (mi->rss_anon >> 12);
+    } else if (zombie_forced(canon)) {
+        /* A zombie the host hides ("a zombie the host hides"): it has no
+         * address space, and every figure is 0. */
     } else {
         char buf[256];
         fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
         int hfd = open(canon, O_RDONLY | O_CLOEXEC);
-        if (hfd < 0) { fdwin_leave(); return -1; }
+        if (hfd < 0) {
+            int e = errno;
+            fdwin_leave();
+            if (e == ENOENT && zombie_of(canon)) goto counted;   /* as above */
+            return -1;
+        }
         ssize_t n = read(hfd, buf, sizeof buf - 1);
         close(hfd);
         fdwin_leave();
@@ -2054,6 +2476,7 @@ static int put_statm(int fd, struct Machine *m, const ProcMem *pm,
         budget = resident;                  /* shared is part of resident */
         shared = rss_bound(shared, &budget);
     }
+counted:
     (void)m;
     dprintf(fd, "%llu %llu %llu %llu 0 %llu 0\n",
             (unsigned long long)(pm->size >> 12), resident, shared,
@@ -2075,9 +2498,6 @@ static char task_state_view(s32 tid, s32 tgid, char host) {
     if (tgid > 0 && proctab_jc_live(tgid)) return 'T';
     return host;
 }
-
-#define STATUS_MAX 16384    /* a status file is ~2 KB; Groups: is the long line */
-#define STATUS_CAP (1u << 20)   /* refuse to rewrite anything past this */
 
 /* Guest view of /proc/<pid>/status: pass the host file through, rewriting the
  * lines that describe the EMULATOR rather than the guest and dropping the ones
@@ -2131,34 +2551,30 @@ static char task_state_view(s32 tid, s32 tgid, char host) {
  * to plain passthrough). */
 static int put_status(int fd, struct Machine *m, const char *canon, int self,
                       s32 *tid_out) {
-    fdwin_enter();   /* the host file's fd is ours, briefly (machine.h) */
-    int hfd = open(canon, O_RDONLY | O_CLOEXEC);
-    if (hfd < 0) { fdwin_leave(); return -1; }   /* no host file: the caller's
-                                                  * open fails the same way,
-                                                  * nothing leaks */
-    size_t cap = STATUS_MAX, n = 0;
-    char *buf = malloc(cap);
-    if (!buf) { close(hfd); fdwin_leave(); return -2; }
-    for (;;) {
-        ssize_t r = read(hfd, buf + n, cap - 1 - n);
-        if (r <= 0) break;
-        n += (size_t)r;
-        if (n < cap - 1) continue;
-        /* Only Groups: can grow without bound (towards NGROUPS_MAX), and a
-         * rewrite of half a file would be worse than none -- so grow rather
-         * than give up, and stop only at an absurdity. Handing back the raw
-         * host file is not an option: its Uid, Seccomp and Sig* lines describe
-         * the emulator, which is exactly what the rewrite exists to hide. */
-        if (cap >= STATUS_CAP) { free(buf); close(hfd); fdwin_leave(); return -2; }
-        char *nb = realloc(buf, cap * 2);
-        if (!nb) { free(buf); close(hfd); fdwin_leave(); return -2; }
-        buf = nb;
-        cap *= 2;
+    /* The host file, whole: only Groups: can grow without bound (towards
+     * NGROUPS_MAX), and a rewrite of half a file would be worse than none --
+     * so the buffer grows rather than gives up, and stops only at an
+     * absurdity. Handing back the raw host file is not an option: its Uid,
+     * Seccomp and Sig* lines describe the emulator, which is exactly what the
+     * rewrite exists to hide. -1 is no host file -- the caller's open fails
+     * the same way, nothing leaks -- unless it is a zombie the host hides,
+     * whose file is built as the host's would read ("a zombie the host
+     * hides"); -2 one that is empty or too big to rewrite. */
+    size_t n = 0;
+    char *buf = NULL;
+    int hide = !self && zombie_forced(canon);
+    if (!hide) {
+        int oe;
+        buf = read_whole(canon, STATUS_MAX, STATUS_CAP, &n, &oe);
+        if (!buf && !oe) return -2;
+        if (!buf && (oe != ENOENT || self)) return -1;
     }
-    close(hfd);
-    fdwin_leave();
-    if (!n) { free(buf); return -2; }    /* readable but empty: not rewritable */
-    buf[n] = 0;
+    if (!buf) {
+        s32 zp = zombie_of(canon);
+        if (!zp) return -1;
+        buf = zombie_status(zp, &n);
+        if (!buf) return -1;   /* reaped since: gone, as the host says */
+    }
 
     /* Pass 1 for the two values a rewrite needs but does not carry: the tid
      * (Pid: names the thread the file describes, so it is right for every
@@ -2468,13 +2884,24 @@ static int pidstat_field(struct Machine *m, const ProcMem *pm, const AsMem *mi,
 static int put_pidstat(int fd, struct Machine *m, const ProcMem *pm,
                        const AsMem *mi, int self, s32 opid, const char *canon,
                        s32 *tid_out) {
-    fdwin_enter();   /* the host file's fd is ours, briefly (machine.h) */
-    int hfd = open(canon, O_RDONLY | O_CLOEXEC);
-    if (hfd < 0) { fdwin_leave(); return -1; }
     char buf[4096];
-    ssize_t n = read(hfd, buf, sizeof buf - 1);
-    close(hfd);
-    fdwin_leave();
+    ssize_t n;
+    int hide = !self && zombie_forced(canon);
+    fdwin_enter();   /* the host file's fd is ours, briefly (machine.h) */
+    int hfd = hide ? -1 : open(canon, O_RDONLY | O_CLOEXEC);
+    if (hfd < 0) {
+        int e = hide ? ENOENT : errno;
+        fdwin_leave();
+        /* A zombie the host hides: the line the host's would be ("a zombie
+         * the host hides"), rewritten like any other below. */
+        s32 zp = !self && e == ENOENT ? zombie_of(canon) : 0;
+        if (!zp || zombie_stat_line(zp, buf, sizeof buf) < 0) return -1;
+        n = (ssize_t)strlen(buf);
+    } else {
+        n = read(hfd, buf, sizeof buf - 1);
+        close(hfd);
+        fdwin_leave();
+    }
     if (n <= 0) return -2;
     buf[n] = 0;
     char *rp = strrchr(buf, ')');
@@ -2551,6 +2978,25 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
     int kind;
 
     if (m->no_proc) return 0;   /* --no-proc: no synthesized /proc files */
+
+    /* The directories of a zombie the host hides ("a zombie the host
+     * hides"): an empty, unlinked one stands for each, read and walked by
+     * the name it is tracked under. Opened for writing, a directory is
+     * EISDIR, as the kernel's open answers before anything else. */
+    int zk;
+    s32 zp = zombie_dir(canon, &zk);
+    if (zp) {
+        if ((gflags & O_ACCMODE) != O_RDONLY || (gflags & O_CREAT)) {
+            *ret = -EISDIR;
+            return 1;
+        }
+        if (pf_probe) { *pf_probe = zk; *ret = 0; return 1; }   /* a stat's */
+        fdwin_enter();
+        int fd = fdheld_add(a64_anondir());
+        fdwin_leave();
+        if (fd < 0) { *ret = synth_denied(); return 1; }
+        return pf_hand(m, fd, zk, zp, 0, gflags, ret);
+    }
 
     /* /proc/<pid>/cmdline of ANOTHER guest process: served from the shared PID
      * registry (self / own-pid keep using m->cmdline via self_tail below). A
@@ -2996,7 +3442,14 @@ static void synth_attrs(int kind, const char *canon, int link, struct stat *st) 
     st->st_ino = 0xF0000000u + fnv1a32(canon) % 0x0FFFFFFFu;
     st->st_mode = link ? (mode_t)(S_IFLNK | 0777) : (mode_t)(S_IFREG | synth_mode(kind));
     st->st_nlink = 1;
-    if (!synth_global(kind, canon)) {
+    if (pf_is_dir(kind)) {   /* a hidden zombie's directory */
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = zombie_nlink(kind);
+    }
+    /* A process's own files are its owner's -- but a zombie's, whose mm is
+     * gone, are root's, all but its world-readable directories
+     * (task_dump_owner), which is what a hidden one's are here. */
+    if (!synth_global(kind, canon) && (pf_is_dir(kind) || !zombie_of(canon))) {
         st->st_uid = geteuid();
         st->st_gid = getegid();
     }
@@ -3013,12 +3466,48 @@ static int stat_forced_deny(void) {
     return PROBE_ONCE(on, getenv("ARM64EMU_PROCSYNTH_FORCE_STAT_DENY") != NULL);
 }
 
+/* What a stat of a name in a hidden zombie's directory that is not served
+ * finds ("a zombie the host hides"): its directory lists every name this
+ * kernel's procfs gives a process, and each of them is there to a stat as it
+ * is in ours -- the same kind of entry, the same mode -- with the zombie's
+ * owner (task_dump_owner: root, but for the world-readable directories) and
+ * an inode of its own. What its open answers is the host's. A link a stat
+ * follows has nothing to lead to (no mm, no fs_struct): ENOENT, as the
+ * kernel's. Names one level down -- the zombie has no descriptors, no
+ * namespaces -- are not there. */
+static int zombie_entry_attrs(const char *canon, int nofollow, struct stat *st) {
+    s32 pid = 0;
+    const char *tail = proc_other_tail(canon, &pid);
+    if (!tail || !*tail || strchr(tail, '/')) return 0;
+    char own[PATH_MAX];
+    if (strstr(canon, "/task/"))
+        snprintf(own, sizeof own, "/proc/self/task/%d/%s", (int)g_tls.tid, tail);
+    else
+        snprintf(own, sizeof own, "/proc/self/%s", tail);
+    struct stat s;
+    if (lstat(own, &s) != 0) return 0;
+    if (S_ISLNK(s.st_mode) && !nofollow) { errno = ENOENT; return 0; }
+    synth_attrs(PF_SNAPSHOT, canon, 0, st);
+    st->st_mode = s.st_mode;
+    st->st_nlink = s.st_nlink;
+    st->st_size = s.st_size;
+    if (S_ISDIR(s.st_mode) && (s.st_mode & 0777) == 0555) {
+        st->st_uid = geteuid();
+        st->st_gid = getegid();
+    }
+    return 1;
+}
+
 int procfs_stat_fallback(CPU *c, const char *canon, int nofollow, int host_rc,
                          struct stat *st) {
     int e = errno;
     if (!canon) return 0;
     int refused = host_rc < 0 ? (e == EACCES || e == EPERM) : stat_forced_deny();
-    if (refused && synth_stat_fill(c, canon, nofollow, st)) return 1;
+    /* ...and a name under a zombie the host hides, which it says is not
+     * there ("a zombie the host hides"). */
+    int zombie = !refused && host_rc < 0 && e == ENOENT && zombie_of(canon);
+    if ((refused || zombie) && synth_stat_fill(c, canon, nofollow, st)) return 1;
+    if (zombie && zombie_entry_attrs(canon, nofollow, st)) return 1;
     errno = e;
     return 0;
 }

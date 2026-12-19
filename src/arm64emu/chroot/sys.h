@@ -377,6 +377,7 @@ u64 mmap_min_addr(void);
 /* Anonymous backing fd (path.c): memfd_create, or an unlinked temp file where
  * the host kernel predates it (< 3.17 — Android 7 devices). */
 int a64_anonfd(const char *name);
+int a64_anondir(void);   /* an empty unlinked directory, for a view of one */
 int a64_mfdfile(int cloexec);
 
 /* ---- descriptors the emulator tracks by NUMBER ---------------------------
@@ -717,6 +718,11 @@ int procfs_fd_stat(struct Machine *m, int fd, struct stat *st);
 /* The path a synthesized file was opened as, which its fd link names (as
  * d_path names the kernel's), into `out` (>= PATH_MAX). 1 when there is one. */
 int procfs_fd_name(struct Machine *m, int fd, char *out);
+/* getdents64 of a directory the emulator serves for a zombie the host hides
+ * (sys_procfs.c): 1 when fd is one, with *res the bytes or -errno; and the
+ * entries such zombies have in the /proc listing, once the host's is over. */
+int  procfs_zdir_dents(struct Machine *m, int fd, u8 *buf, size_t cap, long *res);
+long procfs_zombie_dents(int fd, u8 *buf, size_t cap);
 /* The guest's children's usage (sys_proc.c): RUSAGE_CHILDREN as the guest's
  * own children account for it -- the host's figure less what the emulator's
  * own reaped helpers charged (proctab.c), and the RSS high-water mark tracked

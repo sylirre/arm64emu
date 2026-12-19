@@ -765,6 +765,7 @@ int load_elf(struct Machine *m, int fd, int interp_fd, const char *canon,
      * script. prctl(PR_SET_NAME) is on the Android 8 seccomp allow-list. */
     const char *base = strrchr(execfn, '/');
     prctl(PR_SET_NAME, base && base[1] ? base + 1 : execfn);
+    proctab_comm_publish();   /* registered above with the name it had */
 
     /* rt_sigreturn trampoline page: `mov x8, #139; svc #0`. A handler whose
      * sigaction names no SA_RESTORER returns to it: the kernel points lr at

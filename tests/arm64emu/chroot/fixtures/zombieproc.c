@@ -13,6 +13,12 @@
  * itself, and was shown alive instead -- the cmdline, environ and exe it
  * had, its address space's sizes. Both endings are run.
  *
+ * A host whose /proc hides a zombie (hidepid before 4.10: a Galaxy S7's
+ * 3.18) had none of it to show: the directory, its listing, a name looked up
+ * through its descriptor, its place in /proc, its task directory, status,
+ * stat and statm were all ENOENT. The suite runs this once more with
+ * ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE, where the emulator serves them.
+ *
  * Self-checking: every line was taken from a native kernel running this
  * program built for the host. */
 #ifndef _GNU_SOURCE
@@ -25,6 +31,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ptrace.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -86,7 +93,51 @@ static void zombie(int sigkill) {
     snprintf(p, sizeof p, "/proc/%d", (int)k);
     DIR *d = opendir(p);
     printf("  /proc/<pid>: %s\n", d ? "listed" : strerror(errno));
-    if (d) closedir(d);
+    if (d) {
+        int has = 0;
+        struct dirent *de;
+        while ((de = readdir(d)))
+            if (!strcmp(de->d_name, "status")) has = 1;
+        char b[4096], st[64] = "";
+        int sfd = openat(dirfd(d), "status", O_RDONLY);
+        int e = errno;
+        ssize_t n = sfd >= 0 ? read(sfd, b, sizeof b - 1) : -1;
+        if (sfd >= 0) close(sfd);
+        if (n > 0) {
+            b[n] = 0;
+            char *s = strstr(b, "State:"), *nl = s ? strchr(s, '\n') : NULL;
+            if (nl) *nl = 0;
+            snprintf(st, sizeof st, "%s", s ? s : "?");
+        }
+        printf("  its listing has status: %s, openat(dir, \"status\"): %s\n",
+               has ? "yes" : "no", sfd < 0 ? strerror(e) : st);
+        closedir(d);
+    }
+    struct stat ds;
+    if (stat(p, &ds) != 0)
+        printf("  stat /proc/<pid>: %s\n", strerror(errno));
+    else
+        printf("  stat /proc/<pid>: %s, %03o\n", S_ISDIR(ds.st_mode) ? "a directory" : "not one",
+               (unsigned)(ds.st_mode & 0777));
+    char nm[16];
+    snprintf(nm, sizeof nm, "%d", (int)k);
+    int seen = 0;
+    DIR *pd = opendir("/proc");
+    struct dirent *pe;
+    while (pd && (pe = readdir(pd)))
+        if (!strcmp(pe->d_name, nm)) seen++;
+    if (pd) closedir(pd);
+    printf("  in the /proc listing: %d time%s\n", seen, seen == 1 ? "" : "s");
+    snprintf(p, sizeof p, "/proc/%d/task", (int)k);
+    DIR *td = opendir(p);
+    int others = 0, self = 0;
+    while (td && (pe = readdir(td))) {
+        if (!strcmp(pe->d_name, ".") || !strcmp(pe->d_name, "..")) continue;
+        if (!strcmp(pe->d_name, nm)) self++; else others++;
+    }
+    if (td) closedir(td);
+    printf("  task: %s\n", !td ? strerror(errno) : self == 1 && !others ? "itself alone" : "other tasks");
+    snprintf(p, sizeof p, "/proc/%d", (int)k);
     const char *fs[] = { "cmdline", "environ", "auxv", "status", "stat", "statm", "maps",
                          "smaps", "smaps_rollup", "numa_maps", "mem", "pagemap", "mounts",
                          "mountinfo", NULL };

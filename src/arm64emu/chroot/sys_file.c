@@ -2250,7 +2250,12 @@ static int proc_keep_name(const char *name) {
         pid = pid * 10 + (*p - '0');
         if (pid > 0x7fffffff) return 1;
     }
-    return pid == (long)getpid() || proctab_has((s32)pid);
+    if (pid == (long)getpid()) return 1;
+    if (!proctab_has((s32)pid)) return 0;
+    /* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE: the host lists it, but a host that
+     * hides a zombie would not -- the listing's end adds it back, as it does
+     * there (procfs_zombie_dents). */
+    return !(proctab_hide_forced() && proctab_zombie((s32)pid));
 }
 
 /* Splice virtual bind mount points into a directory listing. A --bind (or
@@ -2389,6 +2394,15 @@ SYSDEF(getdents64) {
     u8 *buf = malloc(len ? len : 1);
     if (!buf) return (u64)(s64)-ENOMEM;
 
+    /* A directory the emulator serves for a zombie the host hides: its
+     * backing is empty, and the listing is the view's (sys_procfs.c). */
+    long zres;
+    if (procfs_zdir_dents(c->m, (int)a0, buf, len, &zres)) {
+        if (zres > 0 && copy_to_guest(c, a1, buf, (size_t)zres) < 0) zres = -EFAULT;
+        free(buf);
+        return (u64)(s64)zres;
+    }
+
     /* Identify the fd's directory once, from a single readlink of its host path
      * (guest fd == host fd): its guest path `gdir`, whether it resolved through
      * a -bind (`via_bind`), and whether it is the host /proc passthrough (which
@@ -2502,6 +2516,9 @@ SYSDEF(getdents64) {
     } else {
         n = syscall(SYS_getdents64, (int)a0, buf, len);
     }
+    /* The host's /proc listing is over: the guest's zombies it hides come
+     * after it, as a kernel lists them among the rest (sys_procfs.c). */
+    if (is_proc && n == 0) n = procfs_zombie_dents((int)a0, buf, len);
     if (n < 0) {
         u64 e = host_err();
         if (e == (u64)(s64)-EINVAL && len < asked) e = (u64)(s64)-EFAULT;
@@ -3940,6 +3957,14 @@ SYSDEF(fchdir) {
      * directory (the old root, stacked on the new one), not the path it was
      * opened under, so this is the one reader that skips the remembered name
      * (dirfd_mount_path). */
+    /* A directory the emulator serves for a zombie the host hides
+     * (sys_procfs.c) has nothing the host can move into -- its backing is an
+     * unlinked stand-in, and every relative name would be asked of that --
+     * so it answers as a chdir to its name does on such a host: ENOENT. */
+    {
+        char zname[PATH_MAX];
+        if (procfs_fd_dirname(c->m, (int)a0, zname)) return (u64)(s64)-ENOENT;
+    }
     task_lock();   /* the move and the published copy, one step (chdir) */
     if (fchdir((int)(s32)a0) < 0) {
         u64 e = host_err();

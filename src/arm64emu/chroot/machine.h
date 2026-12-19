@@ -1577,6 +1577,10 @@ const char *proc_self_tail(const char *canon);
  * own task/<tid>/ sub-path (same per-process files); *pid gets the pid. NULL
  * if canon does not name "/proc/<digits>/...". */
 const char *proc_other_tail(const char *canon, s32 *pid);
+/* The guest path of a directory the emulator serves in the host's place
+ * (sys_procfs.c, "a zombie the host hides"): its backing has no name, so an
+ * *at call relative to it goes by this one. 1 when fd is one. */
+int procfs_fd_dirname(struct Machine *m, int fd, char *out);
 /* The fd number when `host` names one of this process's own open fds
  * (/proc/self/fd/N and its own-pid / thread-self spellings), -1 otherwise.
  * Lets exec and open serve the request from the fd itself where the host
@@ -1833,6 +1837,23 @@ u64  proctab_ctxsw(s32 pid);                     /* moves only while it runs */
  * /proc/<pid> find it, as a kernel's do -- but no longer the cmdline,
  * environ, exe and the rest it published (proctab_get answers nothing). */
 int  proctab_zombie(s32 pid);
+/* ...and one the host's /proc does not show: a hidepid /proc before 4.10
+ * shows a task only to whoever may ptrace it, which nobody but
+ * CAP_SYS_PTRACE may of a task with no mm. What it is told by in its place
+ * (sys_procfs.c, "a zombie the host hides"): its comm, its parent, the
+ * starttime it registered with and the CPU time it used, as its slot keeps
+ * them (proctab_zombie_get). ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE makes every
+ * guest zombie one (proctab_hide_forced). */
+typedef struct ProcZombie {
+    char comm[16];
+    s32  ppid;
+    u64  start;                  /* /proc/<pid>/stat starttime, ticks */
+    u64  utime_us, stime_us;
+} ProcZombie;
+int  proctab_zombie_hidden(s32 pid);
+int  proctab_zombie_get(s32 pid, ProcZombie *z);
+int  proctab_hide_forced(void);
+void proctab_comm_publish(void);                           /* exec, PR_SET_NAME */
 void proctab_set_cwd(s32 pid, const char *cwd);            /* chdir / fchdir */
 /* Is this a guest PID -- a slot whose stored starttime still matches the live
  * process, so that a number a killed process left in the table and the host

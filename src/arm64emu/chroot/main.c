@@ -210,6 +210,13 @@ static void help(void) {
                         "(EACCES, as Android's SELinux policy does for the "
                         "files whose open the emulator serves): the guest is "
                         "then answered from the synthesized view instead."},
+        {"ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE", "Hide every guest zombie's "
+                        "/proc/<pid> from the emulator's own view of the host, "
+                        "as a hidepid /proc before kernel 4.10 does, so that "
+                        "the directories, the /proc listing entry and the "
+                        "status, stat and statm the emulator serves for one in "
+                        "their place are used (the tier such a host is served "
+                        "by)."},
         {"ARM64EMU_NETLINK_FORCE_BLOCK", "Force the netlink fallback path."},
         {"ARM64EMU_PROCTAB_FORCE_FILE", "Skip the diskless guest-PID registry "
                         "broker for the named-file tier (the tier a host with "
