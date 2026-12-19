@@ -173,10 +173,14 @@ else
     # stop (running or not), and a detach before any SIGCONT leaves it
     # stopped. The emulation attached it only once something continued it.
     pt_case seizestop
-    # The status a tracee its group's death ends is shown with -- the
-    # exit_group's code, the signal, 0 for an exec -- here for a thread
+    # The threads a tracee makes, followed under PTRACE_O_TRACECLONE: the
+    # creator's EVENT_CLONE naming the tid, the thread's first stop before
+    # its first instruction, an entry for its first syscall stop; and the
+    # status a thread its group's death ends is shown with -- the
+    # exit_group's code, the signal, 0 for an exec -- here and for a thread
     # SEIZE'd by its tid, whose group a thread nobody traces ends. The
-    # emulation reported such a death as SIGKILL.
+    # emulation followed no thread, and reported such a death as SIGKILL.
+    pt_case clonethr
     pt_case groupexit
     # NT_ARM_SYSTEM_CALL, regs->syscallno: the call's number at its stops, -1
     # at every other, a write there lasting the way back to user space; and a

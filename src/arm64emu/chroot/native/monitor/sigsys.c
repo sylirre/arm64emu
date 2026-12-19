@@ -532,9 +532,12 @@ static int sigsys_syscall(struct cng_ucontext *uc, long nr) {
         unsigned long fl = (unsigned long)r[0];
         if ((fl & CNG_CLONE_VM) && !(fl & CNG_CLONE_VFORK)) {
             unsigned char fp[528];
+            int ev = 0;
             cng_frame_fpsimd(uc, fp);
             r[0] = (unsigned long long)cng_thread_clone(
-                ur, fp, uc->uc_sigmask.sig[0], cng_guest_tp());
+                ur, fp, uc->uc_sigmask.sig[0], cng_guest_tp(), &ev);
+            /* A thread the tracer follows: its event, the tid in x0. */
+            cng_pt_report_thread(ur, ev, (long)r[0]);
             return 1;
         }
         cng_clone_convert(ur);

@@ -8384,11 +8384,14 @@ static void gctx_syscall(struct gctx_call *c, long nr) {
         /* A thread, from guest context: the guest's mask and thread pointer
          * are the live ones, its FP/SIMD registers the gate's save area. */
         unsigned long mask = 0, tp;
+        int ev = 0;
         CNG_SYS(__NR_rt_sigprocmask, 0, 0, &mask, 8, 0, 0);
         __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
-        long res = cng_thread_clone(r, c->f.fpsave, mask, tp);
-        if (!c->f.abandon)
+        long res = cng_thread_clone(r, c->f.fpsave, mask, tp, &ev);
+        if (!c->f.abandon) {
             r->x[0] = (u64)res;
+            cng_pt_report_thread(r, ev, res); /* followed: its event */
+        }
     } else if (nr == __NR_clone) {
         cng_clone_convert(r);
     } else {

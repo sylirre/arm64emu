@@ -265,7 +265,7 @@ void cng_rseq_drop_host(void);
 struct cng_ucontext;
 struct cng_uregs;
 long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
-                      unsigned long mask, unsigned long gtp);
+                      unsigned long mask, unsigned long gtp, int *pt_event);
 int cng_thread_unwinds(void);
 void cng_thread_exit(void) __attribute__((noreturn));
 void cng_thread_fork_child(void);

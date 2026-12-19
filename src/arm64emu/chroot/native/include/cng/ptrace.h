@@ -212,6 +212,25 @@ void cng_pt_report_event(struct cng_uregs *r, int event, u64 msg);
  * clone with these flags, and whether the child should auto-attach. 0 = none. */
 int cng_pt_clone_event(unsigned long clone_flags);
 
+/* A thread the calling tracee makes (thread.c, cng_thread_clone): whom it is
+ * followed by, decided before the clone as for a process -- PTRACE_O_TRACECLONE,
+ * unless CLONE_UNTRACED -- and carried to the new thread in its start record.
+ * There it claims its link before its creator learns its tid
+ * (cng_pt_thread_claim: 0, and `event` cleared, where the registry is full),
+ * and takes the auto-attached task's first stop before its first guest
+ * instruction (cng_pt_thread_child). The creator's PTRACE_EVENT_CLONE stop
+ * comes from cng_pt_report_thread, once the thread is there. */
+struct cng_pt_follow {
+    int event; /* PTRACE_EVENT_CLONE, or 0: not followed */
+    int tracer;
+    unsigned int options;
+    unsigned int seize;
+};
+int cng_pt_thread_follow(unsigned long clone_flags, struct cng_pt_follow *f);
+int cng_pt_thread_claim(struct cng_pt_follow *f);
+void cng_pt_thread_child(struct cng_ucontext *uc, const struct cng_pt_follow *f);
+void cng_pt_report_thread(struct cng_uregs *r, int event, long tid);
+
 /* Child side of a fork/clone, called in the new process. `event` non-zero means
  * the parent's tracer follows this creation: the child auto-attaches to the same
  * tracer and parks in its initial stop. Zero leaves it untraced. Also resets the

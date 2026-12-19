@@ -1963,6 +1963,19 @@ void cng_pt_report_event(struct cng_uregs *r, int event, u64 msg) {
     pt_stop(s, r, 5 /*SIGTRAP*/, event, 0, 0, 0);
 }
 
+/* The creator's PTRACE_EVENT_CLONE for a thread it made (cng_thread_clone),
+ * whose link the thread claimed itself before its tid came back
+ * (cng_pt_thread_claim): there for the tracer's wait on the tid, for the
+ * same reason as a child's (pt_child_claim), and never for a thread that has
+ * come and gone by now, as a claim made here could be. */
+void cng_pt_report_thread(struct cng_uregs *r, int event, long tid) {
+    struct pt_self *s = pt_self_get(0);
+    if (!s || !s->active || !s->link || !event || tid <= 0)
+        return;
+    s->link->eventmsg = (u64)tid;
+    pt_stop(s, r, 5 /*SIGTRAP*/, event, 0, 0, 0);
+}
+
 /* What a followed child inherits from its creator. Captured in the parent (by
  * cng_pt_clone_event, which every clone path calls before cloning) because the
  * child cannot look it up: the per-task table is keyed by tid, and in the child
@@ -1973,6 +1986,20 @@ static struct {
     u32 seize;
 } g_fork_inherit;
 
+/* The kernel's rule, in order: CLONE_UNTRACED disables following; a clone
+ * carrying an exit signal other than SIGCHLD is a "clone" event -- a thread's
+ * among them, whose exit signal is none -- a vfork is a vfork event, anything
+ * else a fork event. */
+static int pt_clone_ev(u32 o, unsigned long flags) {
+    if (flags & 0x00800000UL /*CLONE_UNTRACED*/)
+        return 0;
+    if (flags & CNG_CLONE_VFORK)
+        return (o & CNG_PTRACE_O_TRACEVFORK) ? CNG_PTRACE_EVENT_VFORK : 0;
+    if ((flags & 0xff) != 17 /*SIGCHLD*/)
+        return (o & CNG_PTRACE_O_TRACECLONE) ? CNG_PTRACE_EVENT_CLONE : 0;
+    return (o & CNG_PTRACE_O_TRACEFORK) ? CNG_PTRACE_EVENT_FORK : 0;
+}
+
 int cng_pt_clone_event(unsigned long flags) {
     if (!g_pt_local || !g_tab)
         return 0;
@@ -1980,18 +2007,7 @@ int cng_pt_clone_event(unsigned long flags) {
     if (!s || !s->active || !s->link)
         return 0;
     u32 o = __atomic_load_n(&s->link->options, __ATOMIC_ACQUIRE);
-    /* The kernel's rule, in order: CLONE_UNTRACED disables following; a clone
-     * carrying an exit signal other than SIGCHLD is a "clone" event, a vfork is
-     * a vfork event, anything else a fork event. */
-    int ev = 0;
-    if (!(flags & 0x00800000UL /*CLONE_UNTRACED*/)) {
-        if (flags & CNG_CLONE_VFORK)
-            ev = (o & CNG_PTRACE_O_TRACEVFORK) ? CNG_PTRACE_EVENT_VFORK : 0;
-        else if ((flags & 0xff) != 17 /*SIGCHLD*/)
-            ev = (o & CNG_PTRACE_O_TRACECLONE) ? CNG_PTRACE_EVENT_CLONE : 0;
-        else
-            ev = (o & CNG_PTRACE_O_TRACEFORK) ? CNG_PTRACE_EVENT_FORK : 0;
-    }
+    int ev = pt_clone_ev(o, flags);
     if (ev) {
         g_fork_inherit.tracer =
             __atomic_load_n(&s->link->tracer, __ATOMIC_ACQUIRE);
@@ -1999,6 +2015,83 @@ int cng_pt_clone_event(unsigned long flags) {
         g_fork_inherit.seize = s->link->seize;
     }
     return ev;
+}
+
+/* A thread this tracee makes (ptrace.h): followed as a process is, into the
+ * new thread's start record rather than the process-wide g_fork_inherit,
+ * which another thread's fork could be reading. */
+int cng_pt_thread_follow(unsigned long flags, struct cng_pt_follow *f) {
+    memset(f, 0, sizeof *f);
+    if (!g_pt_local || !g_tab)
+        return 0;
+    struct pt_self *s = pt_self_get(0);
+    if (!s || !s->active || !s->link)
+        return 0;
+    u32 o = __atomic_load_n(&s->link->options, __ATOMIC_ACQUIRE);
+    f->event = pt_clone_ev(o, flags);
+    if (f->event) {
+        f->tracer = __atomic_load_n(&s->link->tracer, __ATOMIC_ACQUIRE);
+        f->options = o;
+        f->seize = s->link->seize;
+    }
+    return f->event;
+}
+
+/* ...and the new thread's side: its link, claimed before its creator is
+ * told the tid (thread.c), so that a tracer that has the event finds it; a
+ * thread that cannot have one is not followed, and its creator reports no
+ * event for it. */
+int cng_pt_thread_claim(struct cng_pt_follow *f) {
+    if (!g_tab || !f->event || f->tracer <= 0) {
+        f->event = 0;
+        return 0;
+    }
+    s32 tid = (s32)sys_gettid();
+    struct pt_link *e = pt_claim(tid, (s32)sys_getpid());
+    if (!e) {
+        f->event = 0;
+        return 0; /* registry full: degrade to untraced */
+    }
+    __atomic_store_n(&e->options, f->options, __ATOMIC_RELAXED);
+    e->seize = f->seize;
+    s32 zero = 0;
+    __atomic_compare_exchange_n(&e->tracer, &zero, (s32)f->tracer, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tab->any_trace, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+/* ...then, before its first guest instruction, on the frame it enters the
+ * guest with: the link adopted, and the first stop of an auto-attached task
+ * -- SIGSTOP for an ATTACH'd tracer, PTRACE_EVENT_STOP for a SEIZE'd one --
+ * as for a followed fork (cng_pt_fork_child). The thread inherited its
+ * creator's filters, the trap-everything one among them (seccomp filters go
+ * with a clone), and has no clone call of its own to end: the kernel's new
+ * thread starts in ret_from_fork. The threads a tracee made used to go
+ * unfollowed. */
+void cng_pt_thread_child(struct cng_ucontext *uc, const struct cng_pt_follow *f) {
+    if (!g_tab || !f->event)
+        return;
+    struct pt_link *e = pt_find((s32)sys_gettid());
+    if (!e)
+        return;
+    struct pt_self *s = pt_self_get(1);
+    if (!s) {
+        pt_free(e);
+        return;
+    }
+    s->link = e;
+    s->active = 1;
+    s->traceall = 1;
+    g_pt_local = 1;
+    pt_traced_inc();
+    struct cng_uregs *r = cng_pt_uregs(uc);
+    s->regs = r;
+    s->uc = uc;
+    if (f->seize)
+        pt_stop(s, r, 5 /*SIGTRAP*/, CNG_PTRACE_EVENT_STOP, 0, 0, 0);
+    else
+        pt_stop(s, r, 19 /*SIGSTOP*/, 0, 0, 0, 0);
 }
 
 void cng_pt_fork_child(struct cng_uregs *r, int event) {

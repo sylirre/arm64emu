@@ -58,6 +58,7 @@
 #define O_TRACESYSGOOD 0x01
 #define O_TRACEFORK    0x02
 #define O_TRACEVFORK   0x04
+#define O_TRACECLONE   0x08
 #define O_TRACEEXEC    0x10
 #define O_TRACEEXIT    0x40
 #define EV_FORK 1
@@ -3218,6 +3219,223 @@ static int sc_seizestop(void) {
     return 0;
 }
 
+/* Threads a tracee makes, followed (PTRACE_O_TRACECLONE): the creator's
+ * PTRACE_EVENT_CLONE, whose message is the new thread's tid; the thread's
+ * own first stop -- PTRACE_EVENT_STOP for a SEIZE'd tracer, SIGSTOP for an
+ * ATTACH'd one -- at which it holds clone's child return; under PTRACE_SYSCALL
+ * a first syscall stop that is an entry, the thread never having been in the
+ * clone; an exit of its own; and, for a thread its group's death ends, the
+ * status the kernel's do_group_exit gives it: an exit_group's code, a fatal
+ * signal's, or 0, for an exec. Each task's events are printed by its
+ * part (main, thread 1, thread 2: the order of the clone events), since the
+ * kernel interleaves them as the scheduler has it. The native tier followed
+ * no thread, and a non-child tracee ended by its group's exit was reported
+ * killed by SIGKILL. */
+#define CT_MAX 8
+static struct {
+    pid_t tid;
+    int stops, first_sys;
+    char log[600];
+} g_ct[CT_MAX];
+static pid_t g_ct_kids[CT_MAX];
+static int g_ct_nkids;
+static int g_ct_hold[2], g_ct_ready[2];
+
+static void *ct_quick(void *a) {
+    (void)a;
+    return 0;
+}
+
+static void *ct_hold(void *a) {
+    (void)a;
+    char c = 'r';
+    if (write(g_ct_ready[1], &c, 1) != 1)
+        return 0;
+    while (read(g_ct_hold[0], &c, 1) < 0 && errno == EINTR)
+        ;
+    return 0;
+}
+
+static int ct_slot(pid_t t) {
+    for (int i = 0; i < CT_MAX; i++)
+        if (g_ct[i].tid == t)
+            return i;
+    for (int i = 0; i < CT_MAX; i++)
+        if (!g_ct[i].tid) {
+            g_ct[i].tid = t;
+            return i;
+        }
+    return -1;
+}
+
+static void ct_line(int k, const char *line) {
+    size_t n = strlen(g_ct[k].log);
+    snprintf(g_ct[k].log + n, sizeof g_ct[k].log - n, "  %s\n", line);
+}
+
+static void ct_note(int k, const char *fmt, long a, long b) {
+    char line[96];
+    snprintf(line, sizeof line, fmt, a, b);
+    ct_line(k, line);
+}
+
+/* how: the end of the group -- 0 its main thread's exit_group(7), 1 a
+ * SIGTERM it takes, 2 an exec of `self` (which prints hello). */
+static void ct_leg(const char *name, int seize, int sys, int how,
+                   const char *self) {
+    printf("%s\n", name);
+    memset(g_ct, 0, sizeof g_ct);
+    g_ct_nkids = 0;
+    int go[2];
+    if (pipe(go) != 0 || pipe(g_ct_hold) != 0 || pipe(g_ct_ready) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]);
+        char c;
+        while (read(go[0], &c, 1) < 0 && errno == EINTR)
+            ;
+        pthread_t a, b;
+        if (pthread_create(&a, 0, ct_quick, 0) != 0)
+            _exit(3);
+        pthread_join(a, 0);
+        if (pthread_create(&b, 0, ct_hold, 0) != 0)
+            _exit(4);
+        /* Once thread 2 runs -- past its first stop, which a SIGKILL
+         * would otherwise overtake -- an exit_group, with it in its read. */
+        while (read(g_ct_ready[0], &c, 1) < 0 && errno == EINTR)
+            ;
+        if (how == 1)
+            raise(SIGTERM);
+        else if (how == 2)
+            execl(self, self, "hello", (char *)0);
+        _exit(7);
+    }
+    g_ss_kid = pid;
+    close(go[0]);
+    int st;
+    long opts = O_TRACECLONE | O_TRACESYSGOOD;
+    if (seize) {
+        if (ptrace(PTRACE_SEIZE, pid, 0, (void *)opts) != 0) {
+            printf("  seize failed %d\n", errno);
+            kill(pid, SIGKILL);
+            return;
+        }
+    } else {
+        if (ptrace(PTRACE_ATTACH, pid, 0, 0) != 0) {
+            printf("  attach failed %d\n", errno);
+            kill(pid, SIGKILL);
+            return;
+        }
+        waitpid(pid, &st, __WALL);
+        ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)opts);
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    }
+    if (write(go[1], "g", 1) != 1)
+        printf("  go: failed\n");
+    close(go[1]);
+    int req = sys ? PTRACE_SYSCALL : PTRACE_CONT;
+    for (;;) {
+        pid_t t = waitpid(-1, &st, __WALL);
+        if (t < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        int k = ct_slot(t);
+        if (k < 0)
+            break;
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+            ct_note(k, WIFEXITED(st) ? "exited %ld" : "killed by %ld",
+                    WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st), 0);
+            continue;
+        }
+        if (!WIFSTOPPED(st))
+            continue;
+        int sig = WSTOPSIG(st), ev = st >> 16;
+        if (sig == (SIGTRAP | 0x80)) {
+            /* A thread's first syscall stop: an entry. */
+            if (t != pid && !g_ct[k].first_sys++) {
+                struct {
+                    unsigned char op;
+                    unsigned char pad[63];
+                } info;
+                memset(&info, 0, sizeof info);
+                long n = ptrace(PT_GET_SYSCALL_INFO, t, (void *)sizeof info,
+                                &info);
+                ct_line(k, n <= 0 ? "first syscall stop: unknown"
+                           : info.op == PT_SYSCALL_INFO_ENTRY
+                               ? "first syscall stop: entry"
+                           : info.op == PT_SYSCALL_INFO_EXIT
+                               ? "first syscall stop: exit"
+                               : "first syscall stop: other");
+            }
+            ptrace(req, t, 0, 0);
+            continue;
+        }
+        if (ev == 3 /* PTRACE_EVENT_CLONE */) {
+            unsigned long msg = 0;
+            ptrace(PTRACE_GETEVENTMSG, t, 0, &msg);
+            ct_note(k, "event clone", 0, 0);
+            if (g_ct_nkids < CT_MAX)
+                g_ct_kids[g_ct_nkids++] = (pid_t)msg;
+            ptrace(req, t, 0, 0);
+            continue;
+        }
+        if (ev)
+            ct_note(k, "event %ld sig %ld", ev, sig);
+        else
+            ct_note(k, "stop %ld", sig, 0);
+        if (!ev && sig == SIGTERM) {
+            ptrace(req, t, 0, (void *)(long)sig); /* delivered: the end */
+            continue;
+        }
+        if (t != pid && g_ct[k].stops++ == 0) {
+            struct uregs r;
+            if (getregs(t, &r) == 0)
+                ct_note(k, "clone's return here: %ld", R_RET(r), 0);
+            else
+                ct_note(k, "registers: unreadable %ld", errno, 0);
+        }
+        ptrace(req, t, 0, 0);
+    }
+    /* By part: the main thread, then the threads in the order the clone
+     * events named them; a task no event named is the emulation's own. */
+    int shown[CT_MAX] = {0};
+    for (int i = 0; i < CT_MAX; i++)
+        if (g_ct[i].tid == pid) {
+            printf(" main\n%s", g_ct[i].log);
+            shown[i] = 1;
+        }
+    for (int j = 0; j < g_ct_nkids; j++) {
+        printf(" thread %d%s\n", j + 1,
+               g_ct_kids[j] > 0 && g_ct_kids[j] != pid ? "" : " (no tid)");
+        for (int i = 0; i < CT_MAX; i++)
+            if (g_ct[i].tid && g_ct[i].tid == g_ct_kids[j] && !shown[i]) {
+                printf("%s", g_ct[i].log);
+                shown[i] = 1;
+            }
+    }
+    for (int i = 0; i < CT_MAX; i++)
+        if (g_ct[i].tid && !shown[i])
+            printf(" a task no event named\n%s", g_ct[i].log);
+    close(g_ct_hold[0]);
+    close(g_ct_hold[1]);
+    close(g_ct_ready[0]);
+    close(g_ct_ready[1]);
+}
+
+static int sc_clonethr(const char *self) {
+    signal(SIGALRM, ss_alarm);
+    alarm(40);
+    ct_leg("seize, TRACECLONE, exit_group", 1, 0, 0, self);
+    ct_leg("attach, TRACECLONE, exit_group", 0, 0, 0, self);
+    ct_leg("seize, TRACECLONE, PTRACE_SYSCALL, exit_group", 1, 1, 0, self);
+    ct_leg("seize, TRACECLONE, SIGTERM", 1, 0, 1, self);
+    ct_leg("seize, TRACECLONE, exec", 1, 0, 2, self);
+    return 0;
+}
+
 /* A tracee that is one thread of a process, SEIZE'd by its tid, ended by
  * its group's death, which another thread makes: an exit_group, a fatal
  * signal it takes, an exec. The kernel's do_group_exit ends it with the
@@ -3410,6 +3628,8 @@ int main(int argc, char **argv) {
         return sc_jobctl();
     if (!strcmp(s, "seizestop"))
         return sc_seizestop();
+    if (!strcmp(s, "clonethr"))
+        return sc_clonethr(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(s, "groupexit"))
         return sc_groupexit(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(s, "threadafter"))

@@ -330,6 +330,7 @@ struct thr_start {
     unsigned long flags;
     unsigned long map, maplen;  /* the mapping made for the thread */
     int state;                  /* 0 while starting, then the tid or -errno */
+    struct cng_pt_follow pt;    /* its creator's tracer, when it follows it */
 };
 
 /* The frame rt_sigreturn takes (struct rt_sigframe): a siginfo, then the
@@ -473,17 +474,27 @@ static void *thr_start(void *arg) {
     memcpy(rec + 16, s->fp, 512);             /* v0..v31 */
     /* the terminator: zeroed by the memset */
     unsigned long tp = (flags & CNG_CLONE_SETTLS) ? r.x[3] : s->gtp;
+    /* Followed by its creator's tracer: the link first, there before the
+     * creator's event names this thread (ptrace.c); one it could not have
+     * is no event of the creator's either. */
+    struct cng_pt_follow pt = s->pt;
+    if (pt.event && !cng_pt_thread_claim(&pt))
+        s->pt.event = 0;
 
     /* `s` is not touched again: the parent may be gone with it once told.
      * Uncounted before the guest's mask comes back: the unwind a request
      * then makes does not come back here. */
     thr_report(s, (int)tid);
     __atomic_sub_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
+    /* ...and its first stop, before the guest's first instruction, on the
+     * frame it enters with. */
+    if (pt.event)
+        cng_pt_thread_child(&f->uc, &pt);
     cng_thread_enter(f, tp);
 }
 
 long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
-                      unsigned long mask, unsigned long gtp) {
+                      unsigned long mask, unsigned long gtp, int *pt_event) {
     unsigned long flags = ur->x[0];
     /* The kernel's own refusals, and the one shape there is no thread for: a
      * process sharing the address space, which is not a thread. */
@@ -518,6 +529,7 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
     s.flags = flags;
     s.map = base;
     s.maplen = len;
+    *pt_event = cng_pt_thread_follow(flags, &s.pt);
 
     /* glibc's first pthread_create installs the handlers of its own two
      * signals, SIGCANCEL and SIGSETXID (32 and 33, late_init), over whatever
@@ -559,8 +571,11 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
     if (err) {
         cng_own_drop(m, len);
         sys_munmap(m, len);
+        *pt_event = 0;
         return -err;
     }
+    /* Not followed after all where the thread could not be, or is none. */
+    *pt_event = v > 0 ? s.pt.event : 0;
     if (cng_g_debug)
         cng_dprintf(2, "[cng] thread %d (flags %lx)\n", v, flags);
     return v;

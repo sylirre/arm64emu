@@ -733,9 +733,17 @@ every other traced thread of its group (`cng_pt_group_exit`) — an
 `SIGKILL` is reported only where nobody left one; it used to be every such
 death's.
 
-The threads a tracee makes are not followed: `PTRACE_O_TRACECLONE` covers a clone that makes
-a process, so `strace -f` shows a threaded program's main thread and not the
-threads it starts.
+The threads a tracee makes are followed as its processes are: under
+`PTRACE_O_TRACECLONE` (a thread's clone is a "clone" event, its exit signal not
+being `SIGCHLD`), unless `CLONE_UNTRACED`, the creator reports
+`PTRACE_EVENT_CLONE` with the new tid, and the thread — a pthread of the
+host's (`thread.c`) — claims its link before the tid is out, then takes an
+auto-attached task's first stop before its first guest instruction:
+`PTRACE_EVENT_STOP` for a `SEIZE`d tracer, `SIGSTOP` for an `ATTACH`ed one,
+with the frame it enters the guest with as its registers (x0 0, clone's
+return in a child). It has no clone of its own to end: its first syscall stop
+is an entry. It used to go unfollowed, so `strace -f` showed a threaded
+program's main thread and not the threads it starts.
 
 `NT_ARM_SYSTEM_CALL` is the kernel's `regs->syscallno`: the number of the call
 in progress — x8's low 32 bits, as the tracer left it at the entry stop — at
