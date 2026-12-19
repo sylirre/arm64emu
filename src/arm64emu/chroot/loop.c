@@ -138,10 +138,11 @@ void force_sig_fault(CPU *c, int sig, int code, u64 addr) {
 
 /* Does the run loop have to act for this thread before any more guest code
  * runs: a signal to deliver, a tracer's kick to serve (ptrace_service_kick),
- * an execve's call-out to answer (stop_gen)? All three raise g_sig_npend and,
- * with it, the CPU's attention (sig_npend_raise), the engines' way out of
- * guest code; this is the question behind the flag, which a signal the guest
- * blocks leaves set. The SVC dispatch below asks it before running a call.
+ * an execve's call-out to answer (stop_gen), a sibling's fork to be held
+ * for (fork_gate_due)? Each raises g_sig_npend and, with it, the CPU's
+ * attention (sig_npend_raise), the engines' way out of guest code; this is
+ * the question behind the flag, which a signal the guest blocks leaves set.
+ * The SVC dispatch below asks it before running a call.
  *
  * `at` is where a frame for the signal would say the thread was: none is
  * delivered on an rt_sigreturn trampoline (sig_on_trampoline), so a signal
@@ -150,6 +151,7 @@ int emu_callout_due(CPU *c, u64 at) {
     if (!g_sig_npend) return 0;
     return g_ptrace_kick ||
            __atomic_load_n(&c->m->stop_gen, __ATOMIC_ACQUIRE) != g_tls.stop_gen ||
+           fork_gate_due(c->m) ||
            (!sig_on_trampoline(c, at) && sig_pending_deliverable(c->m));
 }
 
@@ -196,6 +198,12 @@ static _Noreturn void diag_cut(CPU *c) {
 int emu_loop(CPU *c) {
     for (;;) {
         if (UNLIKELY(c->stop)) return 0;
+        /* A sibling's fork is holding the thread group (sys_proc.c, "a fork
+         * with its siblings held"): park here, where this thread holds
+         * nothing and is inside nothing of the libc's, until the copy is
+         * made. One shared load per iteration, as below. */
+        if (UNLIKELY(__atomic_load_n(&c->m->fork_gate, __ATOMIC_ACQUIRE) & 1))
+            fork_gate_pass(c->m);
         /* Called out of guest code: an execve is dismantling this thread group,
          * or has already replaced the image this thread belongs to. One shared
          * load per iteration buys every thread a bounded response time, which
@@ -316,7 +324,8 @@ int emu_loop(CPU *c) {
                      * stays queued and the syscall proceeds -- and for the
                      * emulator's own call-outs, which need this thread at the
                      * loop boundary rather than in a wait: a tracer's kick
-                     * (ptrace_service_kick) and execve's de_thread (stop_gen).
+                     * (ptrace_service_kick), execve's de_thread (stop_gen)
+                     * and a sibling's fork (fork_gate_due).
                      *
                      * A capture that lands after this check and before the
                      * host syscall is entered is the one neither this nor the

@@ -128,6 +128,17 @@ struct Machine {
                                * leader_parked) is not in as.nthreads, so the
                                * arrival count alone cannot say it arrived */
     s32 dethread_parked;      /* siblings currently waiting at the rendezvous */
+    /* ---- a fork with its siblings held (sys_proc.c, fork_quiesce) ----
+     *
+     * `fork_gate` is odd while a guest thread forks with every other one
+     * held at a safepoint, and moves on by one at each claim and each
+     * release, so each hold has a value of its own: a thread parks for the
+     * value it found (ThrEnt.fheld) and sleeps on this word until it moves.
+     * `fork_arrive` is bumped by each thread that parks or leaves the thread
+     * registry, and is what the forking thread sleeps on. Both futex words;
+     * a fork child starts with neither. */
+    u32 fork_gate;
+    u32 fork_arrive;
     /* ---- job control while traced (signal.c, "group stop") ----
      *
      * The kernel's signal_struct group-stop state, which the host cannot keep
@@ -727,6 +738,23 @@ int  guest_stop_pending(struct Machine *m);
  * to do is interrupt a blocked host syscall so the thread reaches the run-loop
  * safepoint, which is precisely what that signal already exists for. */
 #define DETHREAD_MAGIC 0x44544852   /* "DTHR" */
+/* A guest fork holds the rest of its thread group first (sys_proc.c, "a fork
+ * with its siblings held"): fork_quiesce before the host fork (0, or -EINTR
+ * when the fork is not to be made: an execve is dismantling the group, or a
+ * fatal signal is pending), fork_unquiesce in the parent once it is made,
+ * fork_gate_child in the child. Every other guest thread parks for it in
+ * fork_gate_pass: at the run loop's boundary, and in each of the emulator's
+ * own waits, which call it as they wake. fork_gate_due: is a sibling's fork
+ * waiting for this thread? */
+int  fork_quiesce(struct Machine *m);
+void fork_unquiesce(struct Machine *m);
+void fork_gate_child(struct Machine *m);
+void fork_gate_pass(struct Machine *m);
+int  fork_gate_due(struct Machine *m);
+/* ...and the value its kick carries, on the same reserved signal: like the
+ * de_thread call-out it only gets the thread out of guest code and out of a
+ * blocked host syscall, which the dispatcher restarts unseen. */
+#define FORKGATE_MAGIC 0x464b4754   /* "FKGT" */
 
 /* signal.c */
 /* Host-caught signals queued on this thread (per-thread ring; see signal.c). */
@@ -2113,9 +2141,11 @@ void robust_list_exit_self(CPU *c);
 void robust_list_exit_group(CPU *c);
 /* The guest thread registry (sys_proc.c): every live guest thread of this
  * process by tid, with its personality. thr_reg_pers answers 0 for a tid it
- * does not hold. A fork child starts over with its one thread. */
+ * does not hold. A fork child starts over with its one thread. A thread on
+ * its way out leaves it with thr_reg_leave, which keeps it in sight of a
+ * sibling's fork until the host has no such task any more. */
 void thr_reg_add(s32 tid, u32 pers);
-void thr_reg_del(s32 tid);
+void thr_reg_leave(s32 tid);
 void thr_reg_set_pers(s32 tid, u32 pers);
 int  thr_reg_pers(s32 tid, u32 *pers);
 void thr_fork_child(void);

@@ -124,6 +124,10 @@ static void leader_park(CPU *c) {
     g_tls.sc_ret_eintr = 0;   /* exit(2) is not a syscall to be restarted */
     while (__atomic_load_n(&m->leader_parked, __ATOMIC_ACQUIRE)) {
         if (guest_stop_pending(m)) { guest_stop_point(c); continue; }
+        /* A sibling's fork holds the group here too: with every signal
+         * blocked there is no kicking this thread, so the fork wakes it on
+         * the word below instead (fork_quiesce). */
+        fork_gate_pass(m);
         /* Sleep on the very counter guest_stop_pending reads. FUTEX_WAIT
          * rechecks the value itself, so a bump landing between the test above
          * and this call returns EAGAIN instead of sleeping through it: no
@@ -379,10 +383,24 @@ SYSDEF(set_tid_address) {
  * threads execve's de_thread calls out. A thread enters at its start
  * (thread_entry; chroot_main() for the first) and leaves at its exit -- a main
  * thread parked after its own exit(2) stays, as the kernel's zombie leader
- * stays a task -- and a fork child keeps only itself. */
+ * stays a task -- and a fork child keeps only itself. `fheld` is the hold of
+ * a sibling's fork the thread is parked for (fork_gate_pass), 0 for none.
+ *
+ * A thread that has left on its way out is still a host thread for a while:
+ * it runs the rest of thread_entry and then its libc's own thread exit (TLS
+ * destructors, free, the libc's list of threads), every bit as able to be
+ * caught inside the libc by a sibling's fork as a running one. So it moves
+ * from the registry to `thr_gone`, which such a fork waits on until the host
+ * has no such task (fork_quiesce), and which is pruned of the ones it no
+ * longer has whenever it is looked at. */
 static pthread_mutex_t thr_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct ThrEnt { s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart; } *thr_tab;
+static struct ThrEnt {
+    s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart; u32 fheld;
+} *thr_tab;
 static int thr_n, thr_cap;
+#define THR_GONE_MAX 64
+static s32 thr_gone[THR_GONE_MAX];
+static int thr_gone_n;
 
 void thr_locks_take(void)   { pthread_mutex_lock(&thr_lock); }
 void thr_locks_drop(void)   { pthread_mutex_unlock(&thr_lock); }
@@ -400,6 +418,7 @@ static struct ThrEnt *thr_ent(s32 tid) {
     }
     struct ThrEnt *e = &thr_tab[thr_n++];
     e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->jcpart = 0;
+    e->fheld = 0;
     return e;
 }
 
@@ -411,11 +430,43 @@ void thr_reg_add(s32 tid, u32 pers) {
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
 }
 
-void thr_reg_del(s32 tid) {
+/* thr_gone, less the threads the host no longer has -- or has again under
+ * the same tid as a guest thread the registry holds, which a new thread can
+ * only be once the old one is gone. Caller holds thr_lock. Returns how many
+ * are left that are not the calling thread: one on its own way out (a
+ * broker spawned from its exit path) is no thread it can wait for. */
+static int thr_gone_prune(void) {
+    pid_t pid = getpid();
+    s32 self = g_tls.tid;
+    int n = 0;
+    for (int i = 0; i < thr_gone_n;) {
+        s32 t = thr_gone[i];
+        int alive = !(syscall(SYS_tgkill, pid, (pid_t)t, 0) != 0 && errno == ESRCH);
+        for (int j = 0; alive && j < thr_n; j++)
+            if (thr_tab[j].tid == t) alive = 0;
+        if (!alive) { thr_gone[i] = thr_gone[--thr_gone_n]; continue; }
+        if (t != self) n++;
+        i++;
+    }
+    return n;
+}
+
+/* A thread on its way out (thread_entry): out of the registry and into
+ * thr_gone, in one step under the lock a fork's look at both takes, and the
+ * fork told to look again. Past the 64 the list holds -- threads that have
+ * all left and are all still running a libc's exit at once -- a thread goes
+ * unwatched, which is what every thread was before. */
+void thr_reg_leave(s32 tid) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
     for (int i = 0; i < thr_n; i++)
         if (thr_tab[i].tid == tid) { thr_tab[i] = thr_tab[--thr_n]; break; }
+    if (thr_gone_n == THR_GONE_MAX) thr_gone_prune();
+    if (thr_gone_n < THR_GONE_MAX) thr_gone[thr_gone_n++] = tid;
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    g_tls.fork_left = 1;
+    __atomic_add_fetch(&g_machine.fork_arrive, 1, __ATOMIC_ACQ_REL);
+    syscall(SYS_futex, &g_machine.fork_arrive, FUTEX_WAKE_PRIVATE, INT_MAX,
+            NULL, NULL, 0);
 }
 
 void thr_reg_set_pers(s32 tid, u32 pers) {
@@ -606,6 +657,7 @@ void robust_list_exit_group(CPU *c) {
 void thr_fork_child(void) {
     pthread_mutex_init(&thr_lock, NULL);
     thr_n = 0;
+    thr_gone_n = 0;   /* the parent's leavers are no threads of ours */
     thr_reg_add(g_tls.tid, g_tls.personality);
     if (g_tls.robust_head) robust_tab_set(g_tls.tid, g_tls.robust_head);
 }
@@ -928,7 +980,7 @@ static void *thread_entry(void *arg) {
     robust_list_exit_self(c);   /* its robust futexes, before the tid clear */
     as_thread_exit(&m->as);
     proctab_sigblk_thread_exit(g_tls.tid);
-    thr_reg_del(g_tls.tid);
+    thr_reg_leave(g_tls.tid);   /* ...watched by a fork until it is gone */
     sig_jc_left();              /* a group stop it had yet to take part in */
     if (g_tls.clear_child_tid) futex_wake_addr(c, g_tls.clear_child_tid);
     /* Last thread of a group whose main thread has already parked: nobody else
@@ -1087,6 +1139,7 @@ void vfork_fork_child(void) {
 static void vfork_parent_wait(CPU *c, struct VforkBox *b, pid_t child) {
     struct Machine *m = c->m;
     for (;;) {
+        fork_gate_pass(m);   /* a sibling's fork: held here, then on waiting */
         u32 st = __atomic_load_n(&b->state, __ATOMIC_ACQUIRE);
         if (st == VF_DATA) {
             u32 len = b->len > VF_DATA_MAX ? VF_DATA_MAX : b->len;
@@ -2177,11 +2230,24 @@ SYSDEF(clone) {
     void *pt_slot = pt_ev ? ptrace_fork_reserve(pt_tracer, pt_tracer_tid,
                                                 pt_options, pt_seize) : NULL;
 
-    emu_fork_check("the guest fork/clone syscall");
-    u64 held = sig_hold_all();        /* until sig_fork_child, in the child */
-    pid_t pid = fork();
-    int e = errno;
-    if (pid != 0) sig_release(held);
+    /* The rest of the thread group held where none of it is inside the libc
+     * (fork_quiesce, "a fork with its siblings held"), the emulator's own
+     * locks taken by the atfork triple, then the copy -- and the siblings
+     * let go the moment the parent has it. A fork that is not to be made
+     * (an execve dismantling the group, a fatal signal) goes the way of a
+     * failed one, with an EINTR the dispatcher restarts. */
+    pid_t pid = -1;
+    int e = -fork_quiesce(m);
+    if (e == 0) {
+        emu_fork_check("the guest fork/clone syscall");
+        u64 held = sig_hold_all();    /* until sig_fork_child, in the child */
+        pid = fork();
+        e = errno;
+        if (pid != 0) {
+            fork_unquiesce(m);
+            sig_release(held);
+        }
+    }
     if (pid < 0) {
         ptrace_fork_publish(pt_slot, -1);
         if (box) munmap(box, VF_BOX_SIZE);
@@ -2201,6 +2267,7 @@ SYSDEF(clone) {
         if (__atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED)) seccomp_publish(m);
         g_fork_parent_tid = (s32)g_tls.tid;   /* the parent's forking thread */
         g_tls.tid = getpid();             /* new process: tid == pid */
+        fork_gate_child(m);               /* the parent's hold is not ours */
         /* Only our own thread came across, so anything else the host lists in
          * our thread group is not a guest thread. Re-sampled rather than
          * inherited because an interposer gives the child a thread of its own,
@@ -3141,6 +3208,275 @@ int guest_stop_pending(struct Machine *m) {
     return __atomic_load_n(&m->stop_gen, __ATOMIC_ACQUIRE) != g_tls.stop_gen;
 }
 
+/* ---- a fork with its siblings held ------------------------------------------
+ *
+ * fork(2) copies the calling thread alone, and with it whatever a sibling
+ * held at that instant. The emulator's own locks are settled by the atfork
+ * triple (main.c, "fork safety"), but a libc has locks of its own the triple
+ * cannot reach, and one of them is not fork-safe at all: Android 8's Bionic
+ * passes every contended pthread_mutex_lock through should_trace()
+ * (bionic_systrace.cpp), which takes a static lock, g_lock, to ask whether
+ * the contention is to be traced -- and nothing resets it at fork. The
+ * prepare handler takes every emulator lock while the siblings still run, so
+ * they contend exactly then, and a fork that lands while one of them is
+ * inside should_trace() hands the child a lock nobody will ever release: the
+ * child's first contended mutex waits forever. A Go build under --jit on a
+ * Galaxy S7 hung so, in a compile child stopped in translate() -> as_lock ->
+ * should_trace(), with no thread of its own holding g_lock.
+ *
+ * So a guest's fork holds the rest of its thread group first, each thread
+ * where it is inside nothing of the libc's and holds nothing of ours: the
+ * run loop's boundary, or one of the emulator's own waits, which parks in
+ * place (fork_gate_pass). The forking thread claims the gate (an odd
+ * m->fork_gate), kicks every other guest thread (FORKGATE_MAGIC on the
+ * reserved signal: out of guest code, and out of a blocking host syscall,
+ * which the dispatcher restarts unseen with what is left of its timeout, as
+ * it does every interruption of its own -- syscall.c) and waits until each
+ * is parked for this claim or gone from the host. Only then are the locks
+ * taken and the host fork made, and the parent lets the siblings go the
+ * moment it returns. A kernel's fork does not stop the other threads, but
+ * nothing a guest can see tells the two apart: a sibling held for the copy
+ * looks like one that was not scheduled during it -- and dup_mmap holds the
+ * mm's lock for writing, so a kernel's siblings mostly wait on their next
+ * page fault anyway.
+ *
+ * A process of one thread -- nearly every fork -- has nothing to hold and
+ * pays one uncontended lock. A thread on its way out (thr_reg_leave) is
+ * waited for until the host has no such task, since a libc's thread exit is
+ * libc code as much as anything else. A main thread parked after its own
+ * exit(2) (leader_park) sleeps with every signal blocked, and is woken
+ * rather than kicked. A sibling that cannot be brought to hold is waited for
+ * FG_GIVEUP_MS, and the fork then goes ahead without it, as every fork did
+ * before, saying so once.
+ *
+ * An execve's de_thread and a fork exclude each other: each claims its own
+ * word and then looks at the other's, with a full barrier in between, so at
+ * least one of the two sees the other. A fork that sees de_thread is not made
+ * -- its thread is one de_thread is about to kill -- and an execve that sees a
+ * fork parks for it before it calls anyone out (dethread_begin). Two forks
+ * take turns: the second parks for the first and claims the gate after it. */
+#define FG_KICK_MAX_MS  16      /* re-kick backoff: 1, 2, 4, ... ms, then this */
+#define FG_GIVEUP_MS    2000    /* then fork without the stragglers */
+
+/* Wait up to `ms` for this process's futex word `w` to move off `val`. As
+ * vf_wait, but private, which is how every word here is woken: a shared
+ * wait is never woken by a private wake. */
+static void fg_wait(u32 *w, u32 val, int ms) {
+#if defined(SYS_futex_time64) && __SIZEOF_LONG__ == 4
+    struct { s64 tv_sec, tv_nsec; } ts = { ms / 1000, (s64)(ms % 1000) * 1000000 };
+    if (syscall(SYS_futex_time64, w, FUTEX_WAIT_PRIVATE, val, &ts, NULL, 0) < 0 &&
+        errno == ENOSYS) {
+        struct { s32 tv_sec, tv_nsec; } t32 = { ms / 1000, (ms % 1000) * 1000000 };
+        syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, val, &t32, NULL, 0);
+    }
+#else
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, val, &ts, NULL, 0);
+#endif
+}
+
+static u64 fg_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000ULL + (u64)ts.tv_nsec / 1000000ULL;
+}
+
+/* Interrupt one thread for the gate: dethread_kick's signal with the gate's
+ * own value, which arms no kick timer (signal.c). */
+static void fork_gate_kick(s32 tid) {
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    si.si_signo = PTRACE_KICKSIG;
+    si.si_code = SI_QUEUE;
+    si.si_pid = getpid();
+    si.si_uid = (uid_t)getuid();
+    si.si_value.sival_int = FORKGATE_MAGIC;
+    syscall(SYS_rt_tgsigqueueinfo, (pid_t)getpid(), (pid_t)tid,
+            PTRACE_KICKSIG, &si);
+}
+
+/* This thread's registry entry says which hold it is parked for. */
+static void thr_reg_fheld(s32 tid, u32 g) {
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n; i++)
+        if (thr_tab[i].tid == tid) { thr_tab[i].fheld = g; break; }
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+}
+
+/* How many of this process's guest threads, `self` aside, are not parked for
+ * hold `g` -- the registry's, plus the ones on their way out the host still
+ * has -- kicking each of the registry's when `kick` says to. A main thread
+ * parked after its own exit(2) is not kicked: it blocks every signal, and a
+ * queued kick would wait there for as long as it stays parked. */
+static int fork_unheld(s32 self, u32 g, int kick) {
+    s32 leader = __atomic_load_n(&g_machine.leader_parked, __ATOMIC_ACQUIRE)
+                     ? (s32)getpid() : 0;
+    int n = 0;
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n; i++) {
+        if (thr_tab[i].tid == self || thr_tab[i].fheld == g) continue;
+        n++;
+        if (kick && thr_tab[i].tid != leader) fork_gate_kick(thr_tab[i].tid);
+    }
+    n += thr_gone_prune();
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    return n;
+}
+
+/* Say, once, which threads a fork went ahead without. */
+static void fork_gate_notice(s32 self, u32 g) {
+    static int said;
+    if (!emu_notice_on() || __atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+    char buf[256];
+    int n = snprintf(buf, sizeof buf, "arm64emu: fork: guest thread");
+    int named = 0;
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n && n < (int)sizeof buf - 16; i++)
+        if (thr_tab[i].tid != self && thr_tab[i].fheld != g)
+            n += snprintf(buf + n, sizeof buf - (size_t)n, "%s %d",
+                          named++ ? "," : "", (int)thr_tab[i].tid);
+    for (int i = 0; i < thr_gone_n && n < (int)sizeof buf - 16; i++)
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "%s %d (exiting)",
+                      named++ ? "," : "", (int)thr_gone[i]);
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    emu_noticef("%s did not stop within %d ms; forking without it\n", buf,
+                FG_GIVEUP_MS);
+}
+
+/* ARM64EMU_FORK_DELAY: how long a fork keeps its siblings held before it is
+ * made, for the suite to see that they are. */
+static int fork_delay_ms(void) {
+    static int ms = -1;
+    int v = __atomic_load_n(&ms, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *d = getenv("ARM64EMU_FORK_DELAY");
+        v = d ? atoi(d) : 0;
+        v = v < 0 ? 0 : v > 10000 ? 10000 : v;
+        __atomic_store_n(&ms, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+static void fork_gate_open(struct Machine *m) {
+    g_tls.fork_owned = 0;
+    __atomic_add_fetch(&m->fork_gate, 1, __ATOMIC_ACQ_REL);   /* odd -> even */
+    syscall(SYS_futex, &m->fork_gate, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+
+int fork_gate_due(struct Machine *m) {
+    return (__atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE) & 1) &&
+           !g_tls.fork_owned && !g_tls.fork_left;
+}
+
+void fork_gate_pass(struct Machine *m) {
+    u32 g = __atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE);
+    if (LIKELY(!(g & 1)) || g_tls.fork_owned || g_tls.fork_left) return;
+    if (UNLIKELY(g_emu_lk_held || g_emu_as_depth || g_fdwin_depth)) {
+        /* Every caller is where nothing is held: one that is not would hold
+         * the fork's prepare handler up for good. Left unparked, it is the
+         * straggler the fork goes on without. */
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            emu_noticef("arm64emu: internal error: thread %d, held for a "
+                        "sibling's fork, holds an emulator lock or fd window; "
+                        "not holding it\n", (int)g_tls.tid);
+        return;
+    }
+    thr_reg_fheld(g_tls.tid, g);
+    __atomic_add_fetch(&m->fork_arrive, 1, __ATOMIC_ACQ_REL);
+    syscall(SYS_futex, &m->fork_arrive, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    /* Untimed: the release wakes every sleeper here, and a signal caught
+     * meanwhile only ends one sleep -- it is delivered once this is over. */
+    while (__atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE) == g)
+        syscall(SYS_futex, &m->fork_gate, FUTEX_WAIT_PRIVATE, (int)g, NULL, NULL, 0);
+    thr_reg_fheld(g_tls.tid, 0);
+}
+
+int fork_quiesce(struct Machine *m) {
+    if (g_tls.fork_owned) { g_tls.fork_owned++; return 0; }   /* held already */
+    s32 self = g_tls.tid;
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    int alone = (thr_n == 0 || (thr_n == 1 && thr_tab[0].tid == self)) &&
+                thr_gone_prune() == 0;
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    if (alone) return 0;
+
+    u32 g;
+    for (;;) {
+        if (dethread_callout(m)) goto dethread;
+        u32 v = __atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE);
+        if (!(v & 1) &&
+            __atomic_compare_exchange_n(&m->fork_gate, &v, v + 1, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+            g = v + 1;
+            break;
+        }
+        fork_gate_pass(m);   /* a sibling's fork first: held for it */
+        /* ...or, by one that does not park (on its way out, or with a lock
+         * of ours, which the notice has named), waited out rather than spun. */
+        if (__atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE) == v && (v & 1))
+            fg_wait(&m->fork_gate, v, 1);
+    }
+    g_tls.fork_owned = 1;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against dethread_begin's */
+    if (dethread_callout(m)) { fork_gate_open(m); goto dethread; }
+
+    u64 t0 = fg_now_ms(), next = 0, iv = 1;
+    for (;;) {
+        u32 seen = __atomic_load_n(&m->fork_arrive, __ATOMIC_ACQUIRE);
+        u64 now = fg_now_ms() - t0;
+        int kick = now >= next;
+        if (kick) {
+            next = now + iv;
+            if (iv < FG_KICK_MAX_MS) iv <<= 1;
+            /* ...and a parked main thread, on the word it sleeps on. */
+            syscall(SYS_futex, &m->stop_gen, FUTEX_WAKE_PRIVATE, INT_MAX,
+                    NULL, NULL, 0);
+        }
+        if (!fork_unheld(self, g, kick)) break;
+        /* A fatal signal takes the fork with it, as the kernel's
+         * ERESTARTNOINTR does: the delivery comes first, and the call is
+         * restarted only if the process is still there after it. */
+        if (g_sig_npend && sig_pending_fatal(m)) {
+            fork_gate_open(m);
+            g_sig_selfintr = 1;
+            return -EINTR;
+        }
+        if (now >= FG_GIVEUP_MS) { fork_gate_notice(self, g); break; }
+        fg_wait(&m->fork_arrive, seen, 1);
+    }
+    int d = fork_delay_ms();
+    if (d) {
+        struct timespec ts = { d / 1000, (long)(d % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) ;
+    }
+    return 0;
+
+dethread:
+    /* Another thread's execve is dismantling the group and this thread is
+     * one it kills: not the fork, then, but the safepoint, as soon as the
+     * call-out that sends it there is published. The EINTR is restarted if
+     * the thread somehow outlives it. */
+    while (dethread_callout(m) && !guest_stop_pending(m))
+        fg_wait(&m->stop_gen, g_tls.stop_gen, 1);
+    g_sig_selfintr = 1;
+    return -EINTR;
+}
+
+void fork_unquiesce(struct Machine *m) {
+    if (!g_tls.fork_owned || --g_tls.fork_owned) return;
+    fork_gate_open(m);
+}
+
+/* A fork child is a process of one thread, which holds no gate and is held
+ * by none. */
+void fork_gate_child(struct Machine *m) {
+    m->fork_gate = 0;
+    m->fork_arrive = 0;
+    g_tls.fork_owned = 0;
+    g_tls.fork_left = 0;
+}
+
 
 /* Bring the thread group down to this thread plus the main thread, so the
  * address space can be replaced under nobody. Returns 0 with *carrier_is_me
@@ -3182,6 +3518,13 @@ static int dethread_begin(CPU *c, const char *gpath, int *carrier_is_me) {
         return -EINTR;   /* another thread is already exec'ing: we are one of
                           * the threads it is about to kill, and find that out
                           * at the safepoint the moment this syscall returns */
+    /* A sibling's fork that claimed its gate before it could see this claim
+     * goes on with the fork, and is holding the group -- this thread among it
+     * -- for the copy (fork_quiesce): held here, before anyone is called out,
+     * and on with the execve once the copy is made. A fork that sees this
+     * claim is not made. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    fork_gate_pass(m);
 
     __atomic_store_n(&m->dethread_carrier, leader, __ATOMIC_RELAXED);
     __atomic_store_n(&m->dethread_carrier_here, 0, __ATOMIC_RELAXED);
@@ -4037,6 +4380,9 @@ SYSDEF(wait4) {
                      * waiting and get there, or the thread that is dismantling
                      * this group waits on us until it gives up. */
                     if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;
+                    /* A sibling's fork holding the group: held here, and
+                     * on waiting after it (fork_gate_pass). */
+                    fork_gate_pass(c->m);
                     continue;   /* wake kick / undeliverable: re-evaluate mode */
                 }
                 return host_err();
@@ -4146,6 +4492,7 @@ SYSDEF(wait4) {
         if (g_sig_npend && sig_pending_deliverable(c->m))
             return (u64)(s64)-EINTR;         /* guest signal: let it deliver */
         if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;   /* safepoint */
+        fork_gate_pass(c->m);                /* a sibling's fork: held here */
     }
 }
 
@@ -4285,6 +4632,7 @@ SYSDEF(waitid) {
                         return (u64)(s64)-EINTR;   /* guest signal: deliver */
                     if (guest_stop_pending(c->m))
                         return (u64)(s64)-EINTR;   /* safepoint: see wait4 */
+                    fork_gate_pass(c->m);          /* ...and a fork: see wait4 */
                     continue;   /* wake kick / undeliverable: re-evaluate mode */
                 }
                 return host_err();
@@ -4407,6 +4755,7 @@ SYSDEF(waitid) {
         if (g_sig_npend && sig_pending_deliverable(c->m))
             return (u64)(s64)-EINTR;
         if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;   /* safepoint */
+        fork_gate_pass(c->m);                /* a sibling's fork: held here */
     }
 }
 

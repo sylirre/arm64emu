@@ -291,7 +291,13 @@ static void help(void) {
                         "condition under which a dead tracer's notice and the "
                         "release of the child it traced must keep the "
                         "kernel's order."},
-        {"ARM64EMU_SICODE_FORCE_KNOWN", "Send the emulator's own signals between "
+        {"ARM64EMU_FORK_DELAY=MS", "Keep a guest fork's sibling threads held "
+                        "MS milliseconds before the host fork is made (a "
+                        "fork holds every other thread of its process where "
+                        "none is inside the libc, so the child inherits no "
+                        "lock one of them held) -- long enough to see that "
+                        "they are."},
+        {"ARM64EMU_SICODE_FORCE_KNOWN","Send the emulator's own signals between "
                         "processes with si_codes of a layout the kernel knows "
                         "only (the tier a host that cannot carry a private "
                         "si_code, qemu-user, is served by): a queued siginfo "
@@ -615,7 +621,14 @@ static void add_bind(struct Machine *m, const char *spec, const char *host,
  *
  * This used to be five separate registrations, one per module, which encoded the
  * same hierarchy in the *reverse* order of five adjacent calls — sorting them
- * was enough to deadlock every fork. tests/fixtures/forklock.c is the guard. */
+ * was enough to deadlock every fork. tests/fixtures/forklock.c is the guard.
+ *
+ * The libc's own locks are out of this triple's reach, so a guest's fork has
+ * held every other guest thread before it gets here, each where it is inside
+ * nothing of the libc's (sys_proc.c, "a fork with its siblings held"): taking
+ * the locks below while siblings ran made them contend exactly now, and
+ * Android 8's Bionic takes a lock of its own on every contended mutex that
+ * no fork ever resets. */
 static void emu_atfork_prepare(void) {
     sig_helpers_park();      /* the emulator's own threads asleep (signal.c),
                               * before any lock one of them may still want */

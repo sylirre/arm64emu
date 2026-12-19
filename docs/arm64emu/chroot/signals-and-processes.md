@@ -1358,6 +1358,69 @@ mask describes the state already vetted and must not move.
 One cost worth keeping in mind: a fork pays eight uncontended lock round-trips,
 small but not free on fork-heavy guests.
 
+#### The libc's locks: a fork holds its siblings first
+
+The triple settles the emulator's locks, but the host libc has locks of its
+own that no handler of ours can reach, and one of them is not fork-safe at all.
+Android 8's Bionic passes every *contended* `pthread_mutex_lock` through
+`should_trace()` (`bionic_systrace.cpp`), which takes a static lock, `g_lock`,
+to ask whether the contention is to be traced — and nothing resets that lock
+at fork. `prepare` takes every emulator lock while the siblings still run, so
+they contend exactly then, and a fork made while one of them is inside
+`should_trace()` hands the child a lock nobody will ever release: the child's
+first contended mutex waits forever. A Go build under `--jit` on a Galaxy S7
+hung in a `compile` child stopped in `translate()` → `as_lock` →
+`should_trace()`, with no thread of its own holding `g_lock`.
+
+So a guest's fork — and the IPC broker's spawn, the other fork a guest thread
+makes — holds the rest of its thread group first, each thread where it is
+inside nothing of the libc's and holds nothing of ours (`sys_proc.c`, "a fork
+with its siblings held"):
+
+* **The gate.** The forking thread claims `m->fork_gate` (odd while held, a new
+  value for each claim), kicks every other guest thread with the reserved signal
+  (`FORKGATE_MAGIC`), and waits until each is parked for this claim. Then the
+  locks are taken and the host fork made, and the parent lets the siblings go
+  as soon as it returns.
+* **Where a thread parks.** At the run loop's boundary, which the kick's
+  attention brings a thread in guest code to, and a thread blocked in a host
+  syscall too: the kick interrupts the call, and the dispatcher restarts it
+  unseen afterwards with what is left of its timeout — the machinery a ptrace
+  attach's kick already relies on ("restarting a syscall the guest must not see
+  interrupted", `syscall.c`). The emulator's own waits — a ptrace stop, a group
+  stop, `wait4`/`waitid`, `sigsuspend`, `sigtimedwait`, the IPC broker's answer,
+  a vfork parent's wait, a main thread parked after its `exit(2)` — park where
+  they are and go back to waiting. The kick arms no kick timer: the forking
+  thread kicks again (1, 2, 4, … 16 ms) a thread that has not parked, and one
+  held in a wait goes back to that wait, where a timer would wake it every
+  millisecond.
+* **Threads on their way out.** A thread that has left the registry still runs
+  a libc's thread exit (TLS destructors, `free`, the libc's own thread list),
+  so it moves to a list of leavers that a fork waits on until the host has no
+  such task (`thr_reg_leave`).
+* **Mutual exclusion.** Two forks take turns. An execve's de_thread and a fork
+  each claim their own word and then look at the other's, with a full barrier
+  in between. A fork that sees de_thread is not made, since its thread is about
+  to be killed; an execve that sees a fork parks for it before calling anyone out.
+
+A kernel's fork does not stop the other threads, but nothing a guest can see
+tells the two apart: a sibling held for the copy looks like one that was not
+scheduled during it — and `dup_mmap` holds the mm's lock for writing, so a
+kernel's siblings mostly wait on their next page fault anyway. A process of one
+thread, nearly every fork, has nothing to hold and pays one uncontended lock. A
+sibling that cannot be brought to hold is waited for 2 s; the fork then goes
+ahead without it, as every fork did before, and says so once.
+
+`tests/arm64emu/chroot/fixtures/forkhold.c` is the guard. Its `held` rows keep
+the hold up for 300 ms (`ARM64EMU_FORK_DELAY`) and check that a running sibling
+made no progress meanwhile. Its default rows have a thread fork 60 times while
+others wait in each of those places, and check that none of them notices: no
+`EINTR`, no early return, no timeout started over. They also check that
+threads coming and going hang no fork, and that an execve racing the forks is
+still made. With the hold taken out, the `held` row fails. With one wait left
+unparked, every fork stalls 2 s and the run hits its alarm; a single stall
+fails the row too, through the notice the fork prints.
+
 #### A child inherits no descriptor of the emulator's own
 
 Guest fd == host fd, so every descriptor the emulator opens for itself on a

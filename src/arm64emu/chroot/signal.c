@@ -550,16 +550,18 @@ static int sigq_push_local(const PendSig *p) {
 }
 
 /* The flag is the lever the emulator's own call-outs pull as well -- a
- * tracer's kick (g_ptrace_kick), execve's de_thread (stop_gen) -- and an
- * empty queue says nothing about those: one that came after the run loop
- * served kicks and before the delivery lowered the flag was left with the
- * flag down, so the check at the next SVC did not see it, and a tracee went
- * back into its pause() with a PTRACE_INTERRUPT unserved -- its tracer
- * waiting for a stop that never came (a quarter of the runs of
- * tests/ptrace/execstopped.c under qemu-user, whose signals arrive late). */
+ * tracer's kick (g_ptrace_kick), execve's de_thread (stop_gen), a sibling's
+ * fork holding the group (fork_gate_due) -- and an empty queue says nothing
+ * about those: one that came after the run loop served kicks and before the
+ * delivery lowered the flag was left with the flag down, so the check at the
+ * next SVC did not see it, and a tracee went back into its pause() with a
+ * PTRACE_INTERRUPT unserved -- its tracer waiting for a stop that never came
+ * (a quarter of the runs of tests/ptrace/execstopped.c under qemu-user, whose
+ * signals arrive late). */
 static int sig_callout_waiting(void) {
     return g_ptrace_kick ||
-           __atomic_load_n(&g_machine.stop_gen, __ATOMIC_ACQUIRE) != g_tls.stop_gen;
+           __atomic_load_n(&g_machine.stop_gen, __ATOMIC_ACQUIRE) != g_tls.stop_gen ||
+           fork_gate_due(&g_machine);
 }
 
 /* Lower g_sig_npend for a queue the consumer has just seen empty -- but
@@ -1817,6 +1819,7 @@ void sig_jc_park(CPU *c) {
             return;
         }
         if (guest_stop_pending(m)) return;
+        fork_gate_pass(m);   /* a sibling's fork: held here, still stopped */
     }
     /* Running again: a SIGCONT's notice may be ours to send. */
     if (__atomic_load_n(&m->jc_rp_notify, __ATOMIC_ACQUIRE)) sig_npend_raise();
@@ -1876,8 +1879,10 @@ void sig_jc_untraced(struct Machine *m) {
 int sig_jc_handover_wait(void) {
     struct Machine *m = &g_machine;
     if (!__atomic_load_n(&m->jc_handover, __ATOMIC_ACQUIRE)) return 0;
-    while (__atomic_load_n(&m->jc_handover, __ATOMIC_ACQUIRE))
+    while (__atomic_load_n(&m->jc_handover, __ATOMIC_ACQUIRE)) {
+        fork_gate_pass(m);   /* a sibling's fork: held here meanwhile */
         syscall(SYS_futex, &m->jc_handover, FUTEX_WAIT_PRIVATE, 1, NULL, NULL, 0);
+    }
     return 1;
 }
 
@@ -2722,6 +2727,19 @@ static void sig_kick_net(int sig, siginfo_t *si, void *uctx) {
         if (g_sig_in_syscall) sig_kick_timer_arm();
         return;
     }
+    if (si->si_code == SI_QUEUE && si->si_value.sival_int == FORKGATE_MAGIC) {
+        /* A sibling's fork holding the thread group (sys_proc.c,
+         * fork_quiesce): out of guest code to the run loop's boundary, and
+         * out of a blocked host syscall, restarted unseen once the copy is
+         * made. No kick timer: the forking thread kicks again a thread that
+         * has not parked, and one held in an emulator wait goes back to
+         * that wait afterwards, where the timer would wake it every
+         * millisecond until it came out. */
+        sig_selfintr();
+        sig_npend_raise();
+        jit_signal_interrupt();
+        return;
+    }
     if (si->si_code == SI_QUEUE && si->si_value.sival_int == DETHREAD_MAGIC) {
         /* execve's de_thread call-out. Nothing else to record: the run loop's
          * stop_gen check already knows what to do, and the EINTR this inflicts
@@ -3019,7 +3037,8 @@ static int rq_queue(const PendSig *p, int hs, int how, u32 *tok_out) {
                  >> RQ_IDX_BITS) & 0xfffffu;
         tok = (nonce << RQ_IDX_BITS) | idx;
     } while (!nonce || tok == PT_KICK_MAGIC || tok == PT_WAKE_MAGIC ||
-             tok == DETHREAD_MAGIC || tok == PT_STOPWAKE_MAGIC ||
+             tok == DETHREAD_MAGIC || tok == FORKGATE_MAGIC ||
+             tok == PT_STOPWAKE_MAGIC ||
              tok == PT_FOREIGN_MAGIC || tok == PT_PEEKSTOP_MAGIC ||
              tok >> 16 == SIG_JC_TAG ||   /* a job-control descriptor's shape */
              tok >> 24 == SIG_CARRY_TAG);   /* ...or a carrier token's */
@@ -5027,6 +5046,10 @@ s64 sig_timedwait(CPU *c, u64 set, u64 info_va, s64 timeout_ns) {
          * timeout (syscall_wait_begin_ns). Waited through, the attach stop
          * never came. */
         if (g_ptrace_kick) return -EINTR;
+        /* ...and a sibling's fork holding the group (sys_proc.c,
+         * fork_quiesce): held here, and on waiting after it, what the hold
+         * took off the deadline included. */
+        fork_gate_pass(m);
         /* What is left of the timeout. */
         s64 left = timeout_ns;
         if (timeout_ns > 0) {

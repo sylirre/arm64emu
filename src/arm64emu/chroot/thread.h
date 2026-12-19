@@ -58,6 +58,12 @@ typedef struct {
      * thread belongs to, and a stale one means an execve replaced it. */
     u32 stop_gen;
     u32 image_gen;
+    /* The fork gate (machine.h, fork_gate): how many times this thread holds
+     * it -- a fork it makes, and one made inside that fork's preparation --
+     * and whether it has left the thread registry on its way out, after
+     * which it parks for nobody's fork: the forking thread waits for it to
+     * be gone instead (sys_proc.c, thr_reg_leave). */
+    u8  fork_owned, fork_left;
     /* The group stop (Machine.jc_gseq) this thread has taken part in: one
      * later than this is still to be joined (signal.c, "group stop"). */
     u32 jc_seen;

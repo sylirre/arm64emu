@@ -163,6 +163,10 @@ SYSDEF(rt_sigsuspend) {
             ptrace_service_kick(c);
             continue;
         }
+        /* A sibling's fork holding the group (sys_proc.c, fork_quiesce):
+         * held here, under the temporary mask, and asleep again after it --
+         * its kick is no signal of the guest's, and ends no sigsuspend. */
+        fork_gate_pass(c->m);
         sig_host_suspend();
     }
     return (u64)(s64)-EINTR;

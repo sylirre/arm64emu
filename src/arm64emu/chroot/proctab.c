@@ -2771,8 +2771,15 @@ static void proctab_spawn_broker(struct sockaddr_un *a, socklen_t al, size_t siz
      * far more places than the guest's fork(2) -- and every one of them must be
      * holding no emulator lock (machine.h, "fork safety"). shmat/shmdt drop
      * as_lock before their broker calls for exactly this reason. */
+    /* ...and with the rest of the thread group held first, as for the
+     * guest's own fork (sys_proc.c, "a fork with its siblings held"): the
+     * daemon inherits whatever of the libc's a sibling held as surely as a
+     * guest's child does. A fork that is not to be made -- the group is
+     * being dismantled, or dying -- is not: the caller finds no broker. */
+    if (fork_quiesce(&g_machine) < 0) return;
     emu_fork_check("the System V IPC broker spawn");
     pid_t p = fork();
+    if (p != 0) fork_unquiesce(&g_machine);
     if (p < 0) return;
     if (p > 0) {
         /* Reap the middle child -- through EINTR, or a signal landing here
@@ -4790,6 +4797,10 @@ static s32 ipc_wait_rpc(struct Machine *m, struct BReq *q,
             ret = read_full(s, r, sizeof *r) == 0 ? r->ret : -EIDRM;
             break;
         }
+        /* A sibling's fork holding the group (sys_proc.c, fork_quiesce):
+         * held here, the request left with the broker, and on waiting for
+         * its answer after it. */
+        fork_gate_pass(m);
         struct pollfd pfd = { .fd = s, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, 100);
         if (pr < 0 && errno == EINTR) continue;   /* re-check the ring */

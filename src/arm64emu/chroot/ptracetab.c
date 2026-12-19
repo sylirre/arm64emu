@@ -694,6 +694,11 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
     for (;;) {
         while (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) == seen) {
             fx_wait(&e->cmd_seq, seen, 500);
+            /* A sibling's fork holding the group (sys_proc.c,
+             * fork_quiesce): held here, in the stop, with a command the
+             * tracer posts meanwhile served after the copy -- it touches
+             * guest memory, under the locks the fork's prepare takes. */
+            fork_gate_pass(c->m);
             if (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) != seen) break;
             /* Listening (PTRACE_LISTEN): no stop to its tracer any more, and
              * one a trap_notify or an interrupt ends -- the tracee traps
@@ -1639,8 +1644,10 @@ void ptrace_report_clone(CPU *c, s32 tid, s32 *hold) {
  * thread starts at the run-loop top, never inside the clone syscall it was
  * born from. */
 void ptrace_thread_child_stop(CPU *c, s32 *hold) {
-    while (__atomic_load_n(hold, __ATOMIC_ACQUIRE))
+    while (__atomic_load_n(hold, __ATOMIC_ACQUIRE)) {
+        fork_gate_pass(c->m);   /* a sibling's fork: held here meanwhile */
         fx_wait((volatile u32 *)hold, 1, -1);
+    }
     if (!g_ptrace_active || !g_self_link) return;
     if (g_self_link->seize) {   /* JOBCTL_TRAP_STOP, as for a fork child */
         __atomic_store_n(&g_self_link->interrupt_pending, 1, __ATOMIC_RELEASE);
@@ -1732,6 +1739,7 @@ static int pt_cmd(PtLink *e, s32 tid, u32 cmd, u64 addr, u64 arg) {
             return -ESRCH;
         }
         fx_wait(&e->done_seq, d, 500);
+        fork_gate_pass(&g_machine);   /* a sibling's fork: held here meanwhile */
         /* A full slice with the mailbox still unanswered: a tracee SIGKILLed
          * while parked in its service loop leaves a live-looking link (nothing
          * runs to publish an exit) and is never going to answer, so check the

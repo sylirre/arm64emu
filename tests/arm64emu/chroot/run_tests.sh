@@ -4146,6 +4146,43 @@ check_fixture earlysig $'forked: 0 of 40 lost\nin an execve: 0 of 40 lost\nhandl
 # thread -- which under qemu-user a fork met by a helper's end left waiting
 # forever. Self-checking: the block is the kernel's.
 check_fixture helperfork $'clone children\'s notices: 12 of 12\nforks done: 240 of 240'
+# A guest's fork holds every other thread of its process where none is
+# inside the libc (sys_proc.c, "a fork with its siblings held"): Android 8's
+# Bionic hands a fork child its systrace lock held whenever a sibling
+# contends a mutex as the copy is made, and a Go build under --jit hung on
+# it. The hold itself shows only while ARM64EMU_FORK_DELAY keeps it up (the
+# `held` rows); the default rows are what it must not show as -- a wait cut
+# short or its timeout started over, a hang with threads coming and going,
+# an execve racing the forks refused. Self-checking: every line is the
+# kernel's. `timeout -k` for a hold never let go, which no guest alarm
+# survives.
+if [ -n "$AGCC" ]; then
+    if "$AGCC" -static -O2 -pthread -o build/tests/arm64emu/chroot/fixtures/forkhold.bin \
+            tests/arm64emu/chroot/fixtures/forkhold.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        fh_want=$'forks: 60 of 60\nnanosleep: 0, kept its deadline\nread: 5 bytes\nfutex: woken\nsigsuspend: EINTR, the handler run 1 time\nwait4: the child, status 7\nsigtimedwait: EAGAIN, kept its deadline\npoll: 0, kept its deadline\nsemop: done\nthreads came and went: yes\nexec under forks: made'
+        fh_held=$'fork: made\na running sibling held for it: yes'
+        # A sibling that never parks costs each fork 2 s and a notice, not a
+        # wrong answer: the notice fails the row as surely as the answer.
+        fh_err=build/tests/arm64emu/chroot/fixtures/forkhold.err
+        fh_note() {
+            local n
+            n=$(grep -m1 "did not stop within\|holds an emulator lock" "$fh_err")
+            [ -z "$n" ] || printf '\nnotice: %s' "$n"
+        }
+        for eng in "" "--jit"; do
+            got=$(timeout -k 5 90 "$EMU" chroot $eng / \
+                      build/tests/arm64emu/chroot/fixtures/forkhold.bin 2>"$fh_err")
+            fixture_verdict "forkhold${eng:+ (jit)}" "$fh_want" "$got$(fh_note)"
+            got=$(ARM64EMU_FORK_DELAY=300 timeout -k 5 90 "$EMU" chroot $eng / \
+                      build/tests/arm64emu/chroot/fixtures/forkhold.bin held 2>"$fh_err")
+            fixture_verdict "forkhold (held${eng:+, jit})" "$fh_held" "$got$(fh_note)"
+        done
+        rm -f "$fh_err"
+        fx_rm build/tests/arm64emu/chroot/fixtures/forkhold.bin
+    else
+        skip_build "fixtures/forkhold"
+    fi
+fi
 # A guest zombie is a guest task until it is reaped -- kill(pid, 0),
 # getpgid, getsid and /proc/<pid> find it, ptrace refuses it -- with a
 # zombie's /proc: no mm, no fs context, no mount namespace (proctab.c,
