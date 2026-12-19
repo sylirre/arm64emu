@@ -10,6 +10,7 @@
  * guest could reach it by simply choosing a long enough name. It is refused
  * now ("long=ENAMETOOLONG"); with the isolation opted out there is no tag and
  * the kernel's full 107 bytes are usable again ("long=bound"). */
+#define _GNU_SOURCE                             /* memmem */
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -45,8 +46,11 @@ int main(void) {
 
     /* /proc/net/unix prints an abstract path as '@' (the leading NUL) followed
      * by the remaining sun_path bytes. Raw => '@' sits right before our name;
-     * tagged => a tag byte does. */
-    char *p = strstr(buf, nm);
+     * tagged => a tag byte does. The listing is searched whole, not as a
+     * string: a kernel before 4.x prints the rest of a name padded with NULs
+     * as the raw bytes (a Samsung service's "@knoxVpnFdTransfer", on a 3.18
+     * S7), and a strstr stopped at the first of them. */
+    char *p = memmem(buf, got, nm, strlen(nm));
     if (!p) { printf("abstract=missing\n"); return 0; }
     printf("abstract=%s\n", (p > buf && p[-1] == '@') ? "raw" : "tag");
 

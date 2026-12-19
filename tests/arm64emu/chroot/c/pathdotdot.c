@@ -95,10 +95,15 @@ int main(void)
      * both sides of the comparison have to arrive at the same answer unaided
      * (c/execperm does the same). No path is ever printed -- only the labels
      * and the file each one reached -- so a recorded answer stays valid
-     * whichever directory it was recorded in. */
+     * whichever directory it was recorded in. The working directory is named
+     * by its absolute path: the cwd rows below chdir into the tree, and a
+     * relative base then named nothing -- the directory they meant to remove
+     * stayed, the rows asked about one that still existed, and the tree was
+     * left behind. */
+    static char here[224];          /* with "/ci_pdd.XXXXXX", base's 256 */
     const char *tmp = "/tmp";
     { int probe = open("/tmp/.pdd_probe", O_CREAT | O_WRONLY, 0600);
-      if (probe < 0) tmp = ".";
+      if (probe < 0) tmp = getcwd(here, sizeof here) ? here : ".";
       else { close(probe); unlink("/tmp/.pdd_probe"); } }
     snprintf(base, sizeof base, "%s/ci_pdd.XXXXXX", tmp);
     if (!mkdtemp(base)) { printf("mkdtemp errno=%d\n", errno); return 0; }

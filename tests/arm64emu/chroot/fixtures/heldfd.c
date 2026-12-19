@@ -19,7 +19,12 @@
  * is by then: each call must get exactly the lowest number free, a pipe the
  * two lowest, and the limit must be reached at the limit, EMFILE, with every
  * number below it this process's own. A host whose hard limit has no room
- * for TOP is asked as far as it allows.
+ * for TOP is asked as far as it allows, less ROOM: the emulator's own
+ * descriptors live above the guest's limit, and the hard one is not the
+ * emulator's to raise, so a guest that takes its limit to the ceiling leaves
+ * them nowhere -- the one case docs/arm64emu/chroot/syscalls.md leaves
+ * one descriptor tighter than a kernel. A 4096 hard limit (an Android 8
+ * phone's) is such a host.
  *
  * Self-checking. Needs a real rootfs, which the harness gives it (a run at
  * "/" holds nothing). */
@@ -39,6 +44,7 @@
 #define FIRST 64     /* below it: the resolving thread's own opens */
 #define TOP   4200   /* past every place the held descriptor starts at */
 #define SPARE 200
+#define ROOM  16     /* kept below the hard limit: the emulator's headroom */
 
 static volatile int stop;
 static long bad_reads, reads;
@@ -87,8 +93,8 @@ int main(void) {
     struct rlimit rl;
     getrlimit(RLIMIT_NOFILE, &rl);
     int top = TOP;
-    if (rl.rlim_max != RLIM_INFINITY && (long)rl.rlim_max - SPARE - 1 < top)
-        top = (int)rl.rlim_max - SPARE - 1;
+    if (rl.rlim_max != RLIM_INFINITY && (long)rl.rlim_max - ROOM - SPARE - 1 < top)
+        top = (int)rl.rlim_max - ROOM - SPARE - 1;
     if (top < FIRST + 16) { puts("heldfd dup=ok list=ok hidden=ok child=ok close=ok lowest=ok paths=ok owed=ok"); return 0; }
     /* Once to a limit the held descriptor is moved above, once past where it
      * is moved at all (both as far as the hard limit allows). */

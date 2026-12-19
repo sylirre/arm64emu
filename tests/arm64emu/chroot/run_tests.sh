@@ -740,9 +740,19 @@ if [ -x "$ALPINE/bin/busybox" ]; then
         got_c=$("$EMU" chroot "$ALPINE" /tmp/ci_noticefd moved /tmp/ci_noticefd.f 2>"$nerr")
         err_c=$(cat "$nerr")
         case "$err_c" in *"syscall 244 "*) ok_c=0 ;; *"unimplemented syscall 245 "*) ok_c=1 ;; *) ok_c=0 ;; esac
-        # Bionic opens /dev/null at a standard descriptor that is closed, before
-        # main: the emulator's own libc then, so the file lands above it.
-        want_b="fd=2 size=0"; [ -n "${ANDROID_ROOT:-}" ] && want_b="fd=3 size=0"
+        # A libc that opens /dev/null at a standard descriptor that is closed,
+        # before main, does it for the emulator too, and the file lands above
+        # it: Bionic does on Android 14 and 15, not on Android 8. Asked of a
+        # host program, which has the emulator's libc; with no host compiler,
+        # Android's is taken to.
+        want_b="fd=2 size=0"
+        if [ -n "$HCC" ] && printf '#include <fcntl.h>\nint main(void) { return fcntl(2, F_GETFD) < 0; }\n' |
+               "$HCC" -x c -o build/tests/arm64emu/chroot/stdnull_probe.bin - 2>/dev/null; then
+            build/tests/arm64emu/chroot/stdnull_probe.bin 2>&- && want_b="fd=3 size=0"
+            rm -f build/tests/arm64emu/chroot/stdnull_probe.bin
+        elif [ -n "${ANDROID_ROOT:-}" ]; then
+            want_b="fd=3 size=0"
+        fi
         if [ "$rc_a" = 0 ] && [ "$ok_a" = 1 ] && [ "$got_b" = "$want_b" ] &&
            [ "$got_c" = "size=0" ] && [ "$ok_c" = 1 ]; then
             pass=$((pass+1)); echo "PASS noticefd: notices on the session's stderr, never in the guest's fd 2"
@@ -4778,9 +4788,10 @@ wrap_ok=0
 # LP64 emulator builds only (matching the Android target): 32-bit glibc with
 # _TIME_BITS=64 issues statx internally during ld.so/libc startup, before
 # main() can arm the SIGSYS net — a CI-only artifact, Bionic never does that.
+# The probe runs the host's own `true` from PATH: Android 8 has no /bin.
 if [ -n "$HCC" ] && [ "$(od -An -j4 -N1 -tu1 "$EMU" | tr -d ' ')" = "2" ]; then
     if "$HCC" -O2 -o "$WRAP" tests/arm64emu/chroot/seccomp_wrap.c 2>/dev/null &&
-       "$WRAP" /bin/true 2>/dev/null; then
+       "$WRAP" "$(type -P true || echo /bin/true)" 2>/dev/null; then
         wrap_ok=1
     fi
 fi

@@ -486,9 +486,13 @@ hardcoded a `/tmp` the device has none of:
   for a writable directory and falls back to the working directory the way
   `c/execperm` does — it prints no paths, only what each resolution reached,
   so a recorded answer stays valid either way, and the row keeps running on
-  the devices. The seccomp row re-runs `c/statx`, which is `SAME-HOST-ONLY`
-  for the same reason, so it skips with that named; the keyring leg beside it
-  needs no oracle and still runs.
+  the devices. It names that directory by its absolute path, as `c/cwdinode`
+  does (below): its `cwd_*` rows chdir into the tree, and from there a
+  relative base named nothing — the directory they remove stayed, they asked
+  about one that still existed, and each run left its tree behind. The
+  seccomp row re-runs `c/statx`, which is `SAME-HOST-ONLY` for the same
+  reason, so it skips with that named; the keyring leg beside it needs no
+  oracle and still runs.
 
 A second round, on the arm64 rig (kernel 5.15, SELinux `untrusted_app`)
 replaying a pack recorded on a 6.17 box, reported fourteen more rows — and
@@ -559,6 +563,40 @@ has both a `/tmp` and a `/` the app may open.
   (`sys_proc.c`, `host_setid`), so `setgid(getgid())` is 0 and a change is
   `EPERM`. Both were `ENOSYS`, with a notice on stderr for every busybox
   applet, which drops a set-id bit it may have been started with.
+
+A third round, on a Galaxy S7 (Android 8.0, kernel 3.18) replaying a pack,
+added six more facts about the replaying host:
+
+* **Bionic leaves a closed standard descriptor closed.** Android 14's and
+  15's open `/dev/null` at one before `main`, the emulator's own process
+  included, so `noticefd`'s guest, started with fd 2 closed, gets the file
+  it opens at fd 3 there and at fd 2 on Android 8. The row asks a host
+  program, which has the emulator's libc, instead of taking any Android
+  to do it.
+* **3.18 prints an abstract name's NUL padding as it is.** A Samsung service
+  binds `@knoxVpnFdTransfer` padded with NULs, and `/proc/net/unix` carries
+  the raw bytes; `absprobe` searched the listing as a string and stopped at
+  the first of them whenever that line came before its own. It searches the
+  buffer whole.
+* **The hard descriptor limit is 4096.** `fixtures/heldfd` raised its soft
+  limit as far as the hard one allowed, which is the one case the emulator
+  stays a descriptor tighter than a kernel (`syscalls.md`: the hard limit is
+  not the emulator's to raise, and its own descriptors live above the
+  guest's). It stops 16 numbers short of the ceiling.
+* **There is no `/bin`.** The seccomp-mimic gate proved its wrapper by
+  running `/bin/true` under it, so every row behind the gate skipped there,
+  naming a seccomp it had. It runs the `true` the host's `PATH` finds.
+* **Termux's umask is 0077** (the Pixel's too). `l2s_proot.sh` lays down two
+  plain files the differential `.expect` lists at `644`; it now gives them
+  that mode itself.
+* **An app may not `link()`** — on every Android, but this was the first
+  device the suite's Alpine was provisioned on rather than copied to. `apk`
+  hard-links the names a package ships twice (`etc/terminfo/v/vt220` is
+  `vt200`'s), and refused, that name was missing and `apk` counted an
+  error. `setup_env.sh` runs it under proot's own `--link2symlink` where the
+  host refuses the call, and then turns each name of proot's groups into a
+  copy of its data: the suite's guests run without `--link2symlink` and would
+  find proot's links dangling.
 
 ### What an older kernel answers
 
@@ -647,6 +685,9 @@ the canary files they leave outside the rootfs. They run wherever the scheme is
 compiled in — the android-sim build (which `make test-arm64emu-chroot-android-sim` tells with
 `ARM64EMU_L2S_BUILD=1`) or an Android host — and are skipped under any other
 emulator, where those layouts are plain symlinks and there is nothing to ask.
+A pack's recording run is such an emulator, so it skips the rows too, but it
+builds their two guests all the same: the pack carries every guest the
+recording built, and a phone replaying it runs the rows.
 
 A binary the pack shipped counts as missing once it stops matching the
 checksum the pack recorded for it (`build/cache/arm64emu/chroot/recorded/BINSUMS`). That

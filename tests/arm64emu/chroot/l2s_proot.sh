@@ -92,7 +92,15 @@ l2sp_layout() {   # l2sp_layout <rootfs> <guest binary>
     cp "$bin" "$R/.l2s/.l2s.t10001.0002"; chmod 755 "$R/.l2s/.l2s.t10001.0002"
     ln -s "$P/.l2s/.l2s.t10001.0002" "$R/.l2s/.l2s.t10001"
     for n in bin2/t1 bin2/t2; do ln -s "$P/.l2s/.l2s.t10001" "$R/$n"; done
-    chmod 644 "$R/.l2s/.l2s.a0001.0003" "$R/.l2s/.l2s.x10001.0002"
+    # The modes the kernel run that printed the .expect gave them, whatever
+    # the host's umask (Termux's is 0077 on some phones).
+    chmod 644 "$R/.l2s/.l2s.a0001.0003" "$R/.l2s/.l2s.x10001.0002" "$R/g/plain" "$R/h/p2"
+}
+
+# The two guests. A replay host's "compiler" only finds them in the pack.
+l2sp_build() {
+    "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/l2s_proot.bin tests/arm64emu/chroot/fixtures/l2s_proot.c 2>/dev/null &&
+    "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/l2s_probe.bin tests/arm64emu/chroot/fixtures/l2s_probe.c 2>/dev/null
 }
 
 l2s_proot_suite() {
@@ -100,6 +108,11 @@ l2s_proot_suite() {
     [ "${ARM64EMU_L2S_BUILD:-}" = 1 ] && l2s_built=1
     [ "$(uname -o 2>/dev/null)" = Android ] && l2s_built=1
     if [ "$l2s_built" != 1 ]; then
+        # A pack is recorded by such an emulator, and replayed on the phones
+        # these rows are for: the pack carries every guest the recording run
+        # built, so build these two all the same. Their rows are
+        # self-checking, and there is nothing of theirs to record.
+        [ -n "${ARM64EMU_RECORD:-}" ] && l2sp_build
         skip=$((skip+1))
         echo "SKIP l2s_proot (this emulator carries no emulated-hardlink scheme: the android-sim build does)"
         return
@@ -107,9 +120,7 @@ l2s_proot_suite() {
     if [ ! -w "$ARM64EMU_SCRATCH" ]; then
         skip=$((skip+1)); echo "SKIP l2s_proot (no writable scratch directory)"; return
     fi
-    "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/l2s_proot.bin tests/arm64emu/chroot/fixtures/l2s_proot.c 2>/dev/null &&
-    "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/l2s_probe.bin tests/arm64emu/chroot/fixtures/l2s_probe.c 2>/dev/null || {
-        skip_build "fixtures/l2s_proot"; return; }
+    l2sp_build || { skip_build "fixtures/l2s_proot"; return; }
     local W R P WP got exp ok before out n m
 
     # ---- 1. the differential row, and the host's side of it ----

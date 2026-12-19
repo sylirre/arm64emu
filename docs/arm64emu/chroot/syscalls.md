@@ -731,11 +731,13 @@ kinds differ in one rule, the last below:
   and `dup3` hold a guard from their check of the number until the host is
   done, and a move holds both exclusively.
   `tests/arm64emu/chroot/fixtures/heldfd.c` puts a descriptor at every number
-  from 64 to 4200 with the limit raised twice beneath it and a thread resolving
-  paths meanwhile, asks `/proc`, `fcntl`, `fstat`, `fchdir`, `openat` and
-  `close` about every number it did not open, and then fills the table one
-  number at a time to its limit, each `dup`, `pipe` and `open` owed exactly the
-  lowest number free.
+  from 64 to 4200 (where the hard limit is lower, as far as it allows less
+  16: a guest that takes its limit to the ceiling is the case the next
+  section leaves a descriptor tighter) with the limit raised twice beneath it
+  and a thread resolving paths meanwhile, asks `/proc`, `fcntl`, `fstat`,
+  `fchdir`, `openat` and `close` about every number it did not open, and then
+  fills the table one number at a time to its limit, each `dup`, `pipe` and
+  `open` owed exactly the lowest number free.
 - **A binding's directory is given up, not moved.** Its number is spelled in the
   address the kernel keeps for the socket, so it cannot change. The bindings
   sit in a band from where the rootfs would (lower, where the host's own limit

@@ -250,14 +250,44 @@ fi
 if [ -f /etc/resolv.conf ]; then cp /etc/resolv.conf "$ALPINE/etc/resolv.conf"
 else echo "nameserver 1.1.1.1" > "$ALPINE/etc/resolv.conf"; fi
 
+# Where the host refuses link(2) -- Android, to an app (hostenv.sh,
+# ARM64EMU_HOST_HARDLINK) -- apk cannot make the hardlinks a package ships
+# (ncurses-terminfo-base's aliases: etc/terminfo/v/vt220 is vt102's): the
+# name was left out of the tree and apk counted an error. proot's own
+# --link2symlink makes each as a group of symlinks -- the names, an
+# indirection, the data file, linked by HOST path under PROOT_L2S_DIR --
+# which a guest run without --link2symlink, as the suite's are, would see
+# dangling. So afterwards every name of a group becomes a copy of its data,
+# and the group's own files go.
+_l2s=
+if [ "$ARM64EMU_HOST_HARDLINK" = 0 ]; then
+    _l2s=--link2symlink
+    export PROOT_L2S_DIR="$ALPINE/.l2s"
+    mkdir -p "$PROOT_L2S_DIR"
+fi
+l2s_flatten() {   # l2s_flatten <tree>
+    find "$1" -type l ! -name '.l2s.*' | while IFS= read -r n; do
+        case "$(basename -- "$(readlink -- "$n")")" in
+            .l2s.*)
+                d=$(readlink -f -- "$n") && [ -f "$d" ] &&
+                    cp -p -- "$d" "$n.l2s-copy" && mv -f -- "$n.l2s-copy" "$n" ;;
+        esac
+    done
+    find "$1" -name '.l2s.*' -exec rm -f {} + 2>/dev/null
+    rm -rf "$1/.l2s"
+}
+
 # Add bash (job-control test) and openssl (crypto coverage) using the oracle
 # stack, so building the fixture never depends on the emulator being correct.
 # -0 presents uid 0 so apk can write into the rootfs.
 _apk_log=$(mktemp 2>/dev/null) || _apk_log=/dev/null
-if oracle_proot -0 -r "$ALPINE" /sbin/apk add --no-cache bash openssl >"$_apk_log" 2>&1; then
+oracle_proot -0 $_l2s -r "$ALPINE" /sbin/apk add --no-cache bash openssl >"$_apk_log" 2>&1
+_rc=$?
+[ -z "$_l2s" ] || l2s_flatten "$ALPINE"   # what a failed run left, too
+if [ "$_rc" = 0 ]; then
     echo "provisioned alpine env at $ALPINE"
 else
-    echo "SKIP: alpine env unavailable (apk add failed, rc $?)"
+    echo "SKIP: alpine env unavailable (apk add failed, rc $_rc)"
     [ "$_apk_log" = /dev/null ] || tail -n 3 "$_apk_log" | sed 's/^/     /'
 fi
 [ "$_apk_log" = /dev/null ] || rm -f "$_apk_log"
