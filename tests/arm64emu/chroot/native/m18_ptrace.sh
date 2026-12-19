@@ -166,6 +166,13 @@ else
     for _sc in forksys waitrestart jobctl; do
         pt_case "$_sc"
     done
+    # An attach to a process stopped already -- strace's own start (its child
+    # stops itself, the tracer SEIZEs it and sends SIGCONT), strace -p and
+    # gdb -p of a stopped job: the kernel reports the group stop it was in at
+    # once, a SIGCONT asks a SEIZE'd tracee for an EVENT_STOP ahead of its own
+    # stop (running or not), and a detach before any SIGCONT leaves it
+    # stopped. The emulation attached it only once something continued it.
+    pt_case seizestop
     # NT_ARM_SYSTEM_CALL, regs->syscallno: the call's number at its stops, -1
     # at every other, a write there lasting the way back to user space; and a
     # read cut short by a signal -- ERESTARTSYS at its exit stop, the signal's

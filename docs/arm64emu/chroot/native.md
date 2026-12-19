@@ -670,7 +670,52 @@ and a report in the child's link that the parent's wait collects for
 child did not make in the kernel. That reaches a parent whose waits come to
 the monitor — a tracer's, a tracee's; an untraced parent's wait goes to the
 kernel and does not see it. `SIGCONT` itself is
-sent as well, to be stopped for and delivered like any other signal. A wait the
+sent as well, to be stopped for and delivered like any other signal, and it
+flushes the stop signals queued for the group, as the kernel's does. A
+`SIGCONT` also asks every `SEIZE`d tracee for a `PTRACE_EVENT_STOP` of
+`SIGTRAP` (`JOBCTL_TRAP_NOTIFY`): a listening one takes it at once, a running
+one at the kick that brings the request, a stopped one as its stop ends —
+after the exit stop of a call it is resumed into — and every one before the
+`SIGCONT`'s own stop; a `PTRACE_LISTEN` that finds one asked for takes it at
+once. Such a trap, and an `INTERRUPT`'s, reports the group's stop signal while
+a group stop is in force, as `do_jobctl_trap` does. It used to be the
+listening tracee's alone.
+
+An attach to a process the host has stopped — strace's own start, whose child
+stops itself before the `SEIZE`, `strace -p` and `gdb -p` of a stopped job —
+finds it in a stop that runs nothing of ours. The kernel makes it a traced task
+still in its group stop, which its tracer's wait reports at once, before
+`ptrace()` returns: by the stop signal, as `PTRACE_EVENT_STOP` for a `SEIZE`.
+So the tracer wakes it with a `SIGCONT` of the host's, and it adopts the attach
+into that group stop before it runs a guest instruction (`pt_attach_stopped`);
+an `ATTACH`'s own `SIGSTOP` waits behind it, for a resume or a `SIGCONT` to
+flush, and the wake itself is taken back unreported where the stop left
+`SIGCONT` blocked and queued it (`raise()` blocks everything around its
+`tgkill`). A thread attached while a traced sibling holds its group in a stop of
+ours adopts into that one. The stop signal is the one the real parent's wait
+would report, asked without taking it where the tracer is that parent; one
+whose report was taken, or another parent's, says `SIGSTOP`. The wake is the
+host's to report: a tracer that is the real parent takes its `WCONTINUED`
+report back at once (the `SIGCHLD` is sent all the same), another parent sees
+the process continued, and the process's threads not traced run on, as in
+every group stop of ours. A process that catches `SIGCONT` would run its
+handler for a continue the kernel never makes, and is attached only when it is
+next continued. A group stop outlasts the trace: a detach before any
+`SIGCONT` stops the process again (`pt_detach_restop`, for the last of its
+traced threads), with `SIGSTOP`, as the tracee leaves its stop — a stop the
+host reports to the real parent, which a tracer that is that parent takes back
+when the parent had taken the report of the stop it attached in.
+
+An attach to a running task is the tracee's to adopt, when it takes the kick
+that carries it, and the tracer's `ptrace()` returns once it has: the kernel's
+makes the task a tracee before it returns, and a signal sent to it from then
+on reaches the tracer, an ignored one too. One sent before the adoption met
+the untraced task's disposition — a default `SIGCONT` right after a `SEIZE`
+was dropped, and its stop never came. The wait is short, and not made for a
+task that cannot take the kick (one the host keeps stopped, one on its way
+out), which adopts the attach when it can.
+
+A wait the
 `SIGSYS` handler polls for a tracer or a tracee is cut short by a signal the
 guest takes delivery of the way `do_wait` is, with `ERESTARTSYS`: made again
 under an `SA_RESTART` handler, `EINTR` without one.
