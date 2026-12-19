@@ -282,7 +282,12 @@ present 64-bit `off_t`/`time_t`, collapsing most conversions to field copies.
   composed from the typed `F_GETOWN_EX` answer as `f_getown` composes it —
   pid, or `-pgid` for a group — because the scalar forward treated every
   negative return as an error and reported a stale errno for every
-  group-owned descriptor (`tests/arm64emu/chroot/fixtures/peerpid.c`).
+  group-owned descriptor (`tests/arm64emu/chroot/fixtures/peerpid.c`). An owner
+  of no task reads its type differently by kernel: one never set is
+  `{F_OWNER_TID, 0}` from 4.19 on and `{F_OWNER_PID, 0}` on 3.18; where a
+  pipe of the emulator's own reads the old way (`owner_zero_swapped`), the two types
+  are swapped wherever the pid is 0, in both directions, so the guest sees the
+  later kernel's.
 - *An optval is not always opaque bytes.* `setsockopt` passes most option
   buffers through unchanged, but `SO_ATTACH_FILTER`/`SO_ATTACH_REUSEPORT_CBPF`
   take a `struct sock_fprog` whose second field is a **pointer** to the

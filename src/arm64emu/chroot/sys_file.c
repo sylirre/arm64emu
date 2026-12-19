@@ -3554,6 +3554,43 @@ static s32 owner_view(s32 id, int pgrp) {
     return proctab_pgrp_visible(id) ? id : 0;
 }
 
+/* What an owner of no task reads back as: a kernel from 4.19 on keeps the
+ * type it was set with apart from the task, and one never set at all is
+ * PIDTYPE_PID, which F_GETOWN_EX names F_OWNER_TID -- {0, 0}. An older one
+ * (3.18) stored a thread owner as PIDTYPE_MAX and a process's as PIDTYPE_PID,
+ * so the owner never set reads {F_OWNER_PID, 0} there, the same as one set
+ * to no process with F_SETOWN(0). Every owner that names a task reads the
+ * same on both. So on such a host the two types are swapped wherever the pid
+ * is 0, both ways: a guest's {PID, 0} is set as the host's {TID, 0} and read
+ * back from it, a guest's {TID, 0} as the host's {PID, 0} -- and the owner
+ * never set, the host's {PID, 0}, reads as a 4.19 kernel's {TID, 0}. Asked
+ * once, of a pipe no one has set an owner on. */
+#ifdef F_SETOWN_EX
+static int owner_zero_swapped(void) {
+    static int on = -1;
+    return PROBE_ONCE(on, ({
+        int v = 0, p[2];
+        fdwin_enter();   /* the probe pipe: ours, briefly (machine.h) */
+        if (pipe(p) == 0) {
+            struct f_owner_ex ex = { 0, 0 };
+            if (fcntl(p[0], F_GETOWN_EX, &ex) == 0 && ex.pid == 0 &&
+                ex.type == F_OWNER_PID)
+                v = 1;
+            close(p[0]);
+            close(p[1]);
+        }
+        fdwin_leave();
+        v;
+    }));
+}
+/* The swap, for a type of F_OWNER_TID (0) or F_OWNER_PID (1) with pid 0. */
+static s32 owner_zero_type(s32 type, s32 pid) {
+    if (pid || (type != F_OWNER_TID && type != F_OWNER_PID) || !owner_zero_swapped())
+        return type;
+    return type == F_OWNER_TID ? F_OWNER_PID : F_OWNER_TID;
+}
+#endif
+
 static int owner_allowed(s32 id, int pgrp) {
     if (!id) return 1;                       /* clear */
     if (id < 0) {
@@ -3685,12 +3722,12 @@ SYSDEF(fcntl) {
                 memcpy(&type, gex + 0, 4); memcpy(&pid, gex + 4, 4);
                 /* F_OWNER_PGRP is 2; TID and PID name a task. */
                 if (!owner_allowed(pid, type == 2)) return (u64)(s64)-ESRCH;
-                ex.type = type; ex.pid = pid;
+                ex.type = owner_zero_type(type, pid); ex.pid = pid;
             }
             int r = fcntl(fd, cmd == 15 ? F_SETOWN_EX : F_GETOWN_EX, &ex);
             if (r < 0) return host_err();
             if (cmd == 16) {
-                type = (s32)ex.type;
+                type = owner_zero_type((s32)ex.type, (s32)ex.pid);
                 pid = owner_view((s32)ex.pid, type == 2);
                 memcpy(gex + 0, &type, 4); memcpy(gex + 4, &pid, 4);
                 if (copy_to_guest(c, a2, gex, sizeof gex) < 0) return (u64)(s64)-EFAULT;
@@ -3720,6 +3757,12 @@ SYSDEF(fcntl) {
         /* Async-I/O ownership: an id the guest supplies, contained as above. */
         case 8: {   /* F_SETOWN */
             if (!owner_allowed((s32)a2, 0)) return (u64)(s64)-ESRCH;
+#ifdef F_SETOWN_EX
+            if (!(s32)a2 && owner_zero_swapped()) {   /* {PID, 0}: see above */
+                struct f_owner_ex ex = { F_OWNER_TID, 0 };
+                return fcntl(fd, F_SETOWN_EX, &ex) < 0 ? host_err() : 0;
+            }
+#endif
             int r = fcntl(fd, F_SETOWN, (int)a2);
             return r < 0 ? host_err() : (u64)r;
         }
