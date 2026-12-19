@@ -614,6 +614,45 @@ itself outside what it tests, and never read off a version number:
   The `pidfd` probe asks for all of the family, so a test of what a pidfd does
   skips there, naming it.
 
+### What the emulator answers for a 3.18 kernel
+
+The Galaxy S7's replay left seven rows failing in both of the emulator's
+engines for one reason: its 3.18 kernel answered, and the emulator passed the
+answer on to a guest it had told it runs on a 6.x one. Each is now answered as
+the later kernel does, by what the host is found to do (a probe at startup or
+at first use, never a version number) and with a knob that forces the same
+path on any host:
+
+* **A memfd that may be sealed** is the emulator's own file tier where the
+  host refuses `F_SEAL_FUTURE_WRITE` (5.1) — the tier keeps every seal itself
+  (`memfd_seals`, `ARM64EMU_MEMFD_FORCE_FILE`). `readahead` of a regular file
+  the host cannot read ahead (shmem, before 5.x) is the no-op advice a later
+  kernel makes of it (`mfdsync`).
+* **`FICLONE`** before 4.5 is btrfs's own ioctl, and every other file answers
+  `ENOTTY`; the emulator gives the later VFS's answer in its order — `EBADF`
+  for a source that is not open (asked before the host, which Android's
+  policy refuses an ioctl with `EACCES` first), `EXDEV`, `EISDIR`, `EINVAL`,
+  `EBADF` for the modes, then `EOPNOTSUPP` (`reflinkobj`).
+* **`F_GETOWN_EX`** of a descriptor whose owner was never set reads
+  `{F_OWNER_PID, 0}` on 3.18 and `{F_OWNER_TID, 0}` from 4.19 on; the two
+  types are swapped where the pid is 0, both ways (`peerpid`).
+* **A queued siginfo with a code that is not negative** — a seccomp-dressed
+  `SIGSYS`, code 1 — is copied out before 4.16 as a kill's, its pid and uid
+  alone, so its handler read `si_syscall` 0; it goes through the receiver's
+  registry inbox there (`sigsysqueue`, `ARM64EMU_SIGQUEUE_FORCE_INBOX`).
+* **Removing a name** from a process's own `/proc` directories is `EPERM`
+  from 4.19 on and `EACCES` on 3.18 (elsewhere in `/proc` both say `EACCES`;
+  measured on 3.18, 4.19, 5.15 and 7.0); the emulator tells it as `EPERM`
+  (`proclink`).
+* **A zombie** is hidden from its own parent by a hidepid `/proc` before 4.10,
+  which lets nobody without `CAP_SYS_PTRACE` at a task with no mm. The
+  emulator serves its `/proc/<pid>` in the host's place: the directories, its
+  entry in the `/proc` listing, and the `status`, `stat` and `statm` that `ps`
+  reads, from what its registry slot keeps and what the host still answers
+  (`zombieproc`, `ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE`). What nobody but the
+  host knows of one — its fault and switch counts, the CPU it last ran on —
+  reads 0, and `cd` into it stays `ENOENT`.
+
 ### Scratch files: `$TMPDIR` first, `/tmp` after it
 
 Seven rows of that run skipped rather than failed, for the same reason as the
