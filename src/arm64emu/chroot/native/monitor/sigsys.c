@@ -1427,7 +1427,37 @@ static void kick_on_scratch(void *ucv, void *direct) {
     cng_pt_sigsys_kick((struct cng_ucontext *)ucv, direct != 0);
 }
 
+/* The process that forked last, by pid (cng_sig_fork_begin), and 0 in a
+ * fork child once its hooks have run (cng_sig_fork_end). A fork child comes
+ * back from the kernel inside the host libc's fork() -- or the raw clone --
+ * with the parent's tables, before anything of its own has run, and a
+ * request taken there is undone by those hooks: an attach carried by SIGSYS
+ * was adopted on the child's first instruction, and cng_pt_fork_child then
+ * cleared the per-task table it lived in, its flag consumed, so the tracee
+ * ran on untraced (one SEIZE in thirty, right after a fork, on a Pixel 5).
+ * Set before every fork and never cleared by the parent: another thread of
+ * it may be forking meanwhile, and the parent is told from its child by the
+ * pid alone. */
+static int g_fork_owner;
+
+void cng_sig_fork_begin(void) {
+    __atomic_store_n(&g_fork_owner, (int)sys_getpid(), __ATOMIC_RELAXED);
+}
+
+void cng_sig_fork_end(void) { __atomic_store_n(&g_fork_owner, 0, __ATOMIC_RELAXED); }
+
+static int fork_hooks_owed(void) {
+    int f = __atomic_load_n(&g_fork_owner, __ATOMIC_RELAXED);
+    return f > 0 && f != (int)sys_getpid();
+}
+
 static void sigsys_kick(struct cng_ucontext *uc) {
+    /* A fork child its hooks have yet to make one: left, and no slot looked
+     * up -- under its new tid that is a fresh one, before cng_sig_fork_child
+     * hands it the forking thread's. The kick the request came with is
+     * pending behind the fork's mask, and lands once the guest's is back. */
+    if (fork_hooks_owed())
+        return;
     int i = cng_scratch_slot(sys_gettid());
     unsigned long pc = (unsigned long)uc->uc_mcontext.pc;
     /* Left for later: inside a dispatch this handler is making, inside the

@@ -5054,7 +5054,11 @@ static long mmsg_deadline_report(struct mmsg_deadline *d, long tp,
  * thread that holds the kick blocked, is not held back by any mask, so the
  * child marks the window as a handler's own work, where that request is left
  * for later (sigsys.c, sigsys_kick); the kick lands once the guest's mask is
- * back, or the tracer sends the SIGSYS again. */
+ * back, or the tracer sends the SIGSYS again. The mark comes too late for the
+ * child's first instructions, in the host libc's fork() or the raw clone,
+ * before even its scratch slot is its own: there the process's fork mark,
+ * the pid that forked (cng_sig_fork_begin), which the child keeps until its
+ * hooks have run, tells it it is not yet itself. */
 void cng_clone_convert(struct cng_uregs *ur) {
     unsigned long orig_flags = (unsigned long)ur->x[0];
     unsigned long child_stack = (unsigned long)ur->x[1];
@@ -5101,6 +5105,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
      * the child takes over (sigsys.c, cng_sig_fork_child). */
     long ftid = sys_gettid();
     cng_held_fork_prep(); /* the child's copy of the band, whole */
+    cng_sig_fork_begin(); /* the child's requests wait for its hooks */
     long ret = plain ? cng_host_fork()
                      : cng_syscall6(flags, 0, (long)ur->x[2], (long)ur->x[3],
                                     (long)ur->x[4], (long)ur->x[5], __NR_clone);
@@ -5145,6 +5150,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
             ur->sp = child_stack;
         ur->x[0] = 0;
         cng_pt_fork_child(ur, ev);
+        cng_sig_fork_end();
         cng_sig_in_handler(-1);
         (void)cng_sig_take_deferred(); /* it is sent again: see above */
         CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, &mask, 0, 8, 0, 0);

@@ -654,6 +654,13 @@ void cng_sig_in_handler(int d);
  * found under the parent's tid `ptid`, is this thread's now, at the same
  * index; the parent's other threads' are given back (sigsys.c). */
 void cng_sig_fork_child(long ptid);
+/* Around a fork (dispatch.c, cng_clone_convert): the forking process marks
+ * itself before it forks (cng_sig_fork_begin), and its child unmarks the
+ * copy once its fork hooks have run (cng_sig_fork_end). Until then a ptrace
+ * request carried by SIGSYS is left for later in the child (sigsys.c,
+ * sigsys_kick). */
+void cng_sig_fork_begin(void);
+void cng_sig_fork_end(void);
 /* Set once the SIGSYS handler has taken a trap out of guest code: the filter
  * is live (it is not under qemu-user, which installs it and ignores it). */
 extern int cng_g_traps_live;
