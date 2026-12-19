@@ -694,6 +694,7 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
     for (;;) {
         while (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) == seen) {
             fx_wait(&e->cmd_seq, seen, 500);
+            pidfd_relay_serve();   /* a pidfd_getfd asked of us, stopped */
             /* A sibling's fork holding the group (sys_proc.c,
              * fork_quiesce): held here, in the stop, with a command the
              * tracer posts meanwhile served after the copy -- it touches
@@ -1287,6 +1288,7 @@ void ptrace_jobctl_service(CPU *c) {
 
 void ptrace_service_kick(CPU *c) {
     g_ptrace_kick = 0;
+    pidfd_relay_serve();   /* a pidfd_getfd asked of us (sys_proc.c) */
     ptrace_jobctl_service(c);
 }
 

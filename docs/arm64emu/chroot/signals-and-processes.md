@@ -1682,7 +1682,31 @@ containment: only a guest process is reached, and in it only a number a guest
 can hold, below every descriptor the emulator keeps for itself
 (`guest_fd_ceiling`; `EBADF` above). The permission is the host's
 `ptrace_may_access`, so a host whose Yama scope refuses a non-descendant says
-`EPERM`, and one without the call says `ENOSYS` (`tests/arm64emu/chroot/c/pidfdgetfd.c`).
+`EPERM` (`tests/arm64emu/chroot/c/pidfdgetfd.c`).
+
+A host that makes pidfds may still lack what came after `pidfd_open`: Android's
+4.19 kernels backported it and `pidfd_send_signal`, and answer
+`waitid(P_PIDFD)` and `PIDFD_NONBLOCK` `EINVAL` and `pidfd_getfd` `ENOSYS`. The
+emulator serves each from what the descriptor names (its fdinfo's `Pid:`,
+which that backport shows). The wait is the one for that pid, as
+`kernel_waitid_prepare` makes it: `EBADF` for a descriptor that is no pidfd,
+`ECHILD` once the process is reaped, and the pid cannot be reused before then,
+as only the caller can reap it. `PIDFD_NONBLOCK` is the descriptor's
+`O_NONBLOCK`, set by `fcntl`, and a wait through an `O_NONBLOCK` pidfd that
+finds nothing says `EAGAIN` on every host (5.4 to 5.9 have `P_PIDFD` and not
+that rule). `pidfd_getfd` has no host stand-in: nothing else names another
+process's open file description, and a re-open of `/proc/<pid>/fd/N` makes a
+new one or none. The target's own emulator holds the descriptor at the same
+number, so it is asked. The asking thread listens on an abstract socket named
+for it and kicks the target with the request in the kick's siginfo
+(`PT_GETFD_MAGIC`). The target answers wherever a kick is served (the run
+loop's boundary, the emulator's waits, a ptrace or group stop), sending the
+descriptor by `SCM_RIGHTS`, or the `EBADF` its absence is. Each end checks the
+other by `SO_PEERCRED`. Two answers are not the kernel's. A target the host
+itself holds stopped serves no kick, so it is `EAGAIN` after five seconds. The
+permission is the emulator's ptrace attach rule, any guest process's.
+`ARM64EMU_PIDFD_FORCE_OLD` makes any host such a one, and the suite's
+`(old-pidfd tier)` rows run the pidfd tests over it.
 `tests/arm64emu/chroot/c/pidfd.c` (differential) and `tests/arm64emu/chroot/fixtures/clonepidfd.c`
 (self-checking: qemu-user writes no descriptor for a vfork child and turns exit
 signals into its own).

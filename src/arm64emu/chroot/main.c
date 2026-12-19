@@ -254,6 +254,11 @@ static void help(void) {
                         "write-sealed memfd the way a kernel older than 6.x "
                         "does, so the emulator's own backing is what serves "
                         "the guest that mapping."},
+        {"ARM64EMU_PIDFD_FORCE_OLD", "Serve waitid(P_PIDFD), pidfd_getfd(2) and "
+                        "PIDFD_NONBLOCK as on a host that makes pidfds and has "
+                        "none of these (Android's 4.19 kernels): the wait by "
+                        "the descriptor's pid, the descriptor by the target's "
+                        "own emulator."},
         {"ARM64EMU_SIGRT_MAX=N", "Reserve the emulator's own host signals below N "
                         "instead of at the top of the RT range (exercises the "
                         "tier a host that cannot deliver its top RT signals is "

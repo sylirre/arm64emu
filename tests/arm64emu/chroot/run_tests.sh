@@ -463,6 +463,36 @@ elif [ -x "$GRBIN" ]; then
     fi
 fi
 
+# ---- pidfd: the old-pidfd tier ----
+# Android's 4.19 kernels make pidfds -- pidfd_open, CLONE_PIDFD and
+# pidfd_send_signal backported for its lmkd -- and have none of the calls that
+# came after: waitid's P_PIDFD (5.4), pidfd_getfd (5.6), PIDFD_NONBLOCK (5.10).
+# The emulator serves those from what the descriptor names (sys_proc.c): the
+# wait as one for its pid, the descriptor by the target's own emulator. Re-run
+# the C loop's pidfd tests with ARM64EMU_PIDFD_FORCE_OLD=1, which makes any
+# host such a one, and require the same answers (fixtures/clonepidfd and
+# ptrace/waitsel have rows of this tier of their own).
+for base in pidfd pidfdgetfd; do
+    PFBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
+    [ -x "$PFBIN" ] || continue
+    if ! a64_emu_syscall_ok pidfd; then
+        skip=$((skip+1))
+        echo "SKIP c/${base}(old-pidfd tier) (the emulator's host cannot: pidfd)"
+        continue
+    fi
+    if ! rec_have "$PFBIN"; then
+        skip=$((skip+1)); echo "SKIP c/${base}(old-pidfd tier) (not in the test pack)"
+        continue
+    fi
+    out_q=$(oracle_run "$PFBIN" 2>/dev/null); rc_q=$?
+    out_e=$(ARM64EMU_PIDFD_FORCE_OLD=1 timeout -k 5 60 "$EMU" chroot / "$PFBIN" 2>/dev/null); rc_e=$?
+    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+        pass=$((pass+1)); echo "PASS c/${base}(old-pidfd tier)"
+    else
+        diff_verdict "c/${base}(old-pidfd tier)" "$out_q" "$rc_q" "$out_e" "$rc_e" "" "$PFBIN"
+    fi
+done
+
 # ---- Alpine rootfs shell tests (if present) ----
 ALPINE="$ARM64EMU_TEST_ROOT/alpine"
 if [ -x "$ALPINE/bin/busybox" ] && oracle_proot_ok &&
@@ -4142,7 +4172,8 @@ check_fixture execsigflags $'sig 17: default, flags 0x0, mask empty\nsig 10: ign
 # Self-checking: qemu-user writes no descriptor for a vfork child and turns
 # exit signals into its own. The block is the kernel's (6.17), but for the two
 # thread rows, which are the 6.1 the emulator advertises (see the fixture).
-check_fixture clonepidfd $'pidfd_open a thread: EINVAL\nclone pidfd: ok\nwaitid clone pidfd: ok\nclone child: pid_ok=1 status=3\nclone pidfd|parent_settid: EINVAL\nclone pidfd|thread: EINVAL\nclone pidfd|detached: EINVAL\nclone pidfd, null parent_tid: EFAULT\nvfork pidfd: ok\nwaitid exit-0 child without __WCLONE: ECHILD\nwait4 exit-0 child without __WCLONE: ECHILD\nwaitid exit-0 child with __WCLONE: ok\nexit-0 child: pid_ok=1 status=0\nSIGCHLD for the exit-0 child: 0\nwait4 SIGUSR2 child plain: ECHILD\nwait4 SIGUSR2 child with __WALL: ok\nSIGUSR2 child: status=0 SIGCHLD=0 SIGUSR2=1\nwait4 ordinary child with __WCLONE: ECHILD\nwait4 ordinary child: ok\nordinary child: status=5 SIGCHLD=1\ndone'
+check_fixture clonepidfd $'pidfd_open a thread: EINVAL\nclone pidfd: ok\nwaitid clone pidfd: ok\nclone child: pid_ok=1 status=3\nclone pidfd|parent_settid: EINVAL\nclone pidfd|thread: EINVAL\nclone pidfd|detached: EINVAL\nclone pidfd, null parent_tid: EFAULT\nvfork pidfd: ok\nwaitid exit-0 child without __WCLONE: ECHILD\nwait4 exit-0 child without __WCLONE: ECHILD\nwaitid exit-0 child with __WCLONE: ok\nexit-0 child: pid_ok=1 status=0\nSIGCHLD for the exit-0 child: 0\nwait4 SIGUSR2 child plain: ECHILD\nwait4 SIGUSR2 child with __WALL: ok\nSIGUSR2 child: status=0 SIGCHLD=0 SIGUSR2=1\nwait4 ordinary child with __WCLONE: ECHILD\nwait4 ordinary child: ok\nordinary child: status=5 SIGCHLD=1\ndone' \
+    "ARM64EMU_PIDFD_FORCE_OLD=1" "old-pidfd tier"
 # A wait for any child or a process group with a clone child about, which
 # the host would answer with whichever child is ready first: answered a child
 # at a time over the kind the kernel's rule selects (sys_proc.c,
@@ -4931,11 +4962,18 @@ for pt in tests/arm64emu/chroot/ptrace/*.c; do
     if ! "$AGCC" -static -O2 -o "$ptbin" "$pt" $ARM64EMU_TESTLIBS 2>/dev/null; then
         skip_build "$pt"; continue
     fi
+    # waitsel's pidfd waits once more as a host without waitid's P_PIDFD
+    # (the old-pidfd tier: see the C rows of that name).
+    ptenvs=("")
+    [ "$pt" = tests/arm64emu/chroot/ptrace/waitsel.c ] &&
+        ptenvs+=("ARM64EMU_PIDFD_FORCE_OLD=1")
+    for ptenv in "${ptenvs[@]}"; do
     for eng in "" "--jit"; do
-        lbl="ptrace: $(basename "$pt" .c)${eng:+ (jit)}"
+        lbl="ptrace: $(basename "$pt" .c)${eng:+ (jit)}${ptenv:+ (old-pidfd tier)}"
+        [ -n "$ptenv" ] && [ -n "$eng" ] && continue   # the interpreter's alone
         # By its absolute path, which is what names this run's processes
         # and no other checkout's.
-        timeout -k 5 30 "$EMU" chroot $eng / "$PWD/$ptbin" > "$ptout" 2>/dev/null
+        env $ptenv timeout -k 5 30 "$EMU" chroot $eng / "$PWD/$ptbin" > "$ptout" 2>/dev/null
         rc=$?
         out=$(cat "$ptout")
         if [ "$out" = "OK" ] && [ "$rc" = 0 ]; then
@@ -4944,6 +4982,7 @@ for pt in tests/arm64emu/chroot/ptrace/*.c; do
             fail=$((fail+1)); echo "FAIL $lbl (rc=$rc, out='$out')"
             reap_bin "$PWD/$ptbin"
         fi
+    done
     done
     [ "$pt" = tests/arm64emu/chroot/ptrace/basic.c ] || fx_rm "$ptbin"
 done

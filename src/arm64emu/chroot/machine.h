@@ -1480,6 +1480,13 @@ int  path_held(int fd);                  /* one of ours, in this process */
 int  path_held_snap(s32 pid, HeldSnap *s);   /* 0, or -1 for a pid unknown */
 int  held_snap_has(const HeldSnap *s, int fd);
 int  path_held_of(s32 pid, int fd);      /* 1, 0, or -1 for a pid unknown */
+/* A pidfd_getfd another guest process asks of this one, on a host without
+ * the call (sys_proc.c, "pidfd_getfd by the target's emulator"): noted by
+ * the kick's handler (async-signal-safe), served where kicks are -- the run
+ * loop's boundary and the emulator's own waits (pidfd_relay_serve, which
+ * looks at one word when nothing is asked). */
+void pidfd_relay_note(s32 tid, int fd);
+void pidfd_relay_serve(void);
 /* Around a guest close of `fd` (install 0) or a dup3 onto it (install 1):
  * -EBADF for a close of a held number, else a token for held_unguard, which
  * the caller passes once the host call is done. A dup3 onto a held number

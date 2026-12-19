@@ -664,10 +664,11 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   probes run too (ARM64EMU_EMU_WRAP). Where it is refused the
 #                   emulator answers the guest's pidfd_open ENOSYS, and a test
 #                   of what a pidfd does has nothing to compare.
-#                   The rest of the family is asked for as well: waitid(P_PIDFD)
-#                   (5.4), pidfd_getfd (5.6) and PIDFD_NONBLOCK (5.10).
-#                   Android's 4.19 kernels have pidfd_open backported and none
-#                   of these.
+#                   The descriptor has to say which process it is for (fdinfo's
+#                   Pid:), which the emulator reads it by. The rest of the
+#                   family it serves where the host has not: waitid(P_PIDFD)
+#                   (5.4), pidfd_getfd (5.6) and PIDFD_NONBLOCK (5.10), none of
+#                   which Android's 4.19 kernels backported with pidfd_open.
 #
 #   set-ids         setgid/setuid reach the kernel at all. Android's app
 #                   seccomp filter traps both (host syscalls 144 and 146 on
@@ -1029,17 +1030,22 @@ EOF
         ;;
     pidfd) cat <<'EOF'
 #define _GNU_SOURCE
-#include <errno.h>
-#include <signal.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #include <unistd.h>
 int main(void) {
-#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
-    siginfo_t si;
-    int p = syscall(SYS_pidfd_open, getpid(), 04000);       /* PIDFD_NONBLOCK */
-    if (p < 0 || syscall(SYS_pidfd_getfd, p, 0, 0) < 0) return 1;
-    return syscall(SYS_waitid, 3, p, &si, WEXITED, 0) != -1 || errno != ECHILD;
+#ifdef SYS_pidfd_open
+    char path[64], buf[512];
+    int p = syscall(SYS_pidfd_open, getpid(), 0);
+    if (p < 0) return 1;
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", p);
+    int f = open(path, O_RDONLY);
+    ssize_t n = f < 0 ? -1 : read(f, buf, sizeof buf - 1);
+    if (n <= 0) return 1;
+    buf[n] = 0;
+    return !strstr(buf, "\nPid:");
 #else
     return 1;
 #endif

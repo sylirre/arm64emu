@@ -89,6 +89,10 @@ extern int g_sig_kicksig;
  * signal the host stopped it (ptracetab.c, pt_peek_stop; signal.c,
  * sig_kick_net). si_pid names the child. */
 #define PT_PEEKSTOP_MAGIC 0x50545053  /* "PTPS" */
+/* ...and a guest's pidfd_getfd on a host without the call, asking the
+ * target's emulator for one of its descriptors (sys_proc.c, "pidfd_getfd by
+ * the target's emulator"): si_pid the asking thread, si_uid the descriptor. */
+#define PT_GETFD_MAGIC 0x50544744     /* "PTGD" */
 /* The si_uid of the SIGCHLD a traced child's real parent is sent when the
  * child's death, held back from it until then, is released to it -- its
  * tracer collected it, or is gone (ptracetab.c, pt_release_held). An

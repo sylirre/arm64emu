@@ -16,6 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/statfs.h>
@@ -1864,6 +1868,43 @@ static long host_pidfd_open(s32 pid, int flags) {
 #endif
 }
 
+/* Pidfds on a host that makes them but has not the calls that came after:
+ * waitid's P_PIDFD (5.4) and pidfd_getfd (5.6) -- Android's 4.19, with
+ * pidfd_open and pidfd_send_signal backported for its lmkd, refuses the
+ * idtype EINVAL and the call ENOSYS. Each is served from what the
+ * descriptor names (fdinfo's Pid:, which that backport shows): the wait as
+ * one for the pid (sys_waitid), the descriptor by the target's own emulator
+ * (pidfd_getfd_relay). Asked once: a host with P_PIDFD looks the descriptor
+ * up before anything else, and a number nothing can be open at is EBADF
+ * there. ARM64EMU_PIDFD_FORCE_OLD makes any host such a one. */
+static int pidfd_force_old(void) {
+    static int v = -1;
+    int k = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (k < 0) {
+        k = getenv("ARM64EMU_PIDFD_FORCE_OLD") != NULL;
+        __atomic_store_n(&v, k, __ATOMIC_RELAXED);
+    }
+    return k;
+}
+
+static int host_waitid_pidfd(void) {
+    static int v = -1;
+    int k = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (k >= 0) return k;
+    if (pidfd_force_old()) {
+        k = 0;
+    } else {
+        int e = errno;
+        siginfo_t si;
+        long r = syscall(SYS_waitid, 3 /* P_PIDFD */, 0x7ffffff0, &si,
+                         WEXITED | WNOHANG, NULL);
+        k = !(r < 0 && errno == EINVAL);
+        errno = e;
+    }
+    __atomic_store_n(&v, k, __ATOMIC_RELAXED);
+    return k;
+}
+
 int pidfd_target(int fd, s32 *pid, int procdir_ok) {
     if (fd < 0) return -EBADF;
     char path[64], buf[1024];
@@ -1921,11 +1962,251 @@ SYSDEF(pidfd_open) {
     if (pid <= 0) return (u64)(s64)-EINVAL;
     if (!proctab_has_task(pid)) return (u64)(s64)-ESRCH;
     if (!proctab_has(pid)) return (u64)(s64)-EINVAL;   /* a thread, not a leader */
-    long lfd = host_pidfd_open(pid, flags ? O_NONBLOCK : 0);
+    /* PIDFD_NONBLOCK is 5.10's, and a host before it -- Android's 4.19,
+     * pidfds backported -- refuses it EINVAL. It is the descriptor's
+     * O_NONBLOCK, which fcntl sets as well, and which the waits read
+     * (sys_waitid). */
+    long lfd = flags && pidfd_force_old() ? -EINVAL
+             : host_pidfd_open(pid, flags ? O_NONBLOCK : 0);
+    if (lfd == -EINVAL && flags) {
+        lfd = host_pidfd_open(pid, 0);
+        if (lfd >= 0) fcntl((int)lfd, F_SETFL, O_NONBLOCK);
+    }
     if (lfd < 0) return (u64)(s64)lfd;
     int fd = (int)lfd;
     if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     return (u64)fd;
+}
+
+/* ---- pidfd_getfd by the target's emulator ----
+ *
+ * pidfd_getfd hands over another process's descriptor: the same open file
+ * description, O_CLOEXEC. A host without the call (before 5.6: Android's
+ * 4.19 makes pidfds and has not this) cannot be asked for it, and nothing
+ * else names another process's open file description -- a re-open of
+ * /proc/<pid>/fd/N makes a new one, or none (a socket, an eventfd). The
+ * emulator running the target holds it, at the same number, and passes it
+ * as SCM_RIGHTS does. The asking thread listens on an abstract stream
+ * socket named for it (relay_addr: a thread asks one thing at a time) and
+ * kicks the target, naming itself and the descriptor in the kick's siginfo
+ * (PT_GETFD_MAGIC; si_pid and si_uid, which every host carries); the
+ * target's handler notes the request (pidfd_relay_note), and the target
+ * answers where a kick is served -- the run loop's boundary, an emulator
+ * wait, a ptrace or group stop it is parked in (pidfd_relay_serve) --
+ * connecting to the name and sending the descriptor, or the EBADF its
+ * absence is, with the number it was asked for. Each end checks the other
+ * (SO_PEERCRED): the target that the listener is the guest process that
+ * asked, the asker that the answer came from the target and is for the
+ * number it asked about. A kick is sent again while no answer comes (a
+ * target whose table of requests was full drops one), so an answer may come
+ * twice; the asker takes the first. A target that does not answer in
+ * RELAY_MS -- frozen by the host, where no kick is served -- is EAGAIN, a
+ * refusal the kernel never gives; one gone meanwhile is ESRCH, and a zombie
+ * EBADF (fget_task finds no table). The permission is the emulator's ptrace
+ * attach rule, any guest process's (the host's would be the same uid's). */
+#define RELAY_N  16
+#define RELAY_MS 5000
+
+/* The requests noted and not yet answered. `to` is 0 for a free entry, -1
+ * while a handler fills it, then the pid it was asked of -- which a fork
+ * child, inheriting the table, is not, and drops. */
+static struct { s32 to, tid, fd; } g_relay[RELAY_N];
+static u32 g_relay_due;
+
+/* The answer: the number asked about, and 0 with the descriptor, or the
+ * errno without one. */
+struct relay_msg { s32 fd, err; };
+
+static socklen_t relay_addr(struct sockaddr_un *a, s32 tid) {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;   /* sun_path[0] NUL: abstract */
+    int n = snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "a64gfd.%u.%d",
+                     (unsigned)getuid(), (int)tid);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+}
+
+void pidfd_relay_note(s32 tid, int fd) {
+    s32 me = (s32)syscall(SYS_getpid);
+    for (int i = 0; i < RELAY_N; i++) {
+        s32 z = 0;
+        if (!__atomic_compare_exchange_n(&g_relay[i].to, &z, -1, 0, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_RELAXED))
+            continue;
+        g_relay[i].tid = tid;
+        g_relay[i].fd = fd;
+        __atomic_store_n(&g_relay[i].to, me, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_relay_due, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    /* None free: dropped, and asked again (pidfd_getfd_relay re-kicks). */
+}
+
+/* One request: the descriptor, or EBADF, to the guest process that asked.
+ * Never waits on the asker: a connect its backlog has no room for, which
+ * only a duplicate answer can meet, is dropped. */
+static void relay_answer(s32 tid, int fd) {
+    s32 tg = proctab_has(tid) ? tid : proctab_task_tgid(tid);
+    if (tg <= 0 || !proctab_has(tg)) return;          /* no guest of ours asked */
+    int err = 0;
+    if (fd < 0 || fd >= guest_fd_ceiling() || path_held(fd) || fcntl(fd, F_GETFD) < 0)
+        err = EBADF;
+    struct sockaddr_un a;
+    socklen_t al = relay_addr(&a, tid);
+    fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (s >= 0) {
+        struct ucred cr;
+        socklen_t cl = sizeof cr;
+        if (connect(s, (struct sockaddr *)&a, al) == 0 &&
+            getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
+            (s32)cr.pid == tg && cr.uid == getuid()) {
+            struct relay_msg msg = { fd, err };
+            struct iovec iov = { &msg, sizeof msg };
+            union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } cb;
+            struct msghdr mh;
+            memset(&mh, 0, sizeof mh);
+            memset(&cb, 0, sizeof cb);
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            if (!err) {
+                mh.msg_control = cb.b;
+                mh.msg_controllen = sizeof cb.b;
+                struct cmsghdr *ch = CMSG_FIRSTHDR(&mh);
+                ch->cmsg_level = SOL_SOCKET;
+                ch->cmsg_type = SCM_RIGHTS;
+                ch->cmsg_len = CMSG_LEN(sizeof(int));
+                memcpy(CMSG_DATA(ch), &fd, sizeof fd);
+            }
+            (void)sendmsg(s, &mh, MSG_NOSIGNAL);
+        }
+        close(s);
+    }
+    fdwin_leave();
+}
+
+void pidfd_relay_serve(void) {
+    if (!__atomic_load_n(&g_relay_due, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&g_relay_due, 0, __ATOMIC_RELEASE);
+    s32 me = (s32)getpid();
+    for (int i = 0; i < RELAY_N; i++) {
+        s32 to = __atomic_load_n(&g_relay[i].to, __ATOMIC_ACQUIRE);
+        if (to <= 0) continue;
+        s32 tid = g_relay[i].tid;
+        int fd = g_relay[i].fd;
+        if (!__atomic_compare_exchange_n(&g_relay[i].to, &to, 0, 0, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_RELAXED))
+            continue;   /* another thread of ours took it */
+        if (to == me) relay_answer(tid, fd);
+    }
+}
+
+/* The asking side: the new descriptor, or -errno. */
+static long pidfd_getfd_relay(CPU *c, s32 pid, int targetfd) {
+    if (proctab_zombie(pid)) return -EBADF;
+    if (pid == (s32)getpid()) {   /* one's own: a duplicate, as the kernel's is */
+        if (targetfd >= guest_fd_ceiling() || path_held(targetfd) ||
+            fcntl(targetfd, F_GETFD) < 0)
+            return -EBADF;
+        long nf = fcntl(targetfd, F_DUPFD_CLOEXEC, 0);
+        return nf < 0 ? -errno : nf;
+    }
+    s32 tid = (s32)g_tls.tid;
+    struct sockaddr_un a;
+    socklen_t al = relay_addr(&a, tid);
+    fdwin_enter();
+    int l = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (l >= 0 && (bind(l, (struct sockaddr *)&a, al) < 0 || listen(l, 4) < 0)) {
+        close(l);
+        l = -1;
+    }
+    if (l >= 0) fdheld_add(l);
+    fdwin_leave();
+    if (l < 0) return -EAGAIN;   /* the name is taken: by no emulator of ours */
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    si.si_signo = PTRACE_KICKSIG;
+    si.si_code = SI_QUEUE;
+    si.si_pid = (pid_t)tid;
+    si.si_uid = (uid_t)targetfd;
+    si.si_value.sival_int = PT_GETFD_MAGIC;
+    long res = 0;   /* 0: no answer yet */
+    u64 t0 = mono_ns() / 1000000, kicked = 0;
+    for (;;) {
+        u64 now = mono_ns() / 1000000;
+        if (!kicked || now - kicked >= 500) {   /* again, for a kick dropped */
+            if (syscall(SYS_rt_sigqueueinfo, (pid_t)pid, PTRACE_KICKSIG, &si) != 0) {
+                res = errno == ESRCH ? -ESRCH : -EAGAIN;
+                break;
+            }
+            kicked = now;
+        }
+        struct pollfd pf = { l, POLLIN, 0 };
+        if (poll(&pf, 1, 20) > 0) {
+            fdwin_enter();
+            int s = accept4(l, NULL, NULL, SOCK_CLOEXEC);
+            if (s >= 0) fdheld_add(s);
+            fdwin_leave();
+            if (s < 0) continue;
+            struct ucred cr;
+            socklen_t cl = sizeof cr;
+            struct relay_msg msg = { -1, 0 };
+            struct iovec iov = { &msg, sizeof msg };
+            union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } cb;
+            struct msghdr mh;
+            memset(&mh, 0, sizeof mh);
+            memset(&cb, 0, sizeof cb);
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            mh.msg_control = cb.b;
+            mh.msg_controllen = sizeof cb.b;
+            int from = getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
+                       (s32)cr.pid == pid && cr.uid == getuid();
+            /* The answer is sent with the connect, before the target goes
+             * on: only a peer that is no target of ours keeps it waiting. */
+            struct pollfd sp = { s, POLLIN, 0 };
+            ssize_t n = from && poll(&sp, 1, 1000) > 0
+                ? recvmsg(s, &mh, MSG_CMSG_CLOEXEC) : -1;
+            int got = -1;
+            for (struct cmsghdr *ch = n >= 0 ? CMSG_FIRSTHDR(&mh) : NULL; ch;
+                 ch = CMSG_NXTHDR(&mh, ch))
+                if (ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS &&
+                    ch->cmsg_len >= CMSG_LEN(sizeof(int)))
+                    memcpy(&got, CMSG_DATA(ch), sizeof got);
+            fdheld_close(s);
+            if (n == (ssize_t)sizeof msg && msg.fd == targetfd) {
+                if (msg.err) {
+                    if (got >= 0) close(got);
+                    res = -msg.err;
+                } else {
+                    res = got >= 0 ? got : -EBADF;
+                }
+                break;
+            }
+            if (got >= 0) close(got);   /* another request's: a late answer */
+            continue;
+        }
+        if (!proctab_has(pid)) { res = -ESRCH; break; }
+        if (proctab_zombie(pid)) { res = -EBADF; break; }
+        if (g_ptrace_kick) ptrace_service_kick(c);
+        fork_gate_pass(c->m);
+        /* Called out to a safepoint (execve's de_thread, exit_group): the
+         * thread goes there, and the call's result is nobody's. */
+        if (guest_stop_pending(c->m)) { res = -EINTR; break; }
+        if (mono_ns() / 1000000 - t0 > RELAY_MS) { res = -EAGAIN; break; }
+    }
+    fdheld_close(l);
+    if (res >= 0) {
+        /* The lowest free number, as the kernel's is: the listener's, maybe,
+         * which was ours while the answer came. */
+        long nf = fcntl((int)res, F_DUPFD_CLOEXEC, 0);
+        if (nf >= 0 && nf < res) {
+            close((int)res);
+            res = nf;
+        } else if (nf >= 0) {
+            close((int)nf);
+        }
+    }
+    return res;
 }
 
 /* pidfd_getfd(pidfd, targetfd, flags): a duplicate of another process's
@@ -1941,9 +2222,10 @@ SYSDEF(pidfd_open) {
  * asks what the kernel asks (ptrace_may_access, ATTACH_REALCREDS): a host
  * whose Yama scope admits no tracing of a non-descendant answers EPERM where
  * a kernel with the guest's own view might not. A host that has no
- * pidfd_getfd (before 5.6, or a seccomp filter over it) answers ENOSYS,
- * which its users probe for. The descriptor arrives as an SCM_RIGHTS one
- * does, of a class not known, which the memfd tier is told of. */
+ * pidfd_getfd (before 5.6, or a seccomp filter over it) answers ENOSYS, and
+ * the target's own emulator is asked instead (pidfd_getfd_relay). The
+ * descriptor arrives as an SCM_RIGHTS one does, of a class not known, which
+ * the memfd tier is told of. */
 SYSDEF(pidfd_getfd) {
     (void)a3; (void)a4; (void)a5;
     int pidfd = (int)(s32)a0, targetfd = (int)(s32)a1;
@@ -1955,19 +2237,25 @@ SYSDEF(pidfd_getfd) {
     if (targetfd < 0 || targetfd >= guest_fd_ceiling()) return (u64)(s64)-EBADF;
     /* That process's held descriptors are not open, to it (path.c). */
     if (path_held_of(pid, targetfd) > 0) return (u64)(s64)-EBADF;
+    /* The host's own call where it has one; where it has not (ENOSYS, a
+     * kernel before 5.6), the target's emulator, asked (pidfd_getfd_relay). */
+    static int host_none;
+    long lfd = -ENOSYS;
 #ifdef SYS_pidfd_getfd
-    sig_sigsys_expected(SYS_pidfd_getfd);
-    long lfd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0);
-    if (lfd < 0) return host_err();
+    if (!pidfd_force_old() && !__atomic_load_n(&host_none, __ATOMIC_RELAXED)) {
+        sig_sigsys_expected(SYS_pidfd_getfd);
+        lfd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0);
+        if (lfd < 0) lfd = -errno;
+        if (lfd == -ENOSYS) __atomic_store_n(&host_none, 1, __ATOMIC_RELAXED);
+    }
+#endif
+    if (lfd == -ENOSYS) lfd = pidfd_getfd_relay(c, pid, targetfd);
+    if (lfd < 0) return (u64)(s64)lfd;
     int fd = (int)lfd;
     if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     mfd_track_close(fd);   /* a fresh number: no stale class */
     mfd_track_recv(fd);
     return (u64)fd;
-#else
-    (void)c;
-    return (u64)(s64)-ENOSYS;
-#endif
 }
 
 /* CLONE_PIDFD, before the fork: the descriptor the child's pidfd will be
@@ -4551,6 +4839,30 @@ SYSDEF(waitid) {
     PtWaitSel sel = { PT_SEL_ANY, 0, 0 };
     int nonblock = 0;
     s32 who = 0;
+    /* A host whose waitid has no P_PIDFD (host_waitid_pidfd): the wait is the
+     * one for the process the descriptor names, as kernel_waitid_prepare
+     * makes it -- EBADF for a descriptor that is no pidfd, ECHILD for a
+     * process reaped already (fdinfo's -1), and WNOHANG for an O_NONBLOCK
+     * one, which says EAGAIN where it finds nothing (pidfd_nb). The host is
+     * asked by the pid, which the descriptor holds from reuse only while it
+     * is not reaped -- and the only reaper is this wait's caller. */
+    int pidfd_nb = 0;
+    if (idtype == P_PIDFD) {
+        /* The O_NONBLOCK rule is made here on every host: one from 5.4 to
+         * 5.9 has P_PIDFD and not the rule, and a descriptor whose flag
+         * pidfd_open set by fcntl (a host without PIDFD_NONBLOCK) has it. */
+        int fl = fcntl((int)id, F_GETFL);
+        pidfd_nb = fl >= 0 && (fl & O_NONBLOCK) && !((u32)options & G_WNOHANG);
+        if (!host_waitid_pidfd()) {
+            s32 p = 0;
+            int e = pidfd_target((int)id, &p, 0);
+            if (e < 0) return (u64)(s64)e;
+            if (p <= 0) return (u64)(s64)-ECHILD;
+            nonblock = fl >= 0 && (fl & O_NONBLOCK);
+            idtype = P_PID;
+            id = (id_t)p;
+        }
+    }
     if (idtype == P_PID) {
         who = (s32)id;
         sel.type = PT_SEL_PID;
@@ -4569,6 +4881,7 @@ SYSDEF(waitid) {
     /* A clone child is found only where the kernel's rule would find it, and
      * the host is never asked with __WCLONE (clonekid_wait_ok). */
     u32 hopts = host_wait_opts((u32)options);
+    if (pidfd_nb) hopts |= WNOHANG;
     int ck_any = 0;   /* a wait for any child the host cannot answer */
     {
         if (who > 0) {
@@ -4617,11 +4930,12 @@ SYSDEF(waitid) {
              * the wait4-less way to get a child's accounting. Kernel layout, so
              * see KRusage. */
             int held = ptrace_any_trace();   /* see wait4 */
+            u32 wopts = (u32)options | (pidfd_nb ? G_WNOHANG : 0);
             int r = held ? held_waitid(c->m, (int)idtype,
                                        idtype == P_PGID ? sel.id : (s32)id, &si,
-                                       (u32)options, hopts, &ru, ck_any)
+                                       wopts, hopts, &ru, ck_any)
                   : ck_any ? ck_waitid_any(c->m, (int)idtype, sel.id, &si,
-                                           (u32)options, &ru, 0)
+                                           wopts, &ru, 0)
                            : (int)syscall(SYS_waitid, (int)idtype, (int)id, &si,
                                           (int)hopts, &ru);   /* always taken:
                                                                * children_reaped */
@@ -4663,6 +4977,8 @@ SYSDEF(waitid) {
                 rusage_out_k(&g, &ru);
                 if (copy_to_guest(c, a4, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
             }
+            if (pidfd_nb && si.si_pid == 0)
+                return (u64)(s64)-EAGAIN;   /* O_NONBLOCK pidfd, nothing ready */
             int e = waitid_out(c, infop, &si);
             return e ? (u64)(s64)e : 0;
         }

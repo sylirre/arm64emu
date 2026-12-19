@@ -1860,6 +1860,7 @@ void sig_jc_park(CPU *c) {
         /* Untimed: any signal of ours -- a SIGCONT's capture, a kick --
          * interrupts it, and the capture of SIGCONT wakes it besides. */
         syscall(SYS_futex, &m->jc_contgen, FUTEX_WAIT_PRIVATE, g, NULL, NULL, 0);
+        pidfd_relay_serve();   /* a pidfd_getfd asked of us, stopped */
         if (g_ptrace_kick) {
             g_tls.jc_seen = __atomic_load_n(&m->jc_gseq, __ATOMIC_ACQUIRE) - 1;
             return;
@@ -2773,6 +2774,19 @@ static void sig_kick_net(int sig, siginfo_t *si, void *uctx) {
         if (g_sig_in_syscall) sig_kick_timer_arm();
         return;
     }
+    if (si->si_code == SI_QUEUE && si->si_value.sival_int == PT_GETFD_MAGIC) {
+        /* Another guest process's pidfd_getfd of one of our descriptors, on
+         * a host without the call (sys_proc.c): noted, and served where a
+         * kick is -- out of guest code and out of a blocked host syscall,
+         * restarted unseen, as an attach's kick is. */
+        pidfd_relay_note((s32)si->si_pid, (int)si->si_uid);
+        g_ptrace_kick = 1;
+        sig_selfintr();
+        sig_npend_raise();
+        jit_signal_interrupt();
+        if (g_sig_in_syscall) sig_kick_timer_arm();
+        return;
+    }
     if (si->si_code == SI_QUEUE && si->si_value.sival_int == FORKGATE_MAGIC) {
         /* A sibling's fork holding the thread group (sys_proc.c,
          * fork_quiesce): out of guest code to the run loop's boundary, and
@@ -3086,6 +3100,7 @@ static int rq_queue(const PendSig *p, int hs, int how, u32 *tok_out) {
              tok == DETHREAD_MAGIC || tok == FORKGATE_MAGIC ||
              tok == PT_STOPWAKE_MAGIC ||
              tok == PT_FOREIGN_MAGIC || tok == PT_PEEKSTOP_MAGIC ||
+             tok == PT_GETFD_MAGIC ||
              tok >> 16 == SIG_JC_TAG ||   /* a job-control descriptor's shape */
              tok >> 24 == SIG_CARRY_TAG);   /* ...or a carrier token's */
     slot->nonce = nonce;

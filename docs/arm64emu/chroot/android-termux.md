@@ -610,9 +610,12 @@ itself outside what it tests, and never read off a version number:
   emulator looks first whatever the host does; the native tier hands the call
   to the host's kernel, so `roname` asks which of the two it runs on.
 * A 4.19 Android kernel has `pidfd_open` backported and neither
-  `waitid(P_PIDFD)` nor `pidfd_getfd`, which the emulator does not make up for.
-  The `pidfd` probe asks for all of the family, so a test of what a pidfd does
-  skips there, naming it.
+  `waitid(P_PIDFD)`, `pidfd_getfd` nor `PIDFD_NONBLOCK`. The emulator serves
+  all three where the host refuses them (`ARM64EMU_PIDFD_FORCE_OLD` drives the
+  same path from a newer host), and the `pidfd` probe asks only for
+  `pidfd_open` and the `Pid:` its descriptor's fdinfo shows, which the
+  emulator reads it by. The native tier hands the calls to the host's kernel,
+  which answers them as it does.
 
 ### What the emulator answers for a 3.18 kernel
 
