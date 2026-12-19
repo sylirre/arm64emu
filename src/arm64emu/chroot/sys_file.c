@@ -5001,7 +5001,22 @@ SYSDEF(readahead) {
 #else
     n = syscall(SYS_readahead, (int)a0, SC_ARG64(a1), (long)(size_t)a2);
 #endif
-    return n < 0 ? host_err() : (u64)n;
+    if (n >= 0) return (u64)n;
+    /* A kernel from 5.x on refuses only a descriptor not open for reading
+     * (EBADF) and a file that is neither regular nor a block device (EINVAL),
+     * and hands the rest to fadvise(WILLNEED), which a file that cannot read
+     * ahead -- shmem, a memfd, procfs -- takes as a no-op. An older one
+     * (3.18) refuses those with EINVAL: no readpage to read ahead with. So on
+     * such a host a regular file's EINVAL is asked again as the advice. */
+    int e = errno;
+    struct stat st;
+    if (e == EINVAL && fstat((int)a0, &st) == 0 &&
+        (S_ISREG(st.st_mode) || S_ISBLK(st.st_mode))) {
+        int fr = posix_fadvise((int)a0, (off_t)(s64)a1, (off_t)a2, POSIX_FADV_WILLNEED);
+        return fr ? (u64)(s64)-fr : 0;
+    }
+    errno = e;
+    return host_err();
 }
 
 SYSDEF(sync_file_range) {

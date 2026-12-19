@@ -2446,7 +2446,12 @@ crashing guest can never corrupt IPC state.
 
 On a host whose kernel has `memfd_create` the guest call is forwarded 1:1 and
 seals are the kernel's own. A host without it (< 3.17 — the Android 7 class
-of device) is served by a fallback tier (`sys_misc.c`): the fd comes from an
+of device) is served by a fallback tier (`sys_misc.c`), and so is a memfd made
+with `MFD_ALLOW_SEALING` on a host whose own refuses `F_SEAL_FUTURE_WRITE`
+(< 5.1, a Galaxy S7's 3.18, asked once of a memfd of the emulator's own,
+`mfd_host_future_write`): the guest was told a kernel that has the seal, and
+the host's memfd took writes through it. One that cannot be sealed stays the
+kernel's there. The tier's fd comes from an
 unlinked file in the session's tmpfs backing dir, and everything the host
 cannot hold moves into the IPC broker daemon's **seal registry**
 (`proctab.c`), keyed by the backing file's `(dev,ino)` — seals are an inode

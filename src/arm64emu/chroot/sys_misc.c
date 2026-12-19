@@ -734,6 +734,34 @@ void mfd_stat_fixup(struct Machine *m, int fd, struct stat *st) {
     st->st_mode = (st->st_mode & ~(mode_t)07777) | ((mode_t)mode & 07777);
 }
 
+/* Does the host's memfd take F_SEAL_FUTURE_WRITE? A kernel before 5.1
+ * answers the seal EINVAL, so a guest told by a 6.x uname that it has one
+ * would get a memfd that refuses it -- and writes through it. On such a
+ * host a memfd that may be sealed at all (MFD_ALLOW_SEALING; the kernel's
+ * own refuse every seal otherwise) is the tier's, which keeps every seal
+ * itself; the rest stay the kernel's. Asked once, of a memfd of its own. */
+static int mfd_host_future_write(void) {
+    static int on = -1;
+    return PROBE_ONCE(on, ({
+        int v = 1;
+        fdwin_enter();   /* the probe memfd: ours, briefly (machine.h) */
+#if defined(__BIONIC__) && defined(SYS_memfd_create)
+        int p = (int)syscall(SYS_memfd_create, "a64-seal-probe",
+                             G_MFD_CLOEXEC | G_MFD_ALLOW_SEALING);
+#else
+        int p = memfd_create("a64-seal-probe", G_MFD_CLOEXEC | G_MFD_ALLOW_SEALING);
+#endif
+        if (p >= 0) {     /* none at all: the tier serves every memfd anyway */
+            if (fcntl(p, 1033 /* F_ADD_SEALS */, (int)G_F_SEAL_FUTURE_WRITE) < 0 &&
+                errno == EINVAL)
+                v = 0;
+            close(p);
+        }
+        fdwin_leave();
+        v;
+    }));
+}
+
 SYSDEF(memfd_create) {
     /* MFD_* flag values are arch-uniform, the fd is 1:1. The kernel caps the
      * name at 249 chars, so a string that overflows the buffer would be its
@@ -744,7 +772,8 @@ SYSDEF(memfd_create) {
     if (n == -ENAMETOOLONG) return (u64)(s64)-EINVAL;
     if (n < 0) return (u64)(s64)n;
     int r = -1;
-    if (!getenv("ARM64EMU_MEMFD_FORCE_FILE")) {
+    if (!getenv("ARM64EMU_MEMFD_FORCE_FILE") &&
+        (!((unsigned)a1 & G_MFD_ALLOW_SEALING) || mfd_host_future_write())) {
 #if defined(__BIONIC__) && defined(SYS_memfd_create)
         r = (int)syscall(SYS_memfd_create, name, (unsigned)a1);
 #else
