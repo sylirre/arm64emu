@@ -3263,8 +3263,32 @@ static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret) {
  *      O_APPEND, else EBADF -- a view's mode is the one the guest opened it
  *      in (PfFd.acc), a tier memfd's is its own descriptor's;
  *   3. no remap_file_range on the filesystem: EOPNOTSUPP.
- * A source that is not open is EBADF (fdget) ahead of all three, and that is
- * what the host answers for it whatever the destination is. */
+ * A source that is not open is EBADF (fdget) ahead of all three, which the
+ * caller has answered: the host's answer for it is not always that -- a
+ * kernel before 4.5 never looks, and Android's SELinux policy refuses an
+ * ioctl outside its whitelist (EACCES) before the kernel does. */
+/* ...and every pair on a host kernel before 4.5, which has no FICLONE of its
+ * own: the number is btrfs's private ioctl there, and any other file answers
+ * ENOTTY, where a later kernel takes the call for every file in the VFS
+ * (vfs_clone_file_range) and refuses it in the order above -- different
+ * superblocks EXDEV; then generic_file_rw_checks, a directory EISDIR and
+ * anything else that is not a regular file EINVAL, and the modes EBADF;
+ * then EOPNOTSUPP, for a filesystem that cannot remap, which every one but
+ * btrfs is there, and btrfs would have answered for itself. The source is
+ * known to be open. */
+static s64 reflink_pre45(int dst, int src) {
+    struct stat ds, ss;
+    if (fstat(dst, &ds) < 0 || fstat(src, &ss) < 0) return -EBADF;
+    if (ds.st_dev != ss.st_dev) return -EXDEV;
+    if (S_ISDIR(ss.st_mode) || S_ISDIR(ds.st_mode)) return -EISDIR;
+    if (!S_ISREG(ss.st_mode) || !S_ISREG(ds.st_mode)) return -EINVAL;
+    int dfl = fcntl(dst, F_GETFL), sfl = fcntl(src, F_GETFL);
+    if (dfl < 0 || sfl < 0) return -EBADF;
+    if ((sfl & O_ACCMODE) == O_WRONLY || (dfl & O_ACCMODE) == O_RDONLY || (dfl & O_APPEND))
+        return -EBADF;
+    return -EOPNOTSUPP;
+}
+
 static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
     int dacc = 0, sacc = 0;
     int dsyn = procfs_fd_synth(c->m, dst, &dacc);
@@ -3272,7 +3296,6 @@ static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
     int dm = !dsyn && mfd_resolve(c, dst, NULL, NULL, NULL) >= 0;
     int sm = !ssyn && mfd_resolve(c, src, NULL, NULL, NULL) >= 0;
     if (!dsyn && !ssyn && !dm && !sm) return 0;
-    if (fcntl(src, F_GETFD) < 0) return 0;              /* EBADF, from the host */
     /* One side a view, the other a host file: on the host's procfs it shares
      * the view's superblock (a passthrough /proc file), anywhere else not. */
     int dp = dsyn, sp = ssyn;
@@ -3380,10 +3403,15 @@ SYSDEF(ioctl) {
         u64 fr[4] = { a2, 0, 0, 0 };
         if (cmd == 0x4020940D && copy_from_guest(c, fr, a2, sizeof fr) < 0)
             return (u64)(s64)-EFAULT;
+        /* fdget of the source: no descriptor, or an O_PATH one. */
+        int sfl = fcntl((int)(u32)fr[0], F_GETFL);
+        if (sfl < 0 || (sfl & O_PATH)) return (u64)(s64)-EBADF;
         u64 ret;
         if (reflink_denied(c, (int)a0, (int)(u32)fr[0], &ret)) return ret;
         int r = cmd == 0x40049409 ? ioctl((int)a0, cmd, (unsigned long)a2)
                                   : ioctl((int)a0, cmd, fr);
+        if (r < 0 && errno == ENOTTY)          /* a kernel before 4.5 */
+            return (u64)reflink_pre45((int)a0, (int)(u32)fr[0]);
         if (r < 0) return host_err();
         /* A whole-file clone makes the destination the source's size, which
          * can shrink it under a mapping of it, exactly as ftruncate can: the

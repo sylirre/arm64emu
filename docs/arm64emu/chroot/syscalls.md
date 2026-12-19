@@ -2469,7 +2469,14 @@ tier memfd on either side are answered as a kernel answers for a memfd —
 `EOPNOTSUPP` between two memfds (shmem has no `remap_file_range`) — before
 the seals are even a question, since the host would otherwise clone a
 file's blocks into the backing under `F_SEAL_WRITE`, or the backing out
-into a file (`reflink_denied` in `sys_file.c`). Only the sites that can
+into a file (`reflink_denied` in `sys_file.c`). A source that is not open
+is `EBADF` ahead of all of it, answered before the host is asked: Android's
+policy refuses an ioctl outside its list with `EACCES` first. A host kernel
+before 4.5 has no `FICLONE` of its own — the number is btrfs's ioctl, and
+any other file answers `ENOTTY` — so its `ENOTTY` is followed by the later
+VFS's answer in its order (`reflink_pre45`): `EXDEV` across superblocks,
+`EISDIR`, `EINVAL` for what is not a regular file, `EBADF` for the modes,
+then `EOPNOTSUPP`. Only the sites that can
 introduce a tier memfd into a process mark the cache — creation, an
 `SCM_RIGHTS` receipt, `dup`, and a re-open through a `/proc` fd link
 (judged by the new descriptor's own link target, not by the path's
