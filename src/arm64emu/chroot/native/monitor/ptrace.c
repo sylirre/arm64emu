@@ -79,7 +79,10 @@ struct pt_link {
     u32 stop_sig;          /* WSTOPSIG of the current stop */
     u32 event;             /* PTRACE_EVENT_* of the current stop (0 = none) */
     u32 syscall_stop;      /* current stop is a syscall-entry/exit stop */
-    u32 attach_pending;    /* a tracer ATTACH/SEIZE'd us; adopt at the next stop point */
+    u32 attach_pending;    /* a tracer ATTACH/SEIZE'd us; adopt at the next stop
+                            * point: 1 pending, 2 claimed by the task adopting
+                            * it, 0 once adopted -- our catchers in -- or never
+                            * asked (a futex word: pt_attach_adopted) */
     u32 interrupt_pending; /* PTRACE_INTERRUPT */
     u32 stopsig_pending;   /* a stop signal to report as a cooperative group-stop */
     u32 seize;             /* attached with SEIZE (no initial SIGSTOP; group stops) */
@@ -2630,17 +2633,24 @@ void cng_pt_service_kick(struct cng_ucontext *uc) {
         /* A pending PTRACE_ATTACH/SEIZE keyed by this task's own tid. */
         struct pt_link *e = pt_find((s32)sys_gettid());
         if (!e || __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) <= 0 ||
-            !__atomic_load_n(&e->attach_pending, __ATOMIC_ACQUIRE))
+            __atomic_load_n(&e->attach_pending, __ATOMIC_ACQUIRE) != 1)
             return;
         /* The state first, the flag after: the tracer was told its attach
          * succeeded, so a slot that cannot be had (the host would not give
          * the page) leaves the attach pending for the next stop point rather
-         * than consumed with nothing to show for it. The flag is claimed,
-         * not cleared: a request carried by SIGSYS can be taken on this same
+         * than consumed with nothing to show for it. The flag is claimed
+         * (1 -> 2): a request carried by SIGSYS can be taken on this same
          * thread, nested over this one, and only one of the two may attach
-         * (each would stop the thread, and the tracer collects one stop). */
+         * (each would stop the thread, and the tracer collects one stop).
+         * It is cleared only once we are adopted, below: the tracer's
+         * ptrace() waits for that (pt_attach_adopted), and returned at the
+         * claim -- before our catchers were in, so a sibling the tracer
+         * then had raise a fatal signal died by the host's default action,
+         * which tells nobody the group's status. */
+        u32 one = 1;
         s = pt_self_get(1);
-        if (!s || !__atomic_exchange_n(&e->attach_pending, 0, __ATOMIC_ACQ_REL))
+        if (!s || !__atomic_compare_exchange_n(&e->attach_pending, &one, 2, 0,
+                                               __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             return;
         s->link = e;
         s->active = 1;
@@ -2658,6 +2668,7 @@ void cng_pt_service_kick(struct cng_ucontext *uc) {
         /* Adopted, our catchers in: the tracer's ptrace() may return
          * (pt_attach_adopted). A signal sent from here on is held by this
          * handler's mask, and delivered to them. */
+        __atomic_store_n(&e->attach_pending, 0, __ATOMIC_RELEASE);
         fx_wake(&e->attach_pending);
         /* Attached in a stop -- the host's, which the tracer woke us from,
          * or a traced sibling's group stop (pt_attach_stopped): the group
@@ -3428,14 +3439,16 @@ static void pt_attach_settle(struct pt_link *e, s32 tgid, int wake,
  * it when it can, as before. */
 static void pt_attach_adopted(struct pt_link *e, s32 tid) {
     for (int i = 0; i < 50; i++) {
-        if (!__atomic_load_n(&e->attach_pending, __ATOMIC_ACQUIRE))
+        /* 0 once adopted; 2 while the tracee adopts it, which is not yet */
+        u32 v = __atomic_load_n(&e->attach_pending, __ATOMIC_ACQUIRE);
+        if (!v)
             return;
         s32 par = 0;
         char st = pt_task_stat(tid, &par);
         if (!st || st == 'T' || st == 't' || st == 'Z' || st == 'X' ||
             st == 'x')
             return;
-        fx_wait(&e->attach_pending, 1, 20);
+        fx_wait(&e->attach_pending, v, 20);
     }
 }
 
@@ -3966,7 +3979,8 @@ static void pt_rekick_blocked(void) {
         s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
         if (t <= 0 || __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me)
             continue;
-        if (!__atomic_load_n(&e->attach_pending, __ATOMIC_ACQUIRE) &&
+        /* An attach claimed already is being adopted: no kick for it. */
+        if (__atomic_load_n(&e->attach_pending, __ATOMIC_ACQUIRE) != 1 &&
             !__atomic_load_n(&e->interrupt_pending, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&e->stopsig_pending, __ATOMIC_ACQUIRE))
             continue;

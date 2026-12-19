@@ -711,9 +711,14 @@ that carries it, and the tracer's `ptrace()` returns once it has: the kernel's
 makes the task a tracee before it returns, and a signal sent to it from then
 on reaches the tracer, an ignored one too. One sent before the adoption met
 the untraced task's disposition — a default `SIGCONT` right after a `SEIZE`
-was dropped, and its stop never came. The wait is short, and not made for a
-task that cannot take the kick (one the host keeps stopped, one on its way
-out), which adopts the attach when it can.
+was dropped, and its stop never came. Adopted means the tier's signal
+handlers are in, which are process-wide: until they are, a fatal signal a
+sibling takes is the host's default action, and the group's status never
+reaches the tracer (the tracee was reported killed by `SIGKILL`). The tracee
+claims the attach before it adopts it and lets the tracer go only after.
+The wait is short, and not made for a task that cannot take the kick (one
+the host keeps stopped, one on its way out), which adopts the attach when it
+can.
 
 A wait the
 `SIGSYS` handler polls for a tracer or a tracee is cut short by a signal the
