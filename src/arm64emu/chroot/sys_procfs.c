@@ -3151,6 +3151,12 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
         if (fd < 0) { *ret = synth_denied(); return 1; }
         if (put_pers(fd, m, ptid, self) < 0) {
             fdheld_close(fd);
+            /* A thread of ours the registry has let go of has exited, as the
+             * guest knows it -- its joiner may be the caller -- while its
+             * host thread is still on its way out, and the host file still
+             * there: gone, as the kernel's is once the task is released. A
+             * main thread is the group's leader, whose directory outlives it. */
+            if (self && ptid != (s32)getpid()) { *ret = -ENOENT; return 1; }
             return 0;   /* gone in between: the host file says so exactly */
         }
         return pf_hand(m, fd, PF_PERS, ptid, self, gflags, ret);
