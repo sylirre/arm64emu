@@ -77,6 +77,7 @@ struct uregs {
 #define NR_GETPID      172
 #define NR_EXECVE      221
 #define NR_OPENAT      56
+#define NR_CLONE       220
 #define BP_STEP_BACK   0 /* BRK leaves PC on the breakpoint itself */
 typedef unsigned int bp_word;
 #define BP_INSN ((bp_word)0xd4200000u) /* brk #0 */
@@ -95,6 +96,7 @@ struct uregs {
 #define NR_GETPID      39
 #define NR_EXECVE      59
 #define NR_OPENAT      257
+#define NR_CLONE       56
 #define BP_STEP_BACK   1 /* INT3 leaves RIP one past the trap byte */
 typedef unsigned char bp_word;
 #define BP_INSN ((bp_word)0xcc) /* int3 */
@@ -3354,7 +3356,12 @@ static void ct_leg(const char *name, int seize, int sys, int how,
             continue;
         int sig = WSTOPSIG(st), ev = st >> 16;
         if (sig == (SIGTRAP | 0x80)) {
-            /* A thread's first syscall stop: an entry. */
+            /* A thread's first syscall stop: an entry. A kernel before 5.3
+             * has no PTRACE_GET_SYSCALL_INFO to say so, and the call's
+             * number does: the thread's registers are its creator's at the
+             * clone, so the one exit stop it could have before an entry --
+             * the clone's -- is at the clone's number (clone3's, 435, came
+             * with 5.3 too). */
             if (t != pid && !g_ct[k].first_sys++) {
                 struct {
                     unsigned char op;
@@ -3363,12 +3370,17 @@ static void ct_leg(const char *name, int seize, int sys, int how,
                 memset(&info, 0, sizeof info);
                 long n = ptrace(PT_GET_SYSCALL_INFO, t, (void *)sizeof info,
                                 &info);
-                ct_line(k, n <= 0 ? "first syscall stop: unknown"
-                           : info.op == PT_SYSCALL_INFO_ENTRY
-                               ? "first syscall stop: entry"
-                           : info.op == PT_SYSCALL_INFO_EXIT
+                struct uregs r;
+                ct_line(k, n > 0 ? (info.op == PT_SYSCALL_INFO_ENTRY
+                                        ? "first syscall stop: entry"
+                                    : info.op == PT_SYSCALL_INFO_EXIT
+                                        ? "first syscall stop: exit"
+                                        : "first syscall stop: other")
+                           : getregs(t, &r) != 0
+                               ? "first syscall stop: unknown"
+                           : R_SYSNO(r) == NR_CLONE || R_SYSNO(r) == 435
                                ? "first syscall stop: exit"
-                               : "first syscall stop: other");
+                               : "first syscall stop: entry");
             }
             ptrace(req, t, 0, 0);
             continue;
