@@ -4402,6 +4402,56 @@ static int rename_mount_point(struct Machine *m, const PathPin *p1, const char *
     return 1;
 }
 
+/* Removing a name from a process's own /proc directories -- /proc/<pid>, a
+ * thread's /proc/<pid>/task/<tid>, and the fd directory of either -- is EPERM
+ * from 4.19 on (4.19, 5.15 and 7.0 measured), for any caller, ahead of the
+ * directory's permission; 3.18 asks the permission and answers EACCES.
+ * Everywhere else in /proc both answer EACCES. The guest's kernel is a 6.x,
+ * so on such a host an EACCES out of one of those directories is told as
+ * EPERM. `dfd` and `name` are what the host was asked; the name's directory
+ * is looked at only once the host has refused. */
+static int proc_pid_dir_name(const char *t) {
+    if (strncmp(t, "/proc/", 6)) return 0;
+    const char *p = t + 6;
+    for (int part = 0; part < 2; part++) {   /* <pid>, then task/<tid> */
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') p++;
+        if (!*p || !strcmp(p, "/fd")) return 1;
+        if (part || strncmp(p, "/task/", 6)) return 0;
+        p += 6;
+    }
+    return 0;
+}
+static int proc_pid_dir_eperm(int dfd, const char *name) {
+    const char *slash = strrchr(name, '/');
+    char dir[PATH_MAX];
+    int pd = dfd, own = -1, hit = 0;
+    if (slash) {
+        size_t n = slash == name ? 1 : (size_t)(slash - name);
+        if (n >= sizeof dir) return 0;
+        memcpy(dir, name, n);
+        dir[n] = 0;
+    }
+    fdwin_enter();   /* the name's directory: ours, briefly (machine.h) */
+    if (slash && (pd = own = openat(dfd, dir, O_PATH | O_DIRECTORY | O_CLOEXEC)) < 0) {
+        fdwin_leave();
+        return 0;
+    }
+    struct statfs fs;
+    if (fstatfs(pd, &fs) == 0 && fs.f_type == 0x9fa0 /* PROC_SUPER_MAGIC */) {
+        char link[64], t[PATH_MAX];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", pd);
+        ssize_t k = readlink(link, t, sizeof t - 1);
+        if (k > 0) {
+            t[k] = 0;
+            hit = proc_pid_dir_name(t);
+        }
+    }
+    if (own >= 0) close(own);
+    fdwin_leave();
+    return hit;
+}
+
 SYSDEF(unlinkat) {
     /* The one flag, judged before the name is even read (sys_unlinkat). A
      * stray bit used to be ignored and the file removed all the same. */
@@ -4448,6 +4498,8 @@ SYSDEF(unlinkat) {
 #endif
     int ur = unlinkat(pin.dfd, hn, flags);
     u64 e = ur < 0 ? host_err() : 0;
+    if (ur < 0 && e == (u64)(s64)-EACCES && proc_pid_dir_eperm(pin.dfd, hn))
+        e = (u64)(s64)-EPERM;
     path_unpin(&pin);
 #ifdef L2S_ENABLED
     /* A group whose data is on a :ro bind loses a writable name and keeps its

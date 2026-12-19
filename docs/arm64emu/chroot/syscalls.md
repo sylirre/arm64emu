@@ -1986,7 +1986,13 @@ then make the consequences the caller depends on true:
   the plain one: left unrecognized they fell through to the host files, handing
   the guest the emulator's own binary path, host cwd and full command line.
   Everything served this way is per-process, which is why a thread's own task
-  directory can be answered from the same `Machine`. And
+  directory can be answered from the same `Machine`. Removing a name from a
+  process's own directories — `/proc/<pid>`, a thread's `task/<tid>`, and the
+  `fd` directory of either — is `EPERM` from 4.19 on, whoever asks, and
+  `EACCES` on 3.18, which asks the directory's permission first (measured on
+  3.18, 4.19, 5.15 and 7.0; everywhere else in `/proc` all of them say
+  `EACCES`); a host's `EACCES` out of one of those directories is told as the
+  later kernel's `EPERM` (`proc_pid_dir_eperm` in `sys_file.c`). And
   `openat` diverts **synthesized files** (`sys_procfs.c`) to an in-memory guest
   view: `maps` (from the region list, PTE-true protections, `[heap]`/`[stack]`
   labels), `cmdline` (exec-time guest argv), `environ` (exec-time guest
