@@ -525,10 +525,12 @@ int cng_dethread_doomed(void) {
            __atomic_load_n(&g_dt_pid, __ATOMIC_RELAXED) == sys_getpid();
 }
 
-/* Exit as the kernel's de_thread kills: a SIGKILL, which a tracer of this
- * thread is shown, and the per-task ptrace state goes back with the task. */
+/* Exit as the kernel's de_thread kills: a SIGKILL, which ends the thread
+ * with its group's exit code (do_group_exit) -- none, for an exec: a tracer
+ * of this thread is shown an exit of 0 (measured), not the SIGKILL it used to
+ * be. The per-task ptrace state goes back with the task. */
 void cng_dethread_die(void) {
-    cng_pt_exit_report(9 /*SIGKILL*/);
+    cng_pt_exit_report(0);
     /* A guest thread of ours leaves through its start routine, as from an
      * exit of its own (thread.c), for its libc to end it. */
     if (cng_thread_unwinds())
@@ -946,6 +948,9 @@ static void cng_dethread(void) {
     g_dt_nleft = 0;
     __atomic_store_n(&g_dt_pid, pid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dt_killer, me, __ATOMIC_SEQ_CST);
+    /* Every sibling ends with the group's exit code, none for an exec: the
+     * status a tracer of one is shown when it finds it gone. */
+    cng_pt_group_exit(0);
     dt_told_map();
     for (unsigned spin = 0;; spin++) {
         int mark = spin % 10000 == 0; /* once a second */

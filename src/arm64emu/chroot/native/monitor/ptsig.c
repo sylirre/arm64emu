@@ -105,6 +105,7 @@ int cng_pt_sig_sa_restart(int sig) {
 static void pt_die_by_signal(int sig, struct cng_ucontext *uc) {
     if (uc && sig != SIG_KILL_)
         cng_pt_exit_stop(cng_pt_uregs(uc), sig);
+    cng_pt_group_exit(sig);
     cng_pt_exit_report(sig);
     struct pt_ksigaction dfl;
     memset(&dfl, 0, sizeof dfl);

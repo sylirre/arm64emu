@@ -173,6 +173,11 @@ else
     # stop (running or not), and a detach before any SIGCONT leaves it
     # stopped. The emulation attached it only once something continued it.
     pt_case seizestop
+    # The status a tracee its group's death ends is shown with -- the
+    # exit_group's code, the signal, 0 for an exec -- here for a thread
+    # SEIZE'd by its tid, whose group a thread nobody traces ends. The
+    # emulation reported such a death as SIGKILL.
+    pt_case groupexit
     # NT_ARM_SYSTEM_CALL, regs->syscallno: the call's number at its stops, -1
     # at every other, a write there lasting the way back to user space; and a
     # read cut short by a signal -- ERESTARTSYS at its exit stop, the signal's

@@ -114,6 +114,12 @@ struct pt_link {
      * tracer woke the process with a SIGCONT (pt_attach_settle). The tracee
      * adopts the attach into that group stop (cng_pt_service_kick). */
     u32 attach_stopped;
+    /* The status its thread group died with, an exit_group's or a fatal
+     * signal's, left by the thread that made the death (cng_pt_group_exit)
+     * in the link of every other traced thread of the group, with bit 16
+     * set: what the kernel's do_group_exit ends each of them with, and
+     * what pt_reap_dead reports for one killed so. */
+    u32 group_exit;
     /* PTRACE_GET_SYSCALL_INFO, published at each syscall stop. */
     u32 sc_op;
     s64 sc_nr; /* the in-flight syscall number: the arm64 kernel's regs->syscallno,
@@ -2125,6 +2131,21 @@ void cng_pt_exit_report(int wstatus) {
     cng_pt_wake_waiters();
 }
 
+void cng_pt_group_exit(int wstatus) {
+    if (!g_tab || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
+        return;
+    s32 me = (s32)sys_getpid(), self = (s32)sys_gettid();
+    for (int i = 0; i < PT_MAX; i++) {
+        struct pt_link *e = &g_tab->links[i];
+        s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+        if (t <= 0 || t == self || e->tgid != me ||
+            __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) <= 0)
+            continue;
+        __atomic_store_n(&e->group_exit, 0x10000u | ((u32)wstatus & 0xffff),
+                         __ATOMIC_RELEASE);
+    }
+}
+
 void cng_pt_wake_waiters(void) {
     if (!g_tab || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
         return;
@@ -3804,7 +3825,11 @@ static s32 pt_reap_dead(s32 wpid, int *status) {
         if (!__atomic_compare_exchange_n(&e->state, &was, PT_ST_EXITED, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
-        *status = 9; /* WIFSIGNALED(SIGKILL) */
+        /* Killed with its group, by a sibling's exit_group or fatal
+         * signal: the group's status, as do_group_exit gives every thread
+         * of it. SIGKILL only where nobody left one. */
+        u32 ge = __atomic_load_n(&e->group_exit, __ATOMIC_ACQUIRE);
+        *status = ge ? (int)(ge & 0xffff) : 9 /* WIFSIGNALED(SIGKILL) */;
         pt_free(e);
         return t;
     }

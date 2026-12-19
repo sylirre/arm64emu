@@ -3218,6 +3218,101 @@ static int sc_seizestop(void) {
     return 0;
 }
 
+/* A tracee that is one thread of a process, SEIZE'd by its tid, ended by
+ * its group's death, which another thread makes: an exit_group, a fatal
+ * signal it takes, an exec. The kernel's do_group_exit ends it with the
+ * group's status -- the exit_group's code, the signal, or 0 for an exec --
+ * and its tracer's wait reports that. The native tier reported it killed by
+ * SIGKILL, the one status nobody had published, and an exit_group of a
+ * thread nobody traced did not come to it at all. */
+static int g_ge_tid[2];
+
+static void *ge_thr(void *a) {
+    (void)a;
+    int tid = (int)syscall(SYS_gettid);
+    if (write(g_ge_tid[1], &tid, sizeof tid) != sizeof tid)
+        return 0;
+    for (;;)
+        pause();
+}
+
+static void ge_leg(const char *name, int how, const char *self) {
+    printf("%s\n", name);
+    int go[2];
+    if (pipe(go) != 0 || pipe(g_ge_tid) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]);
+        pthread_t b;
+        if (pthread_create(&b, 0, ge_thr, 0) != 0)
+            _exit(4);
+        char c;
+        while (read(go[0], &c, 1) < 0 && errno == EINTR)
+            ;
+        if (how == 1)
+            raise(SIGTERM);
+        else if (how == 2) {
+            /* Its hello would race the tracer's lines: not shown. */
+            int nul = open("/dev/null", O_WRONLY);
+            if (nul >= 0)
+                dup2(nul, 1);
+            execl(self, self, "hello", (char *)0);
+        }
+        _exit(7);
+    }
+    g_ss_kid = pid;
+    close(go[0]);
+    int tid = 0;
+    while (read(g_ge_tid[0], &tid, sizeof tid) < 0 && errno == EINTR)
+        ;
+    if (tid <= 0 || ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
+        printf("  seize failed %d\n", errno);
+        kill(pid, SIGKILL);
+        return;
+    }
+    if (write(go[1], "g", 1) != 1)
+        printf("  go: failed\n");
+    close(go[1]);
+    int st;
+    for (;;) {
+        pid_t t = waitpid(tid, &st, __WALL);
+        if (t < 0) {
+            if (errno == EINTR)
+                continue;
+            printf("  wait: errno %d\n", errno);
+            break;
+        }
+        if (WIFEXITED(st)) {
+            printf("  thread exited %d\n", WEXITSTATUS(st));
+            break;
+        }
+        if (WIFSIGNALED(st)) {
+            printf("  thread killed by %d\n", WTERMSIG(st));
+            break;
+        }
+        printf("  thread stop %d event %d\n", WSTOPSIG(st), st >> 16);
+        ptrace(PTRACE_CONT, tid, 0, 0);
+    }
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    if (WIFEXITED(st))
+        printf("  process exited %d\n", WEXITSTATUS(st));
+    else if (WIFSIGNALED(st))
+        printf("  process killed by %d\n", WTERMSIG(st));
+    close(g_ge_tid[0]);
+    close(g_ge_tid[1]);
+}
+
+static int sc_groupexit(const char *self) {
+    signal(SIGALRM, ss_alarm);
+    alarm(40);
+    ge_leg("another thread's exit_group", 0, self);
+    ge_leg("a SIGTERM another thread takes", 1, self);
+    ge_leg("another thread's exec", 2, self);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "hello")) {
@@ -3315,6 +3410,8 @@ int main(int argc, char **argv) {
         return sc_jobctl();
     if (!strcmp(s, "seizestop"))
         return sc_seizestop();
+    if (!strcmp(s, "groupexit"))
+        return sc_groupexit(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(s, "threadafter"))
         return sc_threadafter();
     if (!strcmp(s, "forkafter"))

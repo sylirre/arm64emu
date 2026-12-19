@@ -7599,8 +7599,9 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
 
     /* exit is trapped for every thread, since a guest thread of ours leaves
      * through its start routine (thread.c) -- after the tracer has had the
-     * death, which is the rest of this: exit_group is trapped only on a tracee
-     * (the trap-everything filter). PTRACE_EVENT_EXIT first if it asked for
+     * death, which is the rest of this. exit_group is trapped for every
+     * thread too: it ends the others with its status, which a tracer of one
+     * is shown (cng_pt_group_exit). PTRACE_EVENT_EXIT first if it asked for
      * one, then either a synthetic exit in the registry or a plain link drop
      * when the tracer is our parent and reaps us for real. The leader's exit,
      * and every exit_group, is the kernel's. */
@@ -7610,6 +7611,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         struct cng_uregs *ur = cng_pt_cur_regs(); /* either tier's frame */
         if (ur)
             cng_pt_exit_stop(ur, wstatus);
+        if (nr == __NR_exit_group)
+            cng_pt_group_exit(wstatus);
         cng_pt_exit_report(wstatus);
         if (nr == __NR_exit && cng_thread_unwinds())
             cng_thread_exit();

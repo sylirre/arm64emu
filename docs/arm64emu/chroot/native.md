@@ -723,10 +723,17 @@ under an `SA_RESTART` handler, `EINTR` without one.
 A stop does not keep a tracee alive: a `SIGKILL` ends it, and so does the
 `exit_group` of another thread of its process. A request waits for the parked
 tracee's answer, so the wait looks whether there is still one to give it, and
-is `ESRCH` when there is not (`pt_cmd`), as `ptrace_check_attach` is; a tracee
-that is no child of the tracer's and died so is reported to its wait killed by
-`SIGKILL`, the one status nobody published (`pt_reap_dead`). The threads a
-tracee makes are not followed: `PTRACE_O_TRACECLONE` covers a clone that makes
+is `ESRCH` when there is not (`pt_cmd`), as `ptrace_check_attach` is. A
+tracee that is no child of the tracer's and died so is reported to its wait
+(`pt_reap_dead`) with the status the kernel's `do_group_exit` ends every thread
+of a dying group with: the `exit_group`'s code, the fatal signal, or 0 for the
+threads an exec ends. The thread that makes the death leaves it in the link of
+every other traced thread of its group (`cng_pt_group_exit`) — an
+`exit_group` is trapped in every thread for it, traced or not, once a process.
+`SIGKILL` is reported only where nobody left one; it used to be every such
+death's.
+
+The threads a tracee makes are not followed: `PTRACE_O_TRACECLONE` covers a clone that makes
 a process, so `strace -f` shows a threaded program's main thread and not the
 threads it starts.
 

@@ -226,6 +226,14 @@ void cng_pt_fork_child(struct cng_uregs *r, int event);
 void cng_pt_exit_stop(struct cng_uregs *r, int wstatus);
 void cng_pt_exit_report(int wstatus);
 
+/* The death of the calling thread's whole group, by its exit_group or a
+ * fatal signal, made by this thread: `wstatus` as above. The kernel ends
+ * every other thread of the group with that status (do_group_exit), and a
+ * tracer of one is told so. Ours die of the host's SIGKILL, which publishes
+ * nothing; the status goes into the link of each traced one for the
+ * tracer's wait to report when it finds the thread gone (pt_reap_dead). */
+void cng_pt_group_exit(int wstatus);
+
 /* Wake every tracer polling in wait4 (a guest process died). */
 void cng_pt_wake_waiters(void);
 

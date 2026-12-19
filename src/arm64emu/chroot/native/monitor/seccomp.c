@@ -482,7 +482,7 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
 
     /* Build the trapped syscall list (path set + SysV IPC set, plus the id set
      * when faking, plus the conditional entries below). */
-    int nr[NPATH + NIPC + NID + NROFD + 16];
+    int nr[NPATH + NIPC + NID + NROFD + 17];
     int nsys = 0;
     for (int i = 0; i < NPATH; i++)
         nr[nsys++] = path_syscalls[i];
@@ -563,9 +563,13 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
      * routine; sigaltstack, since such a thread's kernel alternate stack
      * is ours while the guest has none; and set_tid_address, since its
      * clear_child_tid may be ours to keep where the host's libc has the
-     * kernel's. */
+     * kernel's. exit_group, once a process: the status every other thread
+     * of it ends with, which a tracer of one is shown (ptrace.c,
+     * cng_pt_group_exit) -- from a thread nobody traces as well, which has
+     * no trap-everything filter to hand it over. */
     nr[nsys++] = __NR_clone;
     nr[nsys++] = __NR_exit;
+    nr[nsys++] = __NR_exit_group;
     nr[nsys++] = __NR_sigaltstack;
     nr[nsys++] = __NR_set_tid_address;
 
