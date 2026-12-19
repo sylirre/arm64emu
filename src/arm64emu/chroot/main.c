@@ -310,6 +310,11 @@ static void help(void) {
                         "kernel before 4.16 does, so that the emulator's "
                         "marks on a queued siginfo are made whole again from "
                         "what is left (the tier such a host is served by)."},
+        {"ARM64EMU_SIGQUEUE_FORCE_INBOX", "Send a queued siginfo whose code "
+                        "is not negative and that has a payload through the "
+                        "receiver's registry inbox, as on a kernel before 4.16, "
+                        "which hands on only the pid and the uid of such a "
+                        "code (the tier such a host is served by)."},
         {"ARM64EMU_NOCLDWAIT_FORCE_EMULATE", "Reap an SA_NOCLDWAIT parent's "
                         "children and drop an SA_NOCLDSTOP parent's stop "
                         "notices in the emulator instead of leaving it to the "

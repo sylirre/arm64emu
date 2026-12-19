@@ -2389,6 +2389,27 @@ for base in sigqwide; do
     fi
 done
 
+# ---- a queued siginfo cut to its pid and uid: inbox tier ----
+# A kernel before 4.16 copies a siginfo out by the class of its code, and a
+# code a process queued itself that is not negative has none: the pid and the
+# uid arrive, and what lies past them -- a seccomp-dressed SIGSYS's syscall
+# and arch -- does not (a Galaxy S7's 3.18 read si_syscall 0). On such a host
+# the emulator sends one through the receiver's inbox (signal.c,
+# sig_probe_poscut); ARM64EMU_SIGQUEUE_FORCE_INBOX sends them that way on any
+# host, and sigsysqueue's and sigqwide's lines must still be the oracle's.
+for base in sigsysqueue sigqwide; do
+    SQBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
+    [ -x "$SQBIN" ] && rec_have "$SQBIN" || continue
+    out_q=$(oracle_run "$SQBIN" 2>/dev/null); rc_q=$?
+    out_e=$(ARM64EMU_SIGQUEUE_FORCE_INBOX=1 timeout -k 5 60 "$EMU" chroot / "$SQBIN" 2>/dev/null); rc_e=$?
+    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+        pass=$((pass+1)); echo "PASS c/${base}(inbox tier)"
+    else
+        diff_verdict "c/${base}(inbox tier)" "$out_q" "$rc_q" \
+                     "$out_e" "$rc_e" "" "$SQBIN"
+    fi
+done
+
 # ---- grown file mappings: pipe-probe fallback tier ----
 # A page a file has since grown into is filled lazily, and whether the kernel
 # will hand it over is asked without faulting -- process_vm_readv normally,

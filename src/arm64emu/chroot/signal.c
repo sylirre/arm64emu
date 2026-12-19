@@ -955,6 +955,8 @@ static int g_sig_sicode_ok = 1;   /* a private si_code, si_errno and si_value
 static int g_sig_chld_delay;      /* ARM64EMU_SIGCHLD_DELAY, ms (sig_chld_notice) */
 static int g_sig_nocld_ok = 1;    /* SA_NOCLDWAIT reaps and SA_NOCLDSTOP
                                    * spares the notices */
+static int g_sig_poscut;          /* a queued siginfo with a code >= 0 arrives
+                                   * with its pid and uid alone (sig_probe_poscut) */
 static int g_sig_sfd16;           /* a signalfd hands si_code back as its low
                                    * sixteen bits (1), or is made to (2):
                                    * sig_probe_sfd16, sig_sfd_code */
@@ -1168,6 +1170,7 @@ int sig_carry_send(s32 tgid, s32 tid, int pidfd, int hs, int gsig, int jc,
     if (hs <= 0) return 0;   /* a null signal carries nothing */
     if ((u64)(uintptr_t)value == value &&
         !(jc == SIG_CARRY_QUEUED && code <= -SIG_CODE_BAND) &&
+        !(jc == SIG_CARRY_QUEUED && code >= 0 && value && g_sig_poscut) &&
         (g_sig_sicode_ok ||
          (jc == SIG_CARRY_PLAIN && !tid && code == SI_QUEUE && !err)))
         return 0;
@@ -1610,9 +1613,52 @@ static int sig_probe_procpnd(void) {
     return trust;
 }
 
+/* ...and what it hands on of a code of its own that is not negative, which
+ * a process may queue itself (rt_sigqueueinfo's rule): a SIGSYS dressed as a
+ * seccomp trap, si_code 1, with the syscall and the arch past the pid. A
+ * kernel before 4.16 copied a siginfo out by the class of its code
+ * (copy_siginfo_to_user, __SI_MASK), and a code a process wrote has none --
+ * __SI_KILL, the pid and the uid -- so everything after them never arrived:
+ * the guest's handler read si_syscall 0 on a Galaxy S7's 3.18. A later kernel
+ * copies the whole siginfo whatever the code. So it is asked, once, as the
+ * probes above are; where the payload does not come back, a queued siginfo
+ * with such a code and a payload goes through the receiver's inbox
+ * (sig_carry_send), which carries it whole. ARM64EMU_SIGQUEUE_FORCE_INBOX
+ * sends them that way on any host. */
+static int sig_probe_poscut(void) {
+    if (getenv("ARM64EMU_SIGQUEUE_FORCE_INBOX")) return 1;
+    int sig = g_sig_kicksig;
+    struct sigaction ign, old;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;   /* nothing left over can ever act */
+    if (sigaction(sig, &ign, &old) != 0) return 0;
+    sigset_t one, prev;
+    sigemptyset(&one);
+    sigaddset(&one, sig);
+    sigprocmask(SIG_BLOCK, &one, &prev);   /* blocked: queued, ignored or not */
+    siginfo_t si, got;
+    memset(&si, 0, sizeof si);
+    si.si_signo = sig;
+    si.si_code = 1;                        /* ours to claim: to ourselves */
+    si.si_pid = getpid();
+    si.si_uid = getuid();
+    si.si_value.sival_int = 0x1234567;
+    int cut = 0;
+    if (syscall(SYS_rt_sigqueueinfo, (pid_t)getpid(), sig, &si) == 0) {
+        struct timespec zero = { 0, 0 };
+        memset(&got, 0, sizeof got);
+        if (syscall(SYS_rt_sigtimedwait, &one, &got, &zero, (size_t)8) == sig)
+            cut = got.si_value.sival_int != si.si_value.sival_int;
+    }
+    sigprocmask(SIG_SETMASK, &prev, NULL);   /* anything left is discarded */
+    sigaction(sig, &old, NULL);
+    return cut;
+}
+
 static void sig_probe_host(void) {
     g_sig_sicode_ok = sig_probe_sicode();
     if (g_sig_sicode_ok) g_sig_sfd16 = sig_probe_sfd16();
+    if (g_sig_sicode_ok) g_sig_poscut = sig_probe_poscut();
     g_sig_nocld_ok = sig_probe_nocld();
     if (!g_sig_sicode_ok) g_sig_pnd_trust = sig_probe_procpnd();
     const char *d = getenv("ARM64EMU_SIGCHLD_DELAY");

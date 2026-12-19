@@ -1084,6 +1084,18 @@ reads it back as a mark's there. `ARM64EMU_SIGNALFD_FORCE_CODE16` cuts the
 code as such a kernel does, on any host, and the suite runs `sigpoll` and
 `c/sigqwide` over it (`(short-code tier)`).
 
+The same kernels hand on less of a queued siginfo whose code is not negative,
+which a process may queue itself: before 4.16 it is copied out by the class
+of its code, and a code a process wrote has none, so it goes out as a kill's
+— the pid and the uid, and nothing past them. A seccomp-dressed `SIGSYS`
+(code 1) lost its `si_syscall` and `si_arch` that way on a Galaxy S7's 3.18.
+Another startup probe queues one to itself and reads it back
+(`sig_probe_poscut`); where the payload does not come back, such a siginfo
+that carries one goes through the receiver's inbox, which carries it whole
+(`sig_carry_send`). `ARM64EMU_SIGQUEUE_FORCE_INBOX` sends them that way on any
+host, and the suite runs `c/sigsysqueue` and `c/sigqwide` over it
+(`(inbox tier)`).
+
 Kept as is everywhere: the siginfo
 the inbox and the job-control carriers bring, which only a guest sends, with
 the sender's real uid in it for a `kill`. And the siginfos a ptrace stop
