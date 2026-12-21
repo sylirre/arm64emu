@@ -24,8 +24,12 @@
  * Self-checking: the block is what a real kernel prints for this program
  * (compile it natively to see), and qemu-user is no oracle here -- it hands
  * the host an ordinary file for /proc/self/maps. Run plain and over the tier
- * (ARM64EMU_MEMFD_FORCE_FILE=1); the rows must not depend on which backing the
- * host let the emulator use, nor on the filesystem under it. */
+ * (ARM64EMU_MEMFD_FORCE_FILE=1), and with the re-open refused as Android's
+ * policy refuses it (ARM64EMU_OWNFD_FORCE_DENY=1), where the emulator's own
+ * description of the memfd answers (sys_ofd.c) -- it used to be a read-only
+ * sealed copy, which failed the m2ro/m2ap/reopen rows on every phone; the
+ * rows must not depend on which backing the host let the emulator use, nor
+ * on the filesystem under it. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

@@ -636,8 +636,9 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   emulator hands its host such an argument as it stands
 #                   (sys_file.c, SYSDEF(ioctl)) for the kernel to decide.
 #
-# One more names not an interposer's defect but a host kernel's vintage, since
-# the emulator answers the guest by asking the host to do the same thing:
+# Three more name not an interposer's defect but a host kernel's vintage,
+# since the emulator answers the guest by asking the host to do the same
+# thing:
 #
 #   mremap-dontunmap-file   mremap(MREMAP_MAYMOVE|MREMAP_DONTUNMAP) of a
 #                   private FILE mapping, a 5.13 kernel's (5.7 took anonymous
@@ -645,6 +646,10 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   private file mapping with the host's own, since a fresh
 #                   private mapping of the file for the range left behind
 #                   would need a descriptor nothing keeps.
+#   copy-file-range copy_file_range(2), a 4.5 kernel's, and
+#   preadv2         preadv2/pwritev2, a 4.6 kernel's: a Galaxy S7's 3.18 and
+#                   the armv7 rig's 3.1 have neither, and the emulator hands
+#                   the guest's call to the host (ENOSYS there).
 #
 # And one more names what the host's /proc can tell:
 #
@@ -656,7 +661,7 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   holds pending signals in queues of its own, or a host
 #                   without that file, cannot say.
 #
-# And two name what the host lets the emulator do at all:
+# And three name what the host lets the emulator do at all:
 #
 #   pidfd           pidfd_open works: a kernel since 5.3, and no sandbox that
 #                   refuses it -- the Android app sandbox's seccomp filter
@@ -677,6 +682,16 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   whatever the emulator does, and a test of one doing so has
 #                   nothing to check. Asked of the ids the caller already has,
 #                   which a kernel always grants.
+#
+#   memfd-lock      a lock on a memfd is granted. Android's SELinux policy
+#                   refuses every one -- F_SETLK, F_OFD_SETLK and flock, a
+#                   read lock or a write one -- with EACCES (a Zenfone 10's, a
+#                   Pixel 5's and a Galaxy S7's alike), where a kernel grants
+#                   it; the emulator hands a guest's lock to the host, whose
+#                   answer that is, and a test of a lock that is taken has
+#                   nothing to compare. A host with no memfd_create passes:
+#                   the emulator's memfds are then files of its own tier,
+#                   which lock.
 #
 # One more names a rule the host kernel follows rather than a call it has:
 #
@@ -1154,6 +1169,50 @@ int main(void) {
     if (write(p[1], "x", 1) != 1) return 1;
     for (int i = 0; i < 1000 && got < 0; i++) usleep(1000);
     return got != p[0];
+}
+EOF
+        ;;
+    memfd-lock) cat <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(void) {
+#ifdef SYS_memfd_create
+    int m = (int)syscall(SYS_memfd_create, "a64-lock-probe", 1 /*MFD_CLOEXEC*/);
+    if (m < 0) return 0;   /* no memfd: the tier's files, which lock */
+    struct flock l = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_len = 1 };
+    return fcntl(m, F_SETLK, &l) < 0 && errno == EACCES;
+#else
+    return 0;
+#endif
+}
+EOF
+        ;;
+    copy-file-range) cat <<'EOF'
+#include <errno.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(void) {   /* EBADF where the call exists */
+#ifdef SYS_copy_file_range
+    return syscall(SYS_copy_file_range, -1, 0, -1, 0, 1, 0) < 0 && errno == ENOSYS;
+#else
+    return 1;
+#endif
+}
+EOF
+        ;;
+    preadv2) cat <<'EOF'
+#include <errno.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(void) {   /* EBADF where the call exists */
+#ifdef SYS_preadv2
+    return syscall(SYS_preadv2, -1, 0, 0, 0, 0, 0) < 0 && errno == ENOSYS;
+#else
+    return 1;
+#endif
 }
 EOF
         ;;

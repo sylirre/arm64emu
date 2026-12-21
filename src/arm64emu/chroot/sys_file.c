@@ -1116,128 +1116,6 @@ int l2s_deref_pin(struct Machine *m, PathPin *p) {
 #endif
 }
 
-/* Copy `from` into `to`, data extents only. The copy is bounded by what the
- * guest itself WROTE, not by the size it gave the file: a memfd is sparse, and
- * a guest can ftruncate one to a terabyte for the price of a syscall. Reading
- * that through to EOF used to be a terabyte of zeros read and written --
- * minutes of the emulator's time, and every hole made real in the snapshot,
- * which is the host's memory, on a request the guest can repeat at will. So
- * the copy walks the file's data extents (SEEK_DATA/SEEK_HOLE, which shmem
- * has had since 3.8, and the tier's backing filesystems too), copies those,
- * and sets the length once at the end, leaving the holes holes. A filesystem
- * that cannot answer SEEK_DATA (EINVAL) is copied through, as before; ENXIO
- * is the end of the data. What remains is proportional to the guest's own
- * writes, which it paid for in the same currency. Returns 0 or -1. */
-static int snapshot_data(int from, int to) {
-    struct stat st;
-    if (fstat(from, &st) < 0) return -1;
-    char buf[65536];
-    off_t off = 0, size = st.st_size;
-    while (off < size) {
-        off_t dstart = lseek(from, off, SEEK_DATA);
-        if (dstart < 0) {
-            if (errno == ENXIO) break;              /* holes to the end */
-            if (errno != EINVAL) return -1;
-            dstart = off;                           /* no extent map: all data */
-        }
-        off_t dend = lseek(from, dstart, SEEK_HOLE);
-        if (dend < 0) {
-            if (errno != EINVAL) return -1;
-            dend = size;
-        }
-        for (off = dstart; off < dend; ) {
-            size_t want = (size_t)(dend - off) < sizeof buf ? (size_t)(dend - off) : sizeof buf;
-            ssize_t rd = pread(from, buf, want, off);
-            if (rd == 0) break;                     /* shrunk under us */
-            if (rd < 0 || pwrite(to, buf, (size_t)rd, off) != rd) return -1;
-            off += rd;
-        }
-        off = dend;
-    }
-    /* The length the guest set, holes included; a file resized meanwhile is
-     * left the length it has now, as a plain copy would have found it. */
-    if (fstat(from, &st) < 0) return -1;
-    return ftruncate(to, st.st_size);
-}
-
-/* Fallback when the host refuses to re-open one of our own fds by path:
- * Android's SELinux denies opening /proc/self/fd/N when N is a memfd (sealed
- * or not, EACCES), and apk-tools' triggers are scripts in a sealed memfd that
- * the interpreter re-opens exactly that way. Read access can still be granted
- * faithfully: snapshot the contents into a fresh anonymous object and seal it,
- * so writes keep failing (as they would on apk's own sealed original). Gated
- * on the link target actually naming a memfd -- a plain file's EACCES stays
- * the host's answer, keeping normal permission semantics intact.
- *
- * BOTH ends of that have to work on a host with no memfd_create, where the
- * guest's memfds are the fallback tier's unlinked files (sys_misc.c): the link
- * then names a backing file rather than "/memfd:...", and the snapshot has to
- * be another such file, whose seals the broker registry holds because the host
- * cannot. Reading the link into 64 bytes was the other half of that -- a
- * backing path does not fit, so the tier's own memfds failed the gate on the
- * spelling alone. *tiered says the returned fd needs the emulator's seal
- * enforcement, since the host will not refuse a write to a plain file.
- * Returns the new fd, or -1 with errno for host_err(). */
-static int own_memfd_reopen(CPU *c, int own, int gflags, int *tiered) {
-#ifndef F_ADD_SEALS
-#define F_ADD_SEALS (1024 + 9)
-#endif
-    char link[64], tgt[PATH_MAX];
-    *tiered = 0;
-    snprintf(link, sizeof link, "/proc/self/fd/%d", own);
-    ssize_t tn = readlink(link, tgt, sizeof tgt - 1);
-    if (tn < 8) { errno = EACCES; return -1; }
-    tgt[tn] = 0;
-    if (memcmp(tgt, "/memfd:", 7) && !strstr(tgt, "/a64-memfd.")) {
-        errno = EACCES;
-        return -1;
-    }
-    if ((gflags & O_ACCMODE) != O_RDONLY || (gflags & G_O_DIRECTORY)) {
-        errno = EACCES;
-        return -1;
-    }
-    struct stat st;
-    if (fstat(own, &st) < 0 || !S_ISREG(st.st_mode)) { errno = EACCES; return -1; }
-    /* Held while the copy is made -- the guest gets the number only once
-     * the snapshot is complete (machine.h, "the emulator's own
-     * descriptors"); forgotten, not closed, on the way out. */
-    fdwin_enter();
-#if defined(__BIONIC__) && defined(SYS_memfd_create)
-    int nfd = (int)syscall(SYS_memfd_create, "fdreopen", 2 /* MFD_ALLOW_SEALING */);
-#else
-    int nfd = memfd_create("fdreopen", MFD_ALLOW_SEALING);
-#endif
-    if (nfd < 0) {
-        nfd = a64_mfdfile(0);                    /* the tier's own backing */
-        if (nfd < 0) { fdwin_leave(); errno = EACCES; return -1; }
-        *tiered = 1;
-    }
-    fdheld_add(nfd);
-    fdwin_leave();
-    if (snapshot_data(own, nfd) < 0) {
-        fdheld_close(nfd);
-        errno = EACCES;
-        return -1;
-    }
-    if (*tiered) {
-        /* Sealed where the seals live for this tier. Without the registry
-         * there is nothing to enforce them, and handing back a writable
-         * snapshot of a sealed original would be worse than refusing. */
-        if (mfdbroker_reg(c->m, nfd, 0xf /* SEAL|SHRINK|GROW|WRITE */,
-                          "fdreopen") < 0) {
-            fdheld_close(nfd);
-            errno = EACCES;
-            return -1;
-        }
-    } else {
-        /* Seal best-effort: still a correct read-only view if the kernel
-         * refuses. */
-        fcntl(nfd, F_ADD_SEALS, 0xf /* SEAL|SHRINK|GROW|WRITE */);
-    }
-    if (gflags & O_CLOEXEC) fcntl(nfd, F_SETFD, FD_CLOEXEC);
-    return fdheld_forget(nfd);   /* offset 0, like the re-open the host denied */
-}
-
 /* open(2) promises the LOWEST free descriptor, and here the guest's numbers are
  * the host's -- a shell that closes fd 3 and opens a file expects 3 back. A pin
  * holds a descriptor of its own while the open runs, so it can take the number
@@ -1433,12 +1311,23 @@ SYSDEF(openat) {
         if (fd >= 0 && dfd >= 0 && fd > dfd) fd = fd_relower(fd, gflags & O_CLOEXEC);
         errno = e;
     }
-    int snap_tiered = 0;
+    /* The host refused to open one of this process's own descriptors again
+     * through its fd link -- Android's SELinux policy, for every memfd, in
+     * every mode. The new open file description is then made by the
+     * emulator: a dup of the descriptor, with the mode, flags and position of
+     * its own kept beside it (sys_ofd.c). apk-tools' triggers are scripts in
+     * a sealed memfd that the interpreter opens exactly that way, and Chrome
+     * and Firefox hand shared memory out read-only so. */
+    int ofd_acc_ = -1, ofd_fl_ = 0;
     if (fd < 0 && (errno == EACCES || errno == EPERM)) {
         int e = errno;   /* proc_own_fd_path may probe (access) and clobber it */
         int own = proc_own_fd_path(host);
-        if (own >= 0) fd = own_memfd_reopen(c, own, gflags, &snap_tiered);
-        else errno = e;
+        if (own >= 0) {
+            fd = ofd_reopen(c, own, hflags, &ofd_acc_, &ofd_fl_);
+            if (fd < 0) ofd_acc_ = -1;
+        } else {
+            errno = e;
+        }
     }
     /* Before any bookkeeping is hung on the number: the kernel hands out the
      * lowest free descriptor, so one at or above the guest's own limit is one
@@ -1446,31 +1335,39 @@ SYSDEF(openat) {
     if (fd >= 0 && !fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     if (fd >= 0) {
         mfd_track_close(fd);   /* fresh number: drop any stale class */
+        if (ofd_acc_ >= 0) {
+            int t = ofd_tag(fd, ofd_acc_, ofd_fl_, 0);   /* offset 0, as an open's */
+            if (t < 0) { close(fd); return (u64)(s64)t; }
+        } else {
+            ofd_track_close(fd);
+        }
         /* ...and remember the guest path it was opened under, which the host
          * path cannot tell once there are mounts (path.c). Not for a reopen of
          * an fd link: that spelling names no place, and the object under it is
          * whatever the link pointed at. */
-        fdname_note(fd, snap_tiered || proc_fd_link_path(host) ? NULL : canon);
-        /* A path re-open of a tier memfd (through a /proc fd link -- this
+        fdname_note(fd, proc_fd_link_path(host) ? NULL : canon);
+        /* A path re-open of a memfd (through a /proc fd link -- this
          * process's own, or another's /proc/<pid>/fd/N) hands back a new fd
-         * to the sealed inode; the host would let write(2) through where a
-         * real memfd's seal forbids it, so class the fd for the enforcement
-         * checks. Judged by what was OPENED, from the new descriptor's own
-         * link: the resolver hands the kernel the magic link itself (the
-         * backing is unlinked and has no other name), so the path spelling
-         * never names the backing -- a test on it classed nothing, and a
-         * guest wrote through F_SEAL_WRITE by re-opening /proc/self/fd/N
-         * (tests/fixtures/reflinkobj.c). A tier-backed snapshot from the
-         * fallback above is the same case reached the other way. */
-        if (snap_tiered) {
-            mfd_track_recv(fd);
-        } else if (proc_fd_link_path(host)) {
+         * to it, which the class cache must know of: a tier one's seals are
+         * the emulator's to enforce -- the host would let write(2) through
+         * where a real memfd's seal forbids it -- and so is a kernel one's
+         * F_SEAL_FUTURE_WRITE on a host that has none (sys_misc.c). Judged
+         * by what was OPENED, from the new descriptor's own link: the
+         * resolver hands the kernel the magic link itself (the backing is
+         * unlinked and has no other name), so the path spelling never names
+         * the backing -- a test on it classed nothing, and a guest wrote
+         * through F_SEAL_WRITE by re-opening /proc/self/fd/N
+         * (tests/fixtures/reflinkobj.c). */
+        if (proc_fd_link_path(host)) {
             char l[64], t[PATH_MAX];
             snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
             ssize_t tn = readlink(l, t, sizeof t - 1);
             if (tn > 0) {
                 t[tn] = 0;
+                struct stat mst;
                 if (strstr(t, "/a64-memfd.")) mfd_track_recv(fd);
+                else if (!strncmp(t, "/memfd:", 7) && fstat(fd, &mst) == 0)
+                    mfd_track_native(fd, (u64)mst.st_dev, (u64)mst.st_ino);
             }
         }
     }
@@ -1551,7 +1448,8 @@ int fd_track_dup(struct Machine *m, int oldfd, int newfd) {
     int r;
     if ((r = sigfd_track_dup(m, oldfd, newfd)) < 0 ||
         (r = procfs_track_dup(m, oldfd, newfd)) < 0 ||
-        (r = nl_track_dup(m, oldfd, newfd)) < 0) {
+        (r = nl_track_dup(m, oldfd, newfd)) < 0 ||
+        (r = ofd_track_dup(oldfd, newfd)) < 0) {
         fd_track_close(m, newfd);   /* whatever a class before it recorded */
         return r;
     }
@@ -1566,6 +1464,7 @@ void fd_track_close(struct Machine *m, int fd) {
     procfs_unmark_fd(m, fd);
     sigfd_unmark_fd(m, fd);
     mfd_track_close(fd);
+    ofd_track_close(fd);
     fdname_drop(fd);
     if (fd == 2) __atomic_store_n(&notice_on, 0, __ATOMIC_RELAXED);
 }
@@ -1600,6 +1499,7 @@ SYSDEF(read) {
      * signalfd's record is taken, and before any wait for one; a host file
      * hears of it from the host (XferCut.denied). */
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 0, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, 1, 0); if (oe) return (u64)oe; }
     int denied = !guest_access_ok(a1, a2);
     if (denied && (nl_is_fd(c->m, (int)a0) || sigfd_tracked(c->m, (int)a0)))
         return (u64)(s64)-EFAULT;
@@ -1619,8 +1519,10 @@ SYSDEF(read) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 1, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
-    ssize_t n = x.n == 1 ? read((int)a0, x.iov[0].iov_base, x.iov[0].iov_len)
-                         : readv((int)a0, x.iov, x.n);
+    ssize_t n;
+    if (!ofd_rw((int)a0, 0, x.iov, x.n, 1, 0, 0, &n))   /* a description of ours */
+        n = x.n == 1 ? read((int)a0, x.iov[0].iov_base, x.iov[0].iov_len)
+                     : readv((int)a0, x.iov, x.n);
     return xfer_finish(c, &x, n);
 }
 
@@ -1630,6 +1532,7 @@ SYSDEF(write) {
      * default destination to write to -- it would answer ENOTCONN. */
     if (nl_is_fd(c->m, (int)a0)) return nl_sendto(c, (int)a0, a1, a2);
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 0, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, 1, 0); if (oe) return (u64)oe; }
     /* vfs_write's access_ok comes ahead of a seal's EPERM and of whatever a
      * synthesized /proc file makes of the bytes (read, above). */
     int denied = !guest_access_ok(a1, a2);
@@ -1650,8 +1553,10 @@ SYSDEF(write) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 0, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
-    ssize_t n = x.n == 1 ? write((int)a0, x.iov[0].iov_base, x.iov[0].iov_len)
-                         : writev((int)a0, x.iov, x.n);
+    ssize_t n;
+    if (!ofd_rw((int)a0, 1, x.iov, x.n, 1, 0, 0, &n))
+        n = x.n == 1 ? write((int)a0, x.iov[0].iov_base, x.iov[0].iov_len)
+                     : writev((int)a0, x.iov, x.n);
     return xfer_finish(c, &x, n);
 }
 
@@ -1663,6 +1568,7 @@ SYSDEF(readv) {
         nl_maybe_readv(c, (int)a0, a1, (unsigned)a2, &nlret))
         return nlret;
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, 1, 0); if (oe) return (u64)oe; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, -1, &pr)) return (u64)pr; }
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1685,13 +1591,16 @@ SYSDEF(readv) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
-    return xfer_finish(c, &x, readv((int)a0, x.iov, x.n));
+    ssize_t n;
+    if (!ofd_rw((int)a0, 0, x.iov, x.n, 1, 0, 0, &n)) n = readv((int)a0, x.iov, x.n);
+    return xfer_finish(c, &x, n);
 }
 
 SYSDEF(writev) {
     /* as in write; (unsigned)a2 as in readv above */
     if (nl_is_fd(c->m, (int)a0)) return nl_writev(c, (int)a0, a1, (unsigned)a2);
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, 1, 0); if (oe) return (u64)oe; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1710,11 +1619,14 @@ SYSDEF(writev) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
-    return xfer_finish(c, &x, writev((int)a0, x.iov, x.n));
+    ssize_t n;
+    if (!ofd_rw((int)a0, 1, x.iov, x.n, 1, 0, 0, &n)) n = writev((int)a0, x.iov, x.n);
+    return xfer_finish(c, &x, n);
 }
 
 SYSDEF(pread64) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 0, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, 0, (s64)a3); if (oe) return (u64)oe; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }
     size_t len = rw_count(a2);   /* as in read */
     size_t room = len ? rw_room(c, a1, len, ACC_WRITE) : 0;
@@ -1730,6 +1642,7 @@ SYSDEF(pread64) {
 
 SYSDEF(pwrite64) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 0, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, 0, (s64)a3); if (oe) return (u64)oe; }
     int denied = !guest_access_ok(a1, a2);   /* as in write */
     if (!denied && mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     size_t len = rw_count(a2);   /* as in read */
@@ -1741,8 +1654,10 @@ SYSDEF(pwrite64) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 0, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
-    ssize_t n = x.n == 1 ? pwrite((int)a0, x.iov[0].iov_base, x.iov[0].iov_len, (off_t)a3)
-                         : pwritev((int)a0, x.iov, x.n, (off_t)a3);
+    ssize_t n;
+    if (!ofd_rw((int)a0, 1, x.iov, x.n, 0, (s64)a3, 0, &n))   /* its O_APPEND */
+        n = x.n == 1 ? pwrite((int)a0, x.iov[0].iov_base, x.iov[0].iov_len, (off_t)a3)
+                     : pwritev((int)a0, x.iov, x.n, (off_t)a3);
     return xfer_finish(c, &x, n);
 }
 
@@ -1756,6 +1671,7 @@ SYSDEF(pwrite64) {
  * the offset in a single register and pos_h = 0. */
 SYSDEF(preadv2) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, (s64)a3 == -1, (s64)a3, (u32)a5, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, (s64)a3 == -1, (s64)a3); if (oe) return (u64)oe; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }   /* -1 = current pos, as here */
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1766,6 +1682,8 @@ SYSDEF(preadv2) {
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
     ssize_t n;
+    if (ofd_rw((int)a0, 0, x.iov, x.n, (s64)a3 == -1, (s64)a3, (u32)a5, &n))
+        return xfer_finish(c, &x, n);
 #if defined(__BIONIC__) && defined(SYS_preadv2)
     n = syscall(SYS_preadv2, (int)a0, x.iov, x.n, (long)(off_t)a3, 0L, (int)a5);
 #else
@@ -1776,6 +1694,7 @@ SYSDEF(preadv2) {
 
 SYSDEF(pwritev2) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, (s64)a3 == -1, (s64)a3, (u32)a5, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, (s64)a3 == -1, (s64)a3); if (oe) return (u64)oe; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1793,6 +1712,8 @@ SYSDEF(pwritev2) {
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
     ssize_t n;
+    if (ofd_rw((int)a0, 1, x.iov, x.n, (s64)a3 == -1, (s64)a3, (u32)a5, &n))
+        return xfer_finish(c, &x, n);
 #if defined(__BIONIC__) && defined(SYS_pwritev2)
     n = syscall(SYS_pwritev2, (int)a0, x.iov, x.n, (long)(off_t)a3, 0L, (int)a5);
 #else
@@ -1808,6 +1729,7 @@ SYSDEF(pwritev2) {
  * and the host wrapper reproduces that. */
 SYSDEF(preadv) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, 0, (s64)a3); if (oe) return (u64)oe; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1822,6 +1744,7 @@ SYSDEF(preadv) {
 
 SYSDEF(pwritev) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, 0, (s64)a3); if (oe) return (u64)oe; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1835,7 +1758,10 @@ SYSDEF(pwritev) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
-    return xfer_finish(c, &x, pwritev((int)a0, x.iov, x.n, (off_t)a3));
+    ssize_t n;
+    if (!ofd_rw((int)a0, 1, x.iov, x.n, 0, (s64)a3, 0, &n))
+        n = pwritev((int)a0, x.iov, x.n, (off_t)a3);
+    return xfer_finish(c, &x, n);
 }
 
 SYSDEF(lseek) {
@@ -1843,6 +1769,8 @@ SYSDEF(lseek) {
     { s64 pm;
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_lseek(c, (int)a0, (s64)a1, (u32)a2, &pm)) return (u64)pm; }
+    /* A description of ours: its own position, never the original's. */
+    { s64 op; if (ofd_any() && ofd_lseek((int)a0, (s64)a1, (u32)a2, &op)) return (u64)op; }
     off_t r = lseek((int)a0, (off_t)(s64)a1, (int)a2);
     return r == (off_t)-1 ? host_err() : (u64)r;
 }
@@ -3271,6 +3199,11 @@ static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret) {
  * descriptor, or clone a memfd's content OUT into a file, where a kernel
  * answers EXDEV/EOPNOTSUPP (neither procfs nor shmem has remap_file_range).
  *
+ * A kernel memfd is decided here too. Android's policy refuses the ioctl on
+ * one with EACCES whatever the other file is (a Galaxy S7's and a Pixel 5's,
+ * measured), where the kernel's answer is known: shmem, one superblock for
+ * every memfd, and no remap_file_range.
+ *
  * Decided here, in do_clone_file_range's order and only when one of the two
  * is such an object -- a pair of the host's own files is the host's call:
  *   1. the two on different superblocks: EXDEV, before anything is asked
@@ -3299,7 +3232,7 @@ static s64 reflink_pre45(int dst, int src) {
     if (ds.st_dev != ss.st_dev) return -EXDEV;
     if (S_ISDIR(ss.st_mode) || S_ISDIR(ds.st_mode)) return -EISDIR;
     if (!S_ISREG(ss.st_mode) || !S_ISREG(ds.st_mode)) return -EINVAL;
-    int dfl = fcntl(dst, F_GETFL), sfl = fcntl(src, F_GETFL);
+    int dfl = fd_getfl(dst), sfl = fd_getfl(src);
     if (dfl < 0 || sfl < 0) return -EBADF;
     if ((sfl & O_ACCMODE) == O_WRONLY || (dfl & O_ACCMODE) == O_RDONLY || (dfl & O_APPEND))
         return -EBADF;
@@ -3312,7 +3245,18 @@ static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
     int ssyn = procfs_fd_synth(c->m, src, &sacc);
     int dm = !dsyn && mfd_resolve(c, dst, NULL, NULL, NULL) >= 0;
     int sm = !ssyn && mfd_resolve(c, src, NULL, NULL, NULL) >= 0;
-    if (!dsyn && !ssyn && !dm && !sm) return 0;
+    /* A description of ours is the host's own file -- a memfd, which no
+     * filesystem it shares a superblock with can clone -- under a mode the
+     * host does not know (sys_ofd.c): the host would answer for the
+     * original's. */
+    int dt = ofd_any() && ofd_acc(dst) >= 0, st = ofd_any() && ofd_acc(src) >= 0;
+    int dk = !dsyn && !dm && mfd_kernel(dst), sk = !ssyn && !sm && mfd_kernel(src);
+    if (!dsyn && !ssyn && !dm && !sm && !dt && !st && !dk && !sk) return 0;
+    if (!dsyn && !ssyn && !dm && !sm) {
+        struct stat dsb, ssb;
+        if (fstat(dst, &dsb) < 0 || fstat(src, &ssb) < 0) return 0;
+        if (dsb.st_dev != ssb.st_dev) { *ret = (u64)(s64)-EXDEV; return 1; }
+    }
     /* One side a view, the other a host file: on the host's procfs it shares
      * the view's superblock (a passthrough /proc file), anywhere else not. */
     int dp = dsyn, sp = ssyn;
@@ -3321,9 +3265,9 @@ static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
         sp = 1;
     if (sp && !dp && !dm && fstatfs(dst, &fs) == 0 && fs.f_type == 0x9fa0)
         dp = 1;
-    if (dp != sp || dm != sm) { *ret = (u64)(s64)-EXDEV; return 1; }
-    int dfl = dsyn ? dacc : fcntl(dst, F_GETFL);
-    int sfl = ssyn ? sacc : fcntl(src, F_GETFL);
+    if (dp != sp || (dm || dk) != (sm || sk)) { *ret = (u64)(s64)-EXDEV; return 1; }
+    int dfl = dsyn ? dacc : fd_getfl(dst);
+    int sfl = ssyn ? sacc : fd_getfl(src);
     if (dfl < 0 || sfl < 0) return 0;
     if ((sfl & O_ACCMODE) == O_WRONLY || (dfl & O_ACCMODE) == O_RDONLY ||
         (dfl & O_APPEND))
@@ -3494,6 +3438,20 @@ SYSDEF(ioctl) {
      * would count the bytes queued on it. */
     if ((cmd == TC_FIONREAD || cmd == TC_OUTQ) && nl_is_fd(c->m, (int)a0))
         return (u64)(s64)-ENOTTY;
+    /* A description of ours: FIONREAD of a regular file is what is left past
+     * the position (do_vfs_ioctl), its own and not the original's. */
+    if (cmd == TC_FIONREAD && ofd_any()) {
+        s64 p;
+        void *h;
+        if (ofd_pos_take((int)a0, &p, &h)) {
+            struct stat st;
+            int sr = fstat((int)a0, &st);
+            ofd_pos_give(h, p, 0);
+            if (sr < 0) return host_err();
+            s32 v = (s32)((s64)st.st_size - p);
+            return copy_to_guest(c, a2, &v, sizeof v) < 0 ? (u64)(s64)-EFAULT : 0;
+        }
+    }
     if (cmd == TC_GETS2 || cmd == TC_SETS2 || cmd == TC_SETSW2 || cmd == TC_SETSF2)
         return tty_termios2(c, (int)a0, cmd, a2);
     if (cmd == TC_GSID) return tty_tiocgsid(c, (int)a0, a2);
@@ -3637,6 +3595,9 @@ static int owner_allowed(s32 id, int pgrp) {
 SYSDEF(fcntl) {
     int fd = (int)a0, cmd = (int)a1;
     if (path_held(fd)) return (u64)(s64)-EBADF;   /* not the guest's */
+    /* A description of ours (sys_ofd.c): F_GETFL and F_SETFL are its own
+     * flags, never the original's, and F_ADD_SEALS needs it writable. */
+    { u64 or_; if (ofd_any() && ofd_fcntl(fd, cmd, a2, &or_)) return or_; }
     switch (cmd) {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC: {
@@ -3694,6 +3655,15 @@ SYSDEF(fcntl) {
             struct flock fl = { .l_type = l_type, .l_whence = l_whence,
                                 .l_start = (off_t)l_start, .l_len = (off_t)l_len,
                                 .l_pid = l_pid };
+            /* check_fmode_for_setlk: a read lock needs the description open
+             * for reading, a write lock for writing -- a description of ours
+             * answers for its own mode. */
+            if (cmd != 5 && cmd != 36 && ofd_any()) {
+                int acc = ofd_acc(fd);
+                if ((l_type == F_RDLCK && acc == O_WRONLY) ||
+                    (l_type == F_WRLCK && acc == O_RDONLY))
+                    return (u64)(s64)-EBADF;
+            }
             int hcmd;
             switch (cmd) {
                 case 5: hcmd = F_GETLK;  break;
@@ -4877,6 +4847,9 @@ SYSDEF(ftruncate) {
     { s64 pm;
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_truncate(c, (int)a0, (s64)a1, &pm)) return (u64)pm; }
+    /* do_sys_ftruncate: a description not open for writing is EINVAL, after
+     * the length's own -- a description of ours answers for its mode. */
+    if (ofd_any() && ofd_acc((int)a0) == O_RDONLY) return (u64)(s64)-EINVAL;
     if (fd_ro(c->m, (int)a0)) return (u64)(s64)-EROFS;
     if (mfd_ftruncate_denied(c, (int)a0, a1)) return (u64)(s64)-EPERM;
     if (ftruncate((int)a0, (off_t)(s64)a1) < 0) return host_err();
@@ -5134,6 +5107,8 @@ SYSDEF(syncfs) {
 }
 
 SYSDEF(readahead) {
+    /* ksys_readahead's first answer: not open for reading. */
+    if (ofd_any() && ofd_acc((int)a0) == O_WRONLY) return (u64)(s64)-EBADF;
     ssize_t n;
 #if !defined(__BIONIC__)
     n = readahead((int)a0, (off_t)a1, (size_t)a2);
@@ -5206,10 +5181,88 @@ static int procfs_out_denied(CPU *c, int fd, int nofs_err, u64 *ret) {
     return 1;
 }
 
+/* The splice family into a memfd whose seals refuse the write: 0, or the
+ * answer. The seal's EPERM comes from the write, so the call's own
+ * refusals come first -- the source not open for reading (EBADF), a
+ * destination opened O_APPEND (`app`: do_splice_direct's EINVAL,
+ * generic_file_rw_checks' EBADF); a destination not open for writing
+ * mfd_write_denied leaves to the host's EBADF. Asked after the offsets are
+ * read in, as the kernel reads them (EFAULT). */
+static int sealed_out(CPU *c, int in, int out, int app) {
+    if (!mfd_write_denied(c, out)) return 0;
+    int fi = fd_getfl(in);
+    if (fi < 0 || (fi & O_PATH) || (fi & O_ACCMODE) == O_WRONLY) return EBADF;
+    int fo = fd_getfl(out);
+    if (fo >= 0 && (fo & O_APPEND)) return app;
+    return EPERM;
+}
+
+/* sendfile into a description of ours, by hand: the host's own writes at
+ * the destination's position, which is the original's (sys_ofd.c). From
+ * `in` at *ioff, or at its own position when that is NULL (a descriptor
+ * that is not ours); into `out` at *ooff. The bytes or -1 with errno, as
+ * the kernel's: what it moved before an error is the answer. */
+static ssize_t ofd_copy(int in, off_t *ioff, int out, s64 *ooff, size_t len) {
+    enum { CHUNK = 65536 };
+    char *buf = malloc(CHUNK);
+    if (!buf) { errno = ENOMEM; return -1; }
+    size_t done = 0;
+    int err = 0;
+    while (done < len) {
+        size_t k = len - done < CHUNK ? len - done : CHUNK;
+        ssize_t r = ioff ? pread(in, buf, k, *ioff) : read(in, buf, k);
+        if (r <= 0) { if (r < 0) err = errno; break; }
+        ssize_t w = pwrite(out, buf, (size_t)r, (off_t)*ooff);
+        if (w <= 0) { err = w < 0 ? errno : EIO; break; }
+        if (ioff) *ioff += w;
+        *ooff += w;
+        done += (size_t)w;
+        if (w < r) break;
+    }
+    free(buf);
+    if (!done && err) { errno = err; return -1; }
+    return (ssize_t)done;
+}
+
+/* sendfile with a description of ours at either end: its mode -- the
+ * source readable (EBADF), the destination writable (EBADF) and not
+ * O_APPEND (do_splice_direct's EINVAL) -- and its position where the call
+ * names none, the host being handed explicit offsets throughout. */
+static u64 ofd_sendfile(CPU *c, int out, int in, off_t *offp, u64 offva, u64 count,
+                        int ia, int oa) {
+    if (ia == O_WRONLY || oa == O_RDONLY) return (u64)(s64)-EBADF;
+    if (oa >= 0 && ofd_append_flag(out) == 1) return (u64)(s64)-EINVAL;
+    size_t len = rw_count(count);
+    s64 ip = 0;
+    void *ih = NULL;
+    int itake = ia >= 0 && !offp && !(oa >= 0 && ofd_same(in, out)) &&
+                ofd_pos_take(in, &ip, &ih);
+    off_t ioff = offp ? *offp : (off_t)ip;
+    ssize_t n;
+    if (oa < 0) {
+        off_t o = ioff;
+        n = sendfile(out, in, &o, len);
+        if (n > 0) ioff = o;
+    } else {
+        s64 op = 0;
+        void *oh = NULL;
+        ofd_pos_take(out, &op, &oh);
+        n = ofd_copy(in, (offp || itake) ? &ioff : NULL, out, &op, len);
+        ofd_pos_give(oh, op, n > 0);
+    }
+    int e = errno;
+    if (itake) ofd_pos_give(ih, (s64)ioff, n > 0);
+    if (n < 0) { errno = e; return host_err(); }
+    if (offp) {
+        s64 g = ioff;
+        if (copy_to_guest(c, offva, &g, 8) < 0) return (u64)(s64)-EFAULT;
+    }
+    return (u64)n;
+}
+
 SYSDEF(sendfile) {
     u64 pd;
     if (procfs_out_denied(c, (int)a0, EINVAL, &pd)) return pd;   /* out_fd */
-    if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;   /* out_fd */
     off_t off, *offp = NULL;
     if (a2) {
         s64 g;
@@ -5217,12 +5270,18 @@ SYSDEF(sendfile) {
         off = (off_t)g;
         offp = &off;
     }
+    { int se = sealed_out(c, (int)a1, (int)a0, EINVAL);   /* out_fd */
+      if (se) return (u64)(s64)-se; }
     /* /proc/<pid>/mem as in_fd: no splice_read to call, and its memfd is no
      * content of it (sys_procfs.c). */
     { s64 pm, o = offp ? (s64)off : 0;
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_sendfile(c, (int)a1, (int)a0, offp ? &o : NULL, a3, &pm))
           return (u64)pm; }
+    if (ofd_any()) {   /* a description of ours at either end (sys_ofd.c) */
+        int ia = ofd_acc((int)a1), oa = ofd_acc((int)a0);
+        if (ia >= 0 || oa >= 0) return ofd_sendfile(c, (int)a0, (int)a1, offp, a2, a3, ia, oa);
+    }
     /* The count is a guest 64-bit size_t, and the host's is 32 bits wide on an
      * ILP32 build: clamp before the cast (rw_count), exactly as do_sendfile
      * clamps it to MAX_RW_COUNT. Cast first and a count at or above 4 GB wraps
@@ -5251,6 +5310,19 @@ SYSDEF(fallocate) {
     { s64 pm;   /* /proc/<pid>/mem: none of its own, and its memfd untouched */
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_fallocate(c, (int)a0, (int)a1, (s64)a2, (s64)a3, &pm)) return (u64)pm; }
+    /* A description of ours not open for writing: EBADF, once the mode has
+     * passed vfs_fallocate's own checks (the advertised 6.1's) -- the host
+     * would answer for the original. */
+    if (ofd_any() && ofd_acc((int)a0) == O_RDONLY) {
+        int md = (int)a1;
+        if (md & ~0x7f) return (u64)(s64)-EOPNOTSUPP;
+        if ((md & 0x12) == 0x12) return (u64)(s64)-EOPNOTSUPP;   /* PUNCH_HOLE|ZERO_RANGE */
+        if ((md & 0x2) && !(md & 0x1)) return (u64)(s64)-EOPNOTSUPP;   /* no KEEP_SIZE */
+        if ((md & 0x8) && (md & ~0x8)) return (u64)(s64)-EINVAL;     /* COLLAPSE_RANGE */
+        if ((md & 0x20) && (md & ~0x20)) return (u64)(s64)-EINVAL;   /* INSERT_RANGE */
+        if ((md & 0x40) && (md & ~0x41)) return (u64)(s64)-EINVAL;   /* UNSHARE_RANGE */
+        return (u64)(s64)-EBADF;
+    }
     if (mfd_fallocate_denied(c, (int)a0, (int)a1, a2, a3)) return (u64)(s64)-EPERM;
     if (fallocate((int)a0, (int)a1, (off_t)(s64)a2, (off_t)(s64)a3) < 0)
         return host_err();
@@ -5805,9 +5877,26 @@ SYSDEF(splice) {
     { s64 pm;   /* /proc/<pid>/mem as fd_in: as in sendfile */
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_splice(c, (int)a0, (int)a2, a1, a3, a4, &pm)) return (u64)pm; }
-    if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
+    { int se = sealed_out(c, (int)a0, (int)a2, EINVAL);   /* fd_out */
+      if (se) return (u64)(s64)-se; }
+    /* A description of ours at either end (sys_ofd.c): do_splice's mode
+     * checks, an O_APPEND destination's EINVAL, and its own position where
+     * the call names no offset -- handed to the host as one. */
+    void *ih = NULL, *oh = NULL;
+    if (ofd_any()) {
+        int ia = ofd_acc((int)a0), oa = ofd_acc((int)a2);
+        if (ia == O_WRONLY || oa == O_RDONLY) return (u64)(s64)-EBADF;
+        if (oa >= 0 && ofd_append_flag((int)a2) == 1) return (u64)(s64)-EINVAL;
+        s64 p;
+        if (ia >= 0 && !inp && ofd_pos_take((int)a0, &p, &ih)) { in_off = (loff_t)p; inp = &in_off; }
+        if (oa >= 0 && !outp && !(ih && ofd_same((int)a0, (int)a2)) &&
+            ofd_pos_take((int)a2, &p, &oh)) {
+            out_off = (loff_t)p;
+            outp = &out_off;
+        }
+    }
     /* len is a guest 64-bit size_t: clamp it before it becomes a host one, or
      * an ILP32 build turns a >= 4 GB request into an unrelated small one (see
      * sendfile). splice(2) is always free to move less than asked -- a pipe
@@ -5819,10 +5908,40 @@ SYSDEF(splice) {
 #else
     n = splice((int)a0, inp, (int)a2, outp, len, (unsigned)a5);
 #endif
+    {
+        int e = errno;
+        ofd_pos_give(ih, (s64)in_off, n > 0);
+        ofd_pos_give(oh, (s64)out_off, n > 0);
+        errno = e;
+    }
     if (n < 0) return host_err();
-    if (inp)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
-    if (outp) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
+    if (inp && !ih)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
+    if (outp && !oh) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     return (u64)n;
+}
+
+/* Would copy_file_range copy a file over itself? generic_copy_file_checks
+ * (5.3) refuses that EINVAL, once the copy is cut at the source's end and
+ * after the modes are found right: a 4.19 host (a Pixel 5's) has no such
+ * check and copies, and the guest is told it runs 6.x. The positions are the
+ * offsets the call names, or the descriptions' own (`inp`/`outp` NULL: the
+ * host's). Anything the kernel refuses before it is left to the host. */
+static int cfr_overlaps(int in, const loff_t *inp, int out, const loff_t *outp,
+                        size_t len, u32 flags) {
+    struct stat si, so;
+    if (flags || !len || fstat(in, &si) < 0 || fstat(out, &so) < 0 ||
+        si.st_dev != so.st_dev || si.st_ino != so.st_ino || !S_ISREG(si.st_mode))
+        return 0;
+    int fi = fd_getfl(in), fo = fd_getfl(out);
+    if (fi < 0 || fo < 0 || (fi & O_PATH) || (fo & O_PATH) ||
+        (fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY || (fo & O_APPEND))
+        return 0;
+    s64 pi = inp ? (s64)*inp : (s64)lseek(in, 0, SEEK_CUR);
+    s64 po = outp ? (s64)*outp : (s64)lseek(out, 0, SEEK_CUR);
+    if (pi < 0 || po < 0 || pi >= (s64)si.st_size) return 0;
+    u64 count = len;
+    if (count > (u64)si.st_size - (u64)pi) count = (u64)si.st_size - (u64)pi;
+    return (u64)po + count > (u64)pi && (u64)po < (u64)pi + count;
 }
 
 SYSDEF(copy_file_range) {
@@ -5832,25 +5951,63 @@ SYSDEF(copy_file_range) {
     loff_t in_off, out_off, *inp = NULL, *outp = NULL;
     u64 pd;
     if (procfs_out_denied(c, (int)a2, EXDEV, &pd)) return pd;    /* fd_out */
-    if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
+    { int se = sealed_out(c, (int)a0, (int)a2, EBADF);   /* fd_out: flags first */
+      if (se) return (u64)(s64)-((u32)a5 ? EINVAL : se); }
     { s64 pm;   /* /proc/<pid>/mem as fd_in: as in sendfile */
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_copy_range(c, (int)a0, (int)a2, (u32)a5, &pm)) return (u64)pm; }
+    /* A description of ours at either end (sys_ofd.c): vfs_copy_file_range's
+     * flags first, then generic_file_rw_checks -- source readable,
+     * destination writable and not O_APPEND, else EBADF -- and its own
+     * position where the call names no offset. One description at both ends
+     * is one position, handed as both offsets: a copy over itself, which
+     * cfr_overlaps refuses. */
+    void *ih = NULL, *oh = NULL;
+    int same = 0;
+    if (ofd_any()) {
+        int ia = ofd_acc((int)a0), oa = ofd_acc((int)a2);
+        if ((ia >= 0 || oa >= 0) && (u32)a5) return (u64)(s64)-EINVAL;
+        if (ia == O_WRONLY || oa == O_RDONLY) return (u64)(s64)-EBADF;
+        if (oa >= 0 && ofd_append_flag((int)a2) == 1) return (u64)(s64)-EBADF;
+        s64 p;
+        if (ia >= 0 && !inp && ofd_pos_take((int)a0, &p, &ih)) { in_off = (loff_t)p; inp = &in_off; }
+        if (oa >= 0 && !outp) {
+            if (ih && ofd_same((int)a0, (int)a2)) {
+                out_off = in_off;
+                outp = &out_off;
+                same = 1;
+            } else if (ofd_pos_take((int)a2, &p, &oh)) {
+                out_off = (loff_t)p;
+                outp = &out_off;
+            }
+        }
+    }
     /* Clamped before the cast like splice's, and here the kernel does exactly
      * the same thing itself: generic_copy_file_checks caps the count at
      * MAX_RW_COUNT and reports the short copy. */
     size_t len = rw_count(a4);
+    if (cfr_overlaps((int)a0, inp, (int)a2, outp, len, (u32)a5)) {
+        ofd_pos_give(ih, 0, 0);
+        ofd_pos_give(oh, 0, 0);
+        return (u64)(s64)-EINVAL;
+    }
     ssize_t n;
 #ifdef __BIONIC__
     n = syscall(SYS_copy_file_range, (int)a0, inp, (int)a2, outp, len, (unsigned)a5);
 #else
     n = copy_file_range((int)a0, inp, (int)a2, outp, len, (unsigned)a5);
 #endif
+    {
+        int e = errno;
+        ofd_pos_give(ih, (s64)(same ? out_off : in_off), n > 0);
+        ofd_pos_give(oh, (s64)out_off, n > 0);
+        errno = e;
+    }
     if (n < 0) return host_err();
-    if (inp)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
-    if (outp) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
+    if (inp && !ih)           { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
+    if (outp && !oh && !same) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     return (u64)n;
 }
 

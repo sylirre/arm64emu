@@ -2399,6 +2399,38 @@ for base in memfd_seals memfd_ro_share; do
 done
 NEEDS_ORACLE=
 
+# ---- and the tier a host kernel before 5.1 puts it on: no F_SEAL_FUTURE_WRITE --
+# Such a kernel refuses the seal EINVAL (a Galaxy S7's 3.18, a Pixel 5's
+# 4.19), and the emulator keeps it for its kernel memfds itself, in the
+# registry's shared table (sys_misc.c, proctab.c) -- where it used to make
+# every sealable memfd the file tier's, whose registry ran out at the 256th.
+# ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD serves the seal so on a host that has
+# it, and these rows are the check that the guest cannot tell; the fixtures'
+# (old-future-write tier) rows are the seal as other processes see it. Gated
+# on the oracle's vintage as the C loop's own rows are.
+for base in memfd_seals memfd_ro_share mfdsync; do
+    FWBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
+    case "$base" in memfd_seals|memfd_ro_share)
+        if [ "$MEMFD_SEAL_ORACLE" = refuse ]; then
+            skip=$((skip+1))
+            echo "SKIP c/${base}(old-future-write tier) (the oracle's kernel refuses a read-only shared map of a write-sealed memfd)"
+            continue
+        fi ;;
+    esac
+    [ -x "$FWBIN" ] && rec_have "$FWBIN" || continue
+    NEEDS_ORACLE=$(grep -m1 -o 'NEEDS-ORACLE:[^*]*' "tests/arm64emu/chroot/c/${base}.c" 2>/dev/null |
+                   sed 's/^NEEDS-ORACLE: *//')
+    out_q=$(oracle_run "$FWBIN" 2>/dev/null); rc_q=$?
+    out_e=$(ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1 timeout -k 5 60 "$EMU" chroot / "$FWBIN" 2>/dev/null); rc_e=$?
+    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+        pass=$((pass+1)); echo "PASS c/${base}(old-future-write tier)"
+    else
+        diff_verdict "c/${base}(old-future-write tier)" "$out_q" "$rc_q" \
+                     "$out_e" "$rc_e" "" "$FWBIN"
+    fi
+done
+NEEDS_ORACLE=
+
 # ---- a signalfd that keeps 16 bits of si_code: short-code tier ----
 # A kernel before 4.16 hands a signalfd reader (short)si_code, and the marks
 # the emulator puts on a guest's queued siginfo lie past sixteen bits: a
@@ -2491,8 +2523,8 @@ fi
 #                              memfd_create serves -- and that changes what the
 #                              two above are working on: the /proc link names a
 #                              backing file rather than "/memfd:...", so the
-#                              re-open fallback has to recognise it and build
-#                              its snapshot the same way, seals and all.
+#                              re-open fallback has to recognise it and make
+#                              its description of it the same way (sys_ofd.c).
 # --fake-id because the permission check takes a different branch for a faked
 # identity, and every fallback has to be right in both.
 if [ -x build/tests/arm64emu/chroot/fixtures/ownfdexec.bin ]; then
@@ -4589,7 +4621,41 @@ check_fixture dontunmap $'shrink: Invalid argument\ngrow: Invalid argument\nno_m
 # native kernel's, and qemu-user hands the host an ordinary file for maps.
 # The tier row is the one with a backing file of its own to protect.
 check_fixture reflinkobj $'reopen=1\nmaps<-zero=EXDEV/EXDEV\nmaps<-exe=EXDEV/EXDEV\ncomm<-zero=EXDEV/EXDEV\nmaps<-m1=EXDEV/EXDEV\nm1<-maps=EXDEV/EXDEV\nm1<-zero=EXDEV/EXDEV\nm1<-exe=EXDEV/EXDEV\nreg<-m1=EXDEV/EXDEV\nm1<-reg=EXDEV/EXDEV\nmaps<-maps=EBADF/EBADF\nmaps<-comm=EBADF/EBADF\ncomm<-comm=EBADF/EBADF\nm2ro<-m1=EBADF/EBADF\nm2ap<-m1=EBADF/EBADF\nm1<-m2ap=EBADF/EBADF\ncomm<-maps=EOPNOTSUPP/EOPNOTSUPP\nm1<-m2=EOPNOTSUPP/EOPNOTSUPP\nm1<-m1=EOPNOTSUPP/EOPNOTSUPP\nm1<-(-1)=EBADF/EBADF\nm1<-999=EBADF/EBADF\nmaps<-999=EBADF/EBADF\n999<-m1=EBADF/EBADF\nm1<-hi32(m2)=EOPNOTSUPP\nm1<-badptr=EFAULT\n999<-badptr=EBADF\nseal=0\nsealed<-m2=EOPNOTSUPP/EOPNOTSUPP\nsealed<-exe=EXDEV/EXDEV\ncontent=aaaa\nreopen_rw=1\nreopen_write=EPERM\nreopen_pwrite=EPERM\nreopen_seals=8\ncontent=aaaa\ndone' \
-    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier"
+    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1" "path-denied tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FORCE_FILE=1" "path-denied tier, memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1" "path-denied tier, old-future-write tier"
+# ---- a memfd re-opened through its /proc fd link: a description of its own --
+# Mode, flags and position of its own, shared by dup and fork, handed over
+# SCM_RIGHTS mode and all. Android's SELinux policy refuses the open, and the
+# emulator serves it with a host dup whose description's state it keeps itself
+# (sys_ofd.c): the (path-denied tier) rows are that route off a device, the
+# plain ones the host's own open, and both must print what a real kernel does
+# (checked natively on a 7.0 AArch64 kernel). mfdreopenv2 is the calls a 3.18
+# host lacks (copy_file_range, preadv2/pwritev2), skipped where the emulator's
+# host has none of them; mfdlock is a lock the reopen's mode allows, skipped
+# where the host refuses every lock on a memfd (Android's policy: EACCES). ----
+check_fixture mfdreopen $'ro open=ok acc=0 read=5:hello pos=5 orig=11\nro write=EBADF pwrite=EBADF writev=EBADF ftruncate=EINVAL fallocate=EBADF punch=EBADF badmode=EOPNOTSUPP\nro mmap_shared_rw=EACCES mmap_private_rw=ok mmap_shared_r=ok mprotect_rw=EACCES\nro get_seals=0 add_seals=EPERM add_bad_seals=EPERM setlk_wr=EBADF fionread=6\nro seek_end=11 data=2 hole=11 data_past=ENXIO neg=EINVAL pos=11\nwa open=ok acc=1025 write=1 pos=12 pwrite=1 pos=12\nwa read=EBADF pread=EBADF readahead=EBADF mmap=EACCES setlk_rd=EBADF\ncontent=13:hello world!?\norig pos=11 acc=2\nwa setfl=ok acc=1 nonblock=1 orig_nonblock=0 write_at=1 pos=2\ncontent=13:hEllo world!?\ndup read=1:  pos=6\nchild read=2:wo\nafter_child pos=8\nvec readv=4:rld! pos=12 preadv_at=1 pos=12\nsendfile out=3 pos=9 orig=11 piped=3:wor off_out=2 off=2 pos=9\nsendfile in=2 rw_pos=4 r_pos=11 to_ro=EBADF to_append=EINVAL from_wo=EBADF\ncontent=13:hEldo world!?\nsplice to_append=EINVAL in=2 w_pos=5 out=4 r_pos=4 piped=4:hElS from_wo=EBADF to_ro=EBADF\ncontent=13:hElSP world!?\nopen excl=EEXIST directory=ENOTDIR reopen_of_ro=ok acc=2 pos=0\nsend sent=1\nchild got=2 trunc=0 [acc=0 pos=3] [acc=0x1 pos=5] write_ro=EBADF\nself got=1 trunc=1 [acc=0 pos=3] at_next=1 leaked=0\nself got=2 trunc=0 [acc=0x1 pos=5] [acc=0 pos=3] in_order=1\nchurn failed_at=-1 leaked=0\ntrunc open=ok size=0 r_pos=3\ndone' \
+    "ARM64EMU_OWNFD_FORCE_DENY=1" "path-denied tier" \
+    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FORCE_FILE=1" "path-denied tier, memfd-tier"
+check_fixture mfdreopenv2 $'v2 preadv2_cur=2:wo pos=8 preadv2_at=2:he pos=8 pwritev2_ro=EBADF pwritev2_cur=2 rw_pos=3 pwritev2_at=1 rw_pos=3 pwritev2_append=1 w_pos=12 orig=11\ncontent=12:HELlo world!\ncfr copy=3 r_pos=3 rw_pos=11 copy_at=2 off_in=2 off_out=4 r_pos=3 rw_pos=11\ncfr flags=EINVAL to_ro=EBADF from_wo=EBADF to_append=EBADF same=EINVAL rw_pos=0\ncontent=12:HEHEo woHEL!\ndone' \
+    "ARM64EMU_OWNFD_FORCE_DENY=1" "path-denied tier" \
+    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FORCE_FILE=1" "path-denied tier, memfd-tier"
+check_fixture mfdlock $'ro open=ok setlk_rd=ok unlock=ok\ndone' \
+    "ARM64EMU_OWNFD_FORCE_DENY=1" "path-denied tier" \
+    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FORCE_FILE=1" "path-denied tier, memfd-tier"
+# ---- F_SEAL_FUTURE_WRITE as every process the memfd reaches sees it: forked
+# before the seal, sent over SCM_RIGHTS, across execve -- on a host before 5.1
+# the emulator's own seal, held in the registry (sys_misc.c, proctab.c), and
+# the churn row the file tier's registry used to run out on at the 256th
+# sealable memfd. Not over the file tier itself, whose registry still keeps
+# every memfd it registers (c/memfd_seals(memfd-tier) is its seal surface). ----
+check_fixture mfdfuture $'seal bad_bits=EINVAL future_write=ok again=ok seals=18 live=Z\nforked write=EPERM pwrite=EPERM writev=EPERM pwritev2=EPERM punch=EPERM splice=EPERM\nforked sendfile=EPERM copy_range=EPERM mmap_shared_rw=EPERM mmap_shared_r=ok mprotect_rw=EACCES mmap_private_rw=ok ftruncate=ok grow=ok seals=18\nreceived write=EPERM pwrite=EPERM writev=EPERM pwritev2=EPERM punch=EPERM splice=EPERM\nreceived sendfile=EPERM copy_range=EPERM mmap_shared_rw=EPERM mmap_shared_r=ok mprotect_rw=EACCES mmap_private_rw=ok ftruncate=EPERM grow=ok seals=18\nsealer write=EPERM pwrite=EPERM writev=EPERM pwritev2=EPERM punch=EPERM splice=EPERM\nsealer sendfile=EPERM copy_range=EPERM mmap_shared_rw=EPERM mmap_shared_r=ok mprotect_rw=EACCES mmap_private_rw=ok ftruncate=EPERM grow=ok seals=18\nother write=ok mmap_shared_rw=ok seals=0\nrefused unsealable=EPERM after_seal_seal=EPERM other_write=ok\nchurn failed_at=-1 err=ok kept=8 still_sealed=8\nexec write=EPERM pwrite=EPERM writev=EPERM pwritev2=EPERM punch=EPERM splice=EPERM\nexec sendfile=EPERM copy_range=EPERM mmap_shared_rw=EPERM mmap_shared_r=ok mprotect_rw=EACCES mmap_private_rw=ok ftruncate=EPERM grow=ok seals=18\ndone' \
+    "ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1" "old-future-write tier" \
+    "ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1 ARM64EMU_OWNFD_FORCE_DENY=1" "old-future-write tier, path-denied tier"
 
 # RUSAGE_CHILDREN is the guest's own children's (sys_proc.c children_rusage,
 # proctab.c helper_charge): the broker spawn's middle child, which the

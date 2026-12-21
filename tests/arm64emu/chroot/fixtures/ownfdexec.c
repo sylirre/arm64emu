@@ -86,9 +86,10 @@ int main(int argc, char **argv) {
         char buf[64] = {0};
         ssize_t n = read(fd, buf, sizeof buf - 1);
         int ok = n == (ssize_t)(sizeof script - 1) && !memcmp(buf, script, (size_t)n);
-        /* The script was opened read-only: a write must fail. (EBADF from a
-         * real re-open, EPERM from the sealed-snapshot fallback -- assert
-         * only the denial, which is true in both worlds.) */
+        /* The script was opened read-only: a write must fail -- EBADF from
+         * the host's re-open and from the emulator's own description where
+         * the host refuses it (sys_ofd.c), EPERM where the seal answers
+         * first; assert only the denial. */
         int wd = write(fd, "x", 1) < 0;
         close(fd);
         printf("REOPEN-%s write_denied=%d\n", ok ? "OK" : "BAD", wd);
@@ -133,13 +134,15 @@ int main(int argc, char **argv) {
 
     /* Leg 5: a SPARSE memfd re-opened read-only through its link -- 256 MiB
      * long with a few bytes of data at either end. Where the host refuses the
-     * path form the emulator answers with a snapshot, and a snapshot that
-     * read the file through to EOF cost the size the guest gave it: every
-     * hole read as zeros and written back as real pages of the host's
-     * memory, a request the guest could repeat at will. The snapshot has to
-     * be the file's data, not its length: same size, same bytes at both
-     * ends, and no more blocks than the original has (a little slack for
-     * the tier whose backing is a plain file). */
+     * path form the emulator used to answer with a snapshot, and a snapshot
+     * that read the file through to EOF cost the size the guest gave it:
+     * every hole read as zeros and written back as real pages of the host's
+     * memory, a request the guest could repeat at will. It now answers with
+     * a description of its own over the same file (sys_ofd.c), and the leg
+     * keeps asking what it asked of the snapshot: the file's data, not its
+     * length -- same size, same bytes at both ends, and no more blocks than
+     * the original has (a little slack for the tier whose backing is a
+     * plain file). */
     int spf = mfd_create("sparse", MFD_ALLOW_SEALING);
     if (spf < 0) { printf("no sparse memfd\n"); return 1; }
     const off_t big = (off_t)256 << 20;

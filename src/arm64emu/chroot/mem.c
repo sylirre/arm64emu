@@ -1583,7 +1583,7 @@ int guest_map_file_impl(AddrSpace *as, u64 addr, u64 len, u32 prot, int host_fd,
      * to write it), so only this one can be refused a later mprotect(PROT_WRITE). */
     int wr_ok = 1;
     if (shared) {
-        int fl = fcntl(host_fd, F_GETFL);
+        int fl = fd_getfl(host_fd);   /* a description of ours: its own mode */
         wr_ok = fl >= 0 && ((fl & O_ACCMODE) == O_WRONLY || (fl & O_ACCMODE) == O_RDWR);
     }
     /* The file's identity and its size now. A mapping may legally extend past

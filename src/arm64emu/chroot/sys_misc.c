@@ -469,6 +469,7 @@ static u8  mfdc_cls[MFDC_N];      /* 0 plain (default), 1 tier memfd, 2 check */
 static u64 mfdc_dev[MFDC_N], mfdc_ino[MFDC_N];
 static u32 mfdc_hint[MFDC_N];     /* seal bits already seen (monotonic) */
 static int mfdc_any;              /* some slot ever left class 0 */
+static int mfd_is_native(int fd, u64 *dev, u64 *ino);
 
 void mfd_track_create(int fd, u64 dev, u64 ino) {
     mfdc_any = 1;
@@ -483,10 +484,14 @@ void mfd_track_recv(int fd) {
 /* A real kernel memfd. Not a tier one -- its seals are the kernel's and
  * mfd_resolve must keep saying so -- but it is still one of OUR anonymous
  * objects, and on a host that refuses to hold its mode (mfd_chmod_blocked)
- * that is the class the mode override is looked up for. */
+ * that is the class the mode override is looked up for, as the emulated
+ * F_SEAL_FUTURE_WRITE is on a host that has none (mfd_fw_emulated). */
 void mfd_track_native(int fd, u64 dev, u64 ino) {
     if (fd < 0 || fd >= MFDC_N) return;
-    if (!mfd_chmod_blocked()) { mfd_track_close(fd); return; }   /* nothing to hold */
+    if (!mfd_chmod_blocked() && !mfd_fw_emulated()) {   /* nothing to hold */
+        mfd_track_close(fd);
+        return;
+    }
     mfdc_any = 1;
     mfdc_cls[fd] = 3; mfdc_dev[fd] = dev; mfdc_ino[fd] = ino; mfdc_hint[fd] = 0;
 }
@@ -517,8 +522,14 @@ s32 mfd_resolve(CPU *c, int fd, u64 *dev, u64 *ino, char *name_out) {
         (mfdc_dev[idx] != (u64)st.st_dev || mfdc_ino[idx] != (u64)st.st_ino))
         mfdc_cls[idx] = 2;               /* number reused behind our back */
     /* A native memfd whose identity still matches is certainly not a tier one,
-     * and asking the broker would only learn that again. */
+     * and asking the broker would only learn that again. One that arrived
+     * unclassed (SCM_RIGHTS) is found so by its link, where anything is kept
+     * for the class -- which spares the broker the question too. */
     if (idx >= 0 && mfdc_cls[idx] == 3) return -1;
+    if (idx >= 0 && mfdc_cls[idx] == 2 && (mfd_chmod_blocked() || mfd_fw_emulated())) {
+        u64 nd, ni;
+        if (mfd_is_native(fd, &nd, &ni)) return -1;   /* classed 3 now */
+    }
     s32 seals = mfdbroker_lookup(c->m, (u64)st.st_dev, (u64)st.st_ino, name_out);
     if (seals < 0) {
         if (idx >= 0) mfdc_cls[idx] = 0;
@@ -552,6 +563,15 @@ int mfd_seal_map_force_old(void) {
     return PROBE_ONCE(forced, getenv("ARM64EMU_MEMFD_SEAL_FORCE_OLD") != NULL);
 }
 
+/* The seal's EPERM comes from the write, after the call has found the
+ * description open for writing (vfs_write's EBADF): one that is not --
+ * a read-only reopening, the host's or one of ours (sys_ofd.c) -- is left
+ * to that refusal. */
+static int mfd_open_for_write(int fd) {
+    int fl = fd_getfl(fd);
+    return !(fl >= 0 && ((fl & O_ACCMODE) == O_RDONLY || (fl & O_PATH)));
+}
+
 int mfd_write_denied(CPU *c, int fd) {
     if (!mfdc_any || fd < 0) return 0;
     if (fd < MFDC_N) {
@@ -565,7 +585,10 @@ int mfd_write_denied(CPU *c, int fd) {
         }
     }
     s32 seals = mfd_resolve(c, fd, NULL, NULL, NULL);
-    return seals >= 0 && (seals & (G_F_SEAL_WRITE | G_F_SEAL_FUTURE_WRITE));
+    if (seals >= 0 ? !(seals & (G_F_SEAL_WRITE | G_F_SEAL_FUTURE_WRITE))
+                   : !mfd_fw_sealed(fd))   /* a kernel memfd: its emulated seal */
+        return 0;
+    return mfd_open_for_write(fd);
 }
 
 int mfd_ftruncate_denied(CPU *c, int fd, u64 newsize) {
@@ -584,7 +607,9 @@ int mfd_fallocate_denied(CPU *c, int fd, int mode, u64 off, u64 len) {
     if (!mfdc_any || fd < 0) return 0;
     if (fd < MFDC_N && mfdc_cls[fd] == 0) return 0;
     s32 seals = mfd_resolve(c, fd, NULL, NULL, NULL);
-    if (seals < 0) return 0;
+    /* A kernel memfd's seals are the kernel's, but for an emulated
+     * F_SEAL_FUTURE_WRITE: shmem_fallocate refuses it a hole punch. */
+    if (seals < 0) return (mode & 0x2 /* FALLOC_FL_PUNCH_HOLE */) && mfd_fw_sealed(fd);
     /* In the kernel's order (shmem_fallocate): a hole punch is decided by the
      * write seals and returns before the grow seal is ever consulted. */
     if (mode & 0x2 /* FALLOC_FL_PUNCH_HOLE */)
@@ -608,16 +633,23 @@ int mfd_fallocate_denied(CPU *c, int fd, int mode, u64 off, u64 len) {
     return 0;
 }
 
-/* F_ADD_SEALS / F_GET_SEALS for a tier memfd; anything else falls through to
- * the host (a native memfd gets the kernel's own answer, and on the old host
- * a plain fd keeps its historical EINVAL). */
+/* F_ADD_SEALS / F_GET_SEALS for a tier memfd, and for a kernel one where the
+ * host has no F_SEAL_FUTURE_WRITE (mfd_fw_fcntl, below); anything else falls
+ * through to the host (a native memfd gets the kernel's own answer, and on
+ * the old host a plain fd keeps its historical EINVAL). */
+static int mfd_fw_fcntl(int fd, int cmd, u64 arg, u64 *ret);
 int mfd_fcntl(CPU *c, int fd, int cmd, u64 arg, u64 *ret) {
     if (cmd != 1033 /* F_ADD_SEALS */ && cmd != 1034 /* F_GET_SEALS */)
         return 0;
     u64 dev, ino;
     s32 seals = mfd_resolve(c, fd, &dev, &ino, NULL);
-    if (seals < 0) return 0;
+    if (seals < 0) return mfd_fw_emulated() ? mfd_fw_fcntl(fd, cmd, arg, ret) : 0;
     if (cmd == 1034) { *ret = (u64)(u32)seals; return 1; }
+    /* memfd_add_seals' order: a description not open for writing is EPERM
+     * before the mask is looked at -- the descriptor's own mode, a reopened
+     * one's included (sys_ofd.c). */
+    int fl = fd_getfl(fd);
+    if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY) { *ret = (u64)(s64)-EPERM; return 1; }
     u32 mask = (u32)arg;
     if (mask & ~G_F_SEAL_ALL) { *ret = (u64)(s64)-EINVAL; return 1; }
     s32 rc = mfdbroker_addseals(c->m, dev, ino, mask);
@@ -712,6 +744,11 @@ static int mfd_is_native(int fd, u64 *dev, u64 *ino) {
     return 1;
 }
 
+int mfd_kernel(int fd) {
+    u64 dev, ino;
+    return mfd_is_native(fd, &dev, &ino);
+}
+
 /* The guest's chmod of a memfd the host refused. 1 when the registry took it
  * and the guest may be told the call succeeded. */
 int mfd_chmod_hold(struct Machine *m, int fd, u32 mode) {
@@ -736,10 +773,9 @@ void mfd_stat_fixup(struct Machine *m, int fd, struct stat *st) {
 
 /* Does the host's memfd take F_SEAL_FUTURE_WRITE? A kernel before 5.1
  * answers the seal EINVAL, so a guest told by a 6.x uname that it has one
- * would get a memfd that refuses it -- and writes through it. On such a
- * host a memfd that may be sealed at all (MFD_ALLOW_SEALING; the kernel's
- * own refuse every seal otherwise) is the tier's, which keeps every seal
- * itself; the rest stay the kernel's. Asked once, of a memfd of its own. */
+ * would get a memfd that refuses it -- and writes through it. Asked once, of
+ * a memfd of its own; a host with no memfd at all answers yes, its memfds
+ * being the tier's, which keeps every seal itself. */
 static int mfd_host_future_write(void) {
     static int on = -1;
     return PROBE_ONCE(on, ({
@@ -762,6 +798,77 @@ static int mfd_host_future_write(void) {
     }));
 }
 
+/* ---- F_SEAL_FUTURE_WRITE where the host has none ---------------------------
+ * The seal refuses every write that comes after it -- write(2) and its
+ * family, a hole punch, a new writable shared mapping (EPERM), and an
+ * mprotect that would make a read-only shared one writable (EACCES) -- and,
+ * unlike F_SEAL_WRITE, leaves every writable mapping made before it as it
+ * was. A host kernel before 5.1 has no such seal. Its memfds stay the
+ * kernel's all the same, every other seal with them, and the emulator keeps
+ * this one: F_ADD_SEALS takes the rest to the host and, once the host has
+ * accepted them (which is also where every one of its refusals comes from --
+ * a description not open for writing, a memfd made without
+ * MFD_ALLOW_SEALING, F_SEAL_SEAL), records the memfd in the registry's
+ * shared table (proctab.c, MfwTab), which every process's write family,
+ * fallocate and mmap ask about a kernel memfd once anything is in it. Seen
+ * by every process the memfd reaches, as the seal is the inode's.
+ *
+ * Before that, a memfd that might be sealed at all (MFD_ALLOW_SEALING) was
+ * made the memfd tier's on such a host, which keeps every seal itself. That
+ * held the seals, and cost the tier's file -- a file in the session's
+ * temporary directory, every write a broker round trip, and an entry in the
+ * broker's registry for the life of the broker, which ran out at 256 memfds
+ * made, closed or not.
+ *
+ * ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD serves the seal so on a host that
+ * has it, which is how it is tested where the host would have taken it. */
+int mfd_fw_emulated(void) {
+    static int on = -1;
+    return PROBE_ONCE(on, getenv("ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD") != NULL ||
+                          !mfd_host_future_write());
+}
+
+/* Does an emulated F_SEAL_FUTURE_WRITE hold `fd`'s memfd? Nothing is asked
+ * until some memfd has one -- a record at all says the session serves the
+ * seal, the host and the knob being every process's -- and then only of a
+ * descriptor the class cache knows for a kernel memfd (every route a memfd's
+ * number comes by classes it, sys.h). */
+int mfd_fw_sealed(int fd) {
+    if (fd < 0 || !proctab_fw_any()) return 0;
+    if (fd < MFDC_N && (mfdc_cls[fd] != 3 ||
+                        !proctab_fw_has(mfdc_dev[fd], mfdc_ino[fd])))
+        return 0;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) return 0;
+    return proctab_fw_has((u64)st.st_dev, (u64)st.st_ino);
+}
+
+/* F_GET_SEALS: the host's, and the emulated one. F_ADD_SEALS of a mask with
+ * F_SEAL_FUTURE_WRITE: the rest of it is the host's -- a mask of nothing
+ * else included, which the host still judges the description and the memfd
+ * by -- and then the record. Without the seal in the mask, the host's call. */
+static int mfd_fw_fcntl(int fd, int cmd, u64 arg, u64 *ret) {
+    struct stat st;
+    if (cmd == 1034 /* F_GET_SEALS */) {
+        int s = fcntl(fd, 1034);
+        if (s < 0) { *ret = host_err(); return 1; }
+        if (fstat(fd, &st) == 0 && proctab_fw_has((u64)st.st_dev, (u64)st.st_ino))
+            s |= (int)G_F_SEAL_FUTURE_WRITE;
+        *ret = (u64)(u32)s;
+        return 1;
+    }
+    u32 mask = (u32)arg;
+    if (!(mask & G_F_SEAL_FUTURE_WRITE)) return 0;
+    if (fcntl(fd, 1033 /* F_ADD_SEALS */, (int)(mask & ~G_F_SEAL_FUTURE_WRITE)) < 0 ||
+        fstat(fd, &st) < 0) {
+        *ret = host_err();
+        return 1;
+    }
+    int a = proctab_fw_add((u64)st.st_dev, (u64)st.st_ino);
+    *ret = a < 0 ? (u64)(s64)a : 0;
+    return 1;
+}
+
 SYSDEF(memfd_create) {
     /* MFD_* flag values are arch-uniform, the fd is 1:1. The kernel caps the
      * name at 249 chars, so a string that overflows the buffer would be its
@@ -772,8 +879,7 @@ SYSDEF(memfd_create) {
     if (n == -ENAMETOOLONG) return (u64)(s64)-EINVAL;
     if (n < 0) return (u64)(s64)n;
     int r = -1;
-    if (!getenv("ARM64EMU_MEMFD_FORCE_FILE") &&
-        (!((unsigned)a1 & G_MFD_ALLOW_SEALING) || mfd_host_future_write())) {
+    if (!getenv("ARM64EMU_MEMFD_FORCE_FILE")) {
 #if defined(__BIONIC__) && defined(SYS_memfd_create)
         r = (int)syscall(SYS_memfd_create, name, (unsigned)a1);
 #else

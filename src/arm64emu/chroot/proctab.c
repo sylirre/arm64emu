@@ -43,6 +43,7 @@
  * shared backing such stale slots accumulate, so a full-table register reclaims
  * slots whose process is gone before giving up — resetting the seqlock as it
  * does, since the dead owner may have been killed mid-write and left it odd. */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -379,17 +380,62 @@ struct SunName {
 };
 static struct SunName *g_names;
 
+/* F_SEAL_FUTURE_WRITE where the host kernel has none (before 5.1: a Galaxy
+ * S7's 3.18, a Pixel 5's 4.19). A seal is the inode's: it holds for every
+ * descriptor of the memfd in every process, whichever process sealed it, so
+ * the record has to be the registry's -- the memfds sealed so, by (dev, ino),
+ * in a table of the same mapping past the names, which the write family,
+ * fallocate and mmap ask about a kernel memfd once anything is in it
+ * (sys_misc.c, mfd_fw_sealed). Found by a hash of the inode: the entry it
+ * gives or one of the MFW_PROBE - 1 after it. An entry is claimed (ino ~0),
+ * filled, then given its inode (release), so a reader that matched an inode
+ * reads a dev that goes with it.
+ *
+ * Nothing holds the memfd for its entry -- no descriptor of the broker's
+ * pins it, which is what kept the memfd tier's own seal registry from ever
+ * letting an entry go -- so an entry can outlive its memfd. That is harmless
+ * while it lasts: a shmem inode number comes from the kernel's get_next_ino,
+ * a counter that would have to go round all 32 bits before a new memfd could
+ * take the number. And it is reclaimed when the room is wanted: a window with
+ * no free entry is swept (fw_sweep) of every entry whose memfd no process of
+ * the registry has a descriptor for -- a memfd with none can never be written
+ * through a descriptor again, and a mapping of it keeps the writability it
+ * was made with. An entry made after the sweep began is left alone, since
+ * its process may not have been looked at since, and a process whose
+ * descriptors cannot be looked at keeps every entry. A memfd that is only in
+ * flight -- sent over a socket by a sender that has closed it, not yet
+ * received -- is in no process's table, and loses its seal to a sweep that
+ * falls in that window; one sweep needs a full window of live entries. */
+#define MFW_SLOTS 2048
+#define MFW_PROBE 64
+#define MFW_FILLING (~0ULL)
+struct MfwEnt {
+    u64 ino;                         /* 0 = free, MFW_FILLING while claimed */
+    u64 dev;
+    u64 seq;                         /* when it was made (MfwTab.seq) */
+};
+struct MfwTab {
+    u32 used;                        /* entries holding an inode: 0 asks nothing */
+    u32 pad;
+    u64 seq;                         /* entries ever made */
+    struct MfwEnt e[MFW_SLOTS];
+};
+static struct MfwTab *g_fw;
+static struct MfwTab g_fw_local;     /* no mapping at all: this process's own */
+
 #define PROCTAB_SIZE (sizeof(struct ProcEnt) * PROCTAB_MAX + sizeof(struct ProcGrave) + \
                       sizeof(struct SigBlk) * SIGBLK_SLOTS + \
-                      sizeof(struct SunName) * SUN_NAMES)
+                      sizeof(struct SunName) * SUN_NAMES + sizeof(struct MfwTab))
 _Static_assert(sizeof(struct ProcEnt) % 8 == 0 && sizeof(struct ProcGrave) % 8 == 0,
                "the blocked sets are 8-byte atomics");
 _Static_assert(sizeof(struct SigBlk) % 8 == 0 && sizeof(struct SunName) % 4 == 0,
                "the names' words are aligned past the blocked sets");
+_Static_assert((sizeof(struct SunName) * SUN_NAMES) % 8 == 0 && sizeof(struct MfwTab) % 8 == 0,
+               "the future-write seals are 8-byte atomics past the names");
 
 /* The table's layout, as a version both of its shared backings are named by
  * (proctab_open_shared, broker_addr): the history is at the first. */
-#define PROCTAB_LAYOUT "22"
+#define PROCTAB_LAYOUT "23"
 
 static void tab_adopt(void *p) {
     g_tab = p;
@@ -397,6 +443,7 @@ static void tab_adopt(void *p) {
     g_grave = (struct ProcGrave *)(g_tab + PROCTAB_MAX);
     g_sigblk = (struct SigBlk *)(void *)(g_grave + 1);
     g_names = (struct SunName *)(void *)(g_sigblk + SIGBLK_SLOTS);
+    g_fw = (struct MfwTab *)(void *)(g_names + SUN_NAMES);
 }
 
 /* How many slots a search for a pid has to look at: all ever used. A slot
@@ -541,7 +588,8 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * threads' past the graves; v18 the number of its held rootfs; v19 its
      * bindings' directories; v20 the names they were bound as, past the
      * blocked sets; v21 its image generation; v22 its comm, parent and CPU
-     * time, for a zombie the host hides.) */
+     * time, for a zombie the host hides; v23 the future-write seals of
+     * memfds on a host that has none, past the names.) */
     snprintf(path, sizeof path, "%s/arm64emu-proctab.v" PROCTAB_LAYOUT ".%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
@@ -5114,4 +5162,126 @@ s32 msgbroker_ctl(struct Machine *m, s32 msqid, s32 cmd, struct MsgStat *st) {
         st->stime = r.atime; st->rtime = r.dtime; st->ctime = r.ctime;
     }
     return r.ret;
+}
+
+/* ---- F_SEAL_FUTURE_WRITE where the host has none (the story is at MfwTab) -- */
+
+static struct MfwTab *fw_tab(void) { return g_fw ? g_fw : &g_fw_local; }
+
+static u32 fw_hash(u64 ino) {
+    return (u32)((ino * 0x9E3779B97F4A7C15ull) >> 40) & (MFW_SLOTS - 1);
+}
+
+int proctab_fw_any(void) {
+    return __atomic_load_n(&fw_tab()->used, __ATOMIC_ACQUIRE) != 0;
+}
+
+int proctab_fw_has(u64 dev, u64 ino) {
+    struct MfwTab *t = fw_tab();
+    if (!ino || ino == MFW_FILLING || !__atomic_load_n(&t->used, __ATOMIC_ACQUIRE)) return 0;
+    u32 h = fw_hash(ino);
+    for (u32 k = 0; k < MFW_PROBE; k++) {
+        struct MfwEnt *e = &t->e[(h + k) & (MFW_SLOTS - 1)];
+        if (__atomic_load_n(&e->ino, __ATOMIC_ACQUIRE) == ino &&
+            __atomic_load_n(&e->dev, __ATOMIC_RELAXED) == dev)
+            return 1;
+    }
+    return 0;
+}
+
+/* The inodes of every descriptor the registry's processes hold, this one's
+ * included: what the sweep keeps. Regular files only. -1 where a process
+ * that is there cannot be read through -- a descriptor of it the policy will
+ * not let us stat may be the one that holds a sealed memfd, so the sweep
+ * then lets nothing go. A process gone meanwhile holds nothing. */
+typedef struct { u64 dev, ino; } FwLive;
+static int fw_live_cmp(const void *a, const void *b) {
+    const FwLive *x = a, *y = b;
+    if (x->ino != y->ino) return x->ino < y->ino ? -1 : 1;
+    return x->dev < y->dev ? -1 : x->dev > y->dev;
+}
+
+static int fw_collect(s32 pid, FwLive **v, size_t *n, size_t *cap) {
+    char dir[48];
+    if (pid) snprintf(dir, sizeof dir, "/proc/%d/fd", (int)pid);
+    else snprintf(dir, sizeof dir, "/proc/self/fd");
+    int bad = 0;
+    fdwin_enter();   /* the listing's descriptor: ours, briefly (machine.h) */
+    DIR *d = opendir(dir);
+    if (!d) bad = errno != ENOENT;
+    else {
+        struct dirent *de;
+        while (!bad && (de = readdir(d))) {
+            struct stat st;
+            if (de->d_name[0] == '.') continue;
+            if (fstatat(dirfd(d), de->d_name, &st, 0) != 0) {
+                bad = errno == EACCES || errno == EPERM;   /* not ENOENT: closed */
+                continue;
+            }
+            if (!S_ISREG(st.st_mode)) continue;
+            if (*n == *cap) {
+                size_t nc = *cap ? *cap * 2 : 256;
+                FwLive *nv = realloc(*v, nc * sizeof *nv);
+                if (!nv) { bad = 1; break; }
+                *v = nv;
+                *cap = nc;
+            }
+            (*v)[(*n)++] = (FwLive){ (u64)st.st_dev, (u64)st.st_ino };
+        }
+        closedir(d);
+    }
+    fdwin_leave();
+    return bad ? -1 : 0;
+}
+
+static void fw_sweep(struct MfwTab *t) {
+    u64 start = __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE);
+    FwLive *v = NULL;
+    size_t n = 0, cap = 0;
+    int bad = fw_collect(0, &v, &n, &cap);
+    int slots = proctab_slots();
+    s32 me = (s32)getpid();
+    for (int i = 0; i < slots && !bad; i++) {
+        s32 pid = proctab_pid_at(i);
+        if (pid > 0 && pid != me) bad = fw_collect(pid, &v, &n, &cap);
+    }
+    if (bad) { free(v); return; }   /* unsure what is held: keep every record */
+    if (n) qsort(v, n, sizeof *v, fw_live_cmp);
+    for (u32 i = 0; i < MFW_SLOTS; i++) {
+        struct MfwEnt *e = &t->e[i];
+        u64 ino = __atomic_load_n(&e->ino, __ATOMIC_ACQUIRE);
+        if (!ino || ino == MFW_FILLING ||
+            __atomic_load_n(&e->seq, __ATOMIC_RELAXED) >= start)
+            continue;
+        FwLive key = { __atomic_load_n(&e->dev, __ATOMIC_RELAXED), ino };
+        if (n && bsearch(&key, v, n, sizeof *v, fw_live_cmp)) continue;
+        if (__atomic_compare_exchange_n(&e->ino, &ino, 0, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED))
+            __atomic_sub_fetch(&t->used, 1, __ATOMIC_ACQ_REL);
+    }
+    free(v);
+}
+
+int proctab_fw_add(u64 dev, u64 ino) {
+    struct MfwTab *t = fw_tab();
+    if (!ino || ino == MFW_FILLING) return -EINVAL;
+    if (proctab_fw_has(dev, ino)) return 0;
+    u32 h = fw_hash(ino);
+    for (int pass = 0; pass < 2; pass++) {
+        for (u32 k = 0; k < MFW_PROBE; k++) {
+            struct MfwEnt *e = &t->e[(h + k) & (MFW_SLOTS - 1)];
+            u64 z = 0;
+            if (!__atomic_compare_exchange_n(&e->ino, &z, MFW_FILLING, 0,
+                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                continue;
+            __atomic_store_n(&e->dev, dev, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->seq, __atomic_fetch_add(&t->seq, 1, __ATOMIC_ACQ_REL),
+                             __ATOMIC_RELAXED);
+            __atomic_add_fetch(&t->used, 1, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&e->ino, ino, __ATOMIC_RELEASE);
+            return 0;
+        }
+        if (!pass) fw_sweep(t);
+    }
+    return -ENOMEM;
 }

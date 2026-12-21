@@ -1331,6 +1331,14 @@ static size_t cmsg_h2g(const struct Machine *m, u8 *hb, size_t hlen,
                  * numbers are plain files. */
                 size_t nfd = (clen - CMSG_LEN(0)) / sizeof(int);
                 u8 *fdp = hb + hoff + CMSG_ALIGN(sizeof(struct cmsghdr));
+                /* The descriptions a peer of the registry sent along with
+                 * descriptors of its reopened memfds (sys_ofd.c): their token
+                 * is the list's first descriptor, and no descriptor of the
+                 * guest's -- taken out before anything is counted. */
+                OfdScm os;
+                size_t had = nfd;
+                nfd = ofd_scm_strip(fdp, nfd, &os);
+                if (nfd != had) clen = CMSG_LEN(nfd * sizeof(int));
                 size_t keep = nfd;
                 size_t fit = avail > GCMSG_HDRLEN ? (avail - GCMSG_HDRLEN) / sizeof(int) : 0;
                 if (keep > fit) keep = fit;
@@ -1355,7 +1363,9 @@ static size_t cmsg_h2g(const struct Machine *m, u8 *hb, size_t hlen,
                 for (size_t i = 0; i < keep; i++) {
                     memcpy(&rfd, fdp + i * sizeof(int), sizeof rfd);
                     mfd_track_recv(rfd);
+                    ofd_track_close(rfd);   /* a fresh number: no description of ours */
                 }
+                ofd_scm_apply(&os, fdp, keep);
                 if (keep < nfd) {
                     *ctrunc = 1;
                     /* Nothing placed: the kernel emits no element at all. */
@@ -1441,6 +1451,7 @@ typedef struct MsgImport {
     u8 *ctrl;                     /* host-layout control buffer */
     size_t ctrl_cap;
     int dfd;                      /* unix_path_in's directory, or -1 */
+    int ofd_tok;                  /* the descriptions' token (sys_ofd.c), or -1 */
 } MsgImport;
 
 static void msg_release(CPU *c, MsgImport *mi) {
@@ -1450,6 +1461,8 @@ static void msg_release(CPU *c, MsgImport *mi) {
     mi->ctrl = NULL;
     fdheld_close(mi->dfd);   /* the pin's parent (unix_path_in) */
     mi->dfd = -1;
+    fdheld_close(mi->ofd_tok);   /* sent, or not: ours either way */
+    mi->ofd_tok = -1;
 }
 
 /* The probe msg_import makes before staging a large send's control buffer:
@@ -1519,6 +1532,7 @@ static int msg_import(CPU *c, int fd, u64 va, GMsghdr *g, struct msghdr *h,
     mi->ctrl = NULL;
     mi->ctrl_cap = 0;
     mi->dfd = -1;
+    mi->ofd_tok = -1;
     if (copy_from_guest(c, g, va, sizeof *g) < 0) return -EFAULT;
     memset(h, 0, sizeof *h);
     /* msg_namelen is an int, and __copy_msghdr settles it before the iovec:
@@ -1632,16 +1646,21 @@ static int msg_import(CPU *c, int fd, u64 va, GMsghdr *g, struct msghdr *h,
             /* One guest alignment step of slack: that is the most the padded
              * last element can run past the guest's own length, and the host's
              * own step is never the larger of the two. */
-            size_t hcap = cl + (size_t)GCMSG_ALIGN(1);
+            size_t hcap = cl + (size_t)GCMSG_ALIGN(1) + OFD_SCM_ROOM;
             u8 *gctrl = malloc(cl);
             u8 *hctrl = calloc(1, hcap);
             if (!gctrl || !hctrl) { free(gctrl); free(hctrl); return -ENOMEM; }
             if (copy_from_guest(c, gctrl, g->msg_control, cl) < 0) {
                 free(gctrl); free(hctrl); return -EFAULT;
             }
-            ssize_t hl = cmsg_g2h(c->m, gctrl, cl, hctrl, hcap, h->msg_name != NULL);
+            ssize_t hl = cmsg_g2h(c->m, gctrl, cl, hctrl, hcap - OFD_SCM_ROOM,
+                                  h->msg_name != NULL);
             free(gctrl);
             if (hl < 0) { free(hctrl); return hl == -2 ? -EBADF : -EINVAL; }
+            /* Descriptors of reopened memfds take their descriptions along
+             * to a peer of the registry (sys_ofd.c): one descriptor more, in
+             * the room left for it. */
+            hl = ofd_scm_attach(fd, hctrl, (size_t)hl, hcap, &mi->ofd_tok);
             mi->ctrl = hctrl;
             mi->ctrl_cap = hcap;
             h->msg_control = hctrl;
@@ -1670,12 +1689,20 @@ static int msg_import(CPU *c, int fd, u64 va, GMsghdr *g, struct msghdr *h,
                  * twelve bytes past the buffer's end -- onto the heap's own
                  * bookkeeping, which the next free then found corrupt and
                  * aborted the process for. */
-                u8 *hctrl = calloc(1, cl + sizeof(struct ucred));
+                u8 *hctrl = calloc(1, cl + OFD_SCM_ROOM + sizeof(struct ucred));
                 if (!hctrl) return -ENOMEM;
                 mi->ctrl = hctrl;
                 mi->ctrl_cap = cl;
                 h->msg_control = hctrl;
-                h->msg_controllen = cl;
+                /* ...and room for one descriptor more than the guest's
+                 * buffer has: the token a peer's reopened memfds send their
+                 * descriptions in (sys_ofd.c), which comes first and would
+                 * otherwise cost the guest its last descriptor -- with
+                 * MSG_CTRUNC, where its own descriptors all fitted. cmsg_h2g
+                 * holds what is passed on to what the guest's buffer can
+                 * take, closing what it cannot, as the kernel would not have
+                 * installed it. */
+                h->msg_controllen = cl + OFD_SCM_ROOM;
             }
         }
     }

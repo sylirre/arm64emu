@@ -254,6 +254,10 @@ static void help(void) {
                         "write-sealed memfd the way a kernel older than 6.x "
                         "does, so the emulator's own backing is what serves "
                         "the guest that mapping."},
+        {"ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD", "Serve F_SEAL_FUTURE_WRITE on a "
+                        "kernel memfd as on a host before 5.1, which has no "
+                        "such seal: the emulator keeps it in the registry, "
+                        "for every process the memfd reaches."},
         {"ARM64EMU_PIDFD_FORCE_OLD", "Serve waitid(P_PIDFD), pidfd_getfd(2) and "
                         "PIDFD_NONBLOCK as on a host that makes pidfds and has "
                         "none of these (Android's 4.19 kernels): the wait by "
@@ -265,8 +269,9 @@ static void help(void) {
                         "served by)."},
         {"ARM64EMU_OWNFD_FORCE_DENY", "Refuse the path spelling of the emulator's "
                         "own fds (/proc/self/fd/N), as Android's policy does "
-                        "for a memfd, so exec and open take the descriptor "
-                        "fallback."},
+                        "for a memfd, so exec takes the descriptor and an "
+                        "open of a memfd's link gets a description the "
+                        "emulator keeps itself."},
         {"ARM64EMU_MEMFD_CHMOD_FORCE_DENY", "Refuse every mode change on a memfd, "
                         "as Android's policy does, so the guest-set mode is "
                         "held in the broker registry instead of by the host."},
@@ -656,6 +661,8 @@ static void emu_atfork_prepare(void) {
     sigact_locks_take();     /* sigact_lock — inside sfd_lock by rank (signal.c) */
     thr_locks_take();        /* thr_lock — the robust walk copies guest memory */
     task_locks_take();       /* task_lock — nothing nests inside it */
+    ofd_locks_take();        /* the reopened descriptions' table (sys_ofd.c):
+                              * nothing nests inside it either */
     mem_locks_take();        /* casp16, then as_lock — innermost */
     fdheld_fork_prepare();   /* the fd-window barrier: last, so that a window
                               * is never waiting on a lock this already holds
@@ -664,6 +671,7 @@ static void emu_atfork_prepare(void) {
 static void emu_atfork_parent(void) {
     fdheld_fork_parent();
     mem_locks_drop();        /* innermost first, mirroring prepare */
+    ofd_locks_drop();
     task_locks_drop();
     thr_locks_drop();
     sigact_locks_drop();
@@ -683,6 +691,7 @@ static void emu_atfork_child(void) {
     proctab_fork_child();
     fdheld_fork_child();     /* close what sibling threads held (machine.h) */
     mem_locks_reinit();
+    ofd_locks_reinit();
     task_locks_reinit();
     thr_locks_reinit();
     sigact_locks_reinit();

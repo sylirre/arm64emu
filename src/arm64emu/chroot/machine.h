@@ -1868,6 +1868,12 @@ void proctab_set_cwd(s32 pid, const char *cwd);            /* chdir / fchdir */
 int  proctab_has(s32 pid);
 int  proctab_cmdline(s32 pid, char *out, u32 *len);        /* guest cmdline */
 int  proctab_get(s32 pid, struct ProcSnap *out);           /* full payload snap */
+/* The kernel memfds sealed F_SEAL_FUTURE_WRITE on a host that has no such
+ * seal (proctab.c, MfwTab; sys_misc.c): any at all, this one, and one more
+ * (0, or -ENOMEM when no room can be swept free). */
+int  proctab_fw_any(void);
+int  proctab_fw_has(u64 dev, u64 ino);
+int  proctab_fw_add(u64 dev, u64 ino);
 
 /* Containment for the syscalls that name another task by id -- kill, tkill,
  * tgkill, rt_sigqueueinfo, the nice/scheduler family. Guest PIDs and TIDs ARE

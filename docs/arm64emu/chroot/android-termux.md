@@ -176,10 +176,13 @@ unfiltered:
   child does `execve("/proc/self/fd/N")`, then the shebang interpreter
   re-opens the same path to read it. Both are served from the fd itself when
   the host refuses the path form: exec loads via `pread`/`dup` (never moving
-  the guest's offset), and an `O_RDONLY` open of a memfd path returns a
-  sealed snapshot of its contents (details in
+  the guest's offset), and an open of a memfd's link, in any mode, is a host
+  `dup` whose open-file description -- mode, flags, position, handed along
+  over `SCM_RIGHTS` -- the emulator keeps itself (`sys_ofd.c`; details in
   [syscalls.md](syscalls.md)). Without this, `apk upgrade` of `apk-tools`
-  itself fails its busybox trigger with `execve: No such file or directory`.
+  itself fails its busybox trigger with `execve: No such file or directory`;
+  with the read-only sealed copy it used to be, a write through the reopen,
+  or a read of what the original wrote after, told the copy from the file.
 
   *Every* step of the exec has to make that turn, including the one that
   decides whether the guest may execute the image at all. `exec_perm_check`
@@ -279,6 +282,18 @@ unfiltered:
   paid on a host that simply allows it. `ARM64EMU_MEMFD_CHMOD_FORCE_DENY` forces the
   tier anywhere, and `tests/arm64emu/chroot/fixtures/ownfdexec.c`'s fourth leg is what it is
   for.
+
+* **Locks on a memfd** are refused by the same policy, every one of them:
+  `F_SETLK`, `F_OFD_SETLK` and `flock`, a read lock or a write one, are
+  EACCES where a kernel grants them (a Zenfone 10, a Pixel 5 and a Galaxy S7
+  alike; a regular file of the app's locks fine). The emulator hands a
+  guest's lock on a memfd to the host and passes that answer on -- a known
+  difference, not emulated. A memfd of the fallback tier is a file, and
+  locks. A sealable memfd on a host without `F_SEAL_FUTURE_WRITE` (the S7's,
+  the Pixel's) used to be one of the tier's too; it is a kernel memfd now,
+  the seal emulated instead, so its locks are refused as well.
+  `tests/arm64emu/chroot/fixtures/mfdlock.c`, a lock that is taken, is
+  skipped where the host refuses one (the `memfd-lock` probe).
 
 * **The host's own /proc is older than the kernel the guest is told about.**
   A device on 3.1 has no `start_data`..`exit_code` in `/proc/<pid>/stat`
@@ -626,9 +641,11 @@ the later kernel does, by what the host is found to do (a probe at startup or
 at first use, never a version number) and with a knob that forces the same
 path on any host:
 
-* **A memfd that may be sealed** is the emulator's own file tier where the
-  host refuses `F_SEAL_FUTURE_WRITE` (5.1) — the tier keeps every seal itself
-  (`memfd_seals`, `ARM64EMU_MEMFD_FORCE_FILE`). `readahead` of a regular file
+* **`F_SEAL_FUTURE_WRITE`** (5.1), which the host refuses, is kept by the
+  emulator for the host's memfd, in the registry where every process the
+  memfd reaches asks about it (`memfd_seals`, `mfdfuture`,
+  `ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD`). It used to make every sealable
+  memfd the emulator's file tier, whose registry ran out at the 256th. `readahead` of a regular file
   the host cannot read ahead (shmem, before 5.x) is the no-op advice a later
   kernel makes of it (`mfdsync`).
 * **`FICLONE`** before 4.5 is btrfs's own ioctl, and every other file answers
@@ -636,6 +653,12 @@ path on any host:
   for a source that is not open (asked before the host, which Android's
   policy refuses an ioctl with `EACCES` first), `EXDEV`, `EISDIR`, `EINVAL`,
   `EBADF` for the modes, then `EOPNOTSUPP` (`reflinkobj`).
+* **`copy_file_range` of a file over itself** is made by a 4.19 kernel,
+  whose checks predate 5.3's `generic_copy_file_checks`; the emulator refuses
+  it `EINVAL` as a later kernel does, once the copy is cut at the source's end
+  (`cfr_overlaps`; `mfdreopenv2`'s `same=`, a copy through one description).
+  3.18 has neither `copy_file_range` nor `preadv2`, and the rows that need
+  them skip there (`hostenv.sh`'s `copy-file-range` and `preadv2`).
 * **`F_GETOWN_EX`** of a descriptor whose owner was never set reads
   `{F_OWNER_PID, 0}` on 3.18 and `{F_OWNER_TID, 0}` from 4.19 on; the two
   types are swapped where the pid is 0, both ways (`peerpid`).

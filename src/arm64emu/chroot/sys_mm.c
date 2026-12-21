@@ -327,7 +327,7 @@ static u64 mmap_locked(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
     if (flags & G_MAP_GROWSDOWN) {
         if (!(flags & G_MAP_ANONYMOUS)) {
             if (procfs_err) return (u64)(s64)-procfs_err;
-            int fl = fcntl(fd, F_GETFL);
+            int fl = fd_getfl(fd);   /* the guest's description's mode */
             struct stat fst;
             if (fl < 0 || fstat(fd, &fst) != 0) return (u64)(s64)-EBADF;
             if (mtype != G_MAP_PRIVATE && (prot & PROT_WRITE) &&
@@ -420,6 +420,16 @@ static u64 mmap_locked(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
          * view could be mapped -- shared and writable, whatever mode the
          * guest opened it in. */
         if (procfs_err) return (u64)(s64)-procfs_err;
+        /* A description of ours (sys_ofd.c) is a host dup of a writable one:
+         * do_mmap's access checks are made here for its own mode -- any
+         * mapping needs it readable, a shared writable one writable (EACCES)
+         -- and guest_map_file asks fd_getfl, so a shared mapping of a
+         * read-only one cannot be mprotect'ed writable. */
+        if (ofd_any()) {
+            int oacc = ofd_acc(fd);
+            if (oacc == O_WRONLY || (oacc == O_RDONLY && shared && (pte & PTE_W)))
+                return (u64)(s64)-EACCES;
+        }
         /* memfd tier: the backing file has no seals the host could apply, so
          * mmap asks the registry. F_SEAL_WRITE refuses any shared mapping
          * that is or could become writable (the kernel's VM_MAYWRITE test:
@@ -434,7 +444,7 @@ static u64 mmap_locked(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
         s32 msl = mfd_resolve(c, fd, &mdev, &mino, mname);
         if (msl >= 0) {
             is_mfd = 1; mseals = (u32)msl;
-            int fl = fcntl(fd, F_GETFL);
+            int fl = fd_getfl(fd);
             fdwr = fl >= 0 && (fl & O_ACCMODE) != O_RDONLY;
             if (shared &&
                 (mseals & (G_F_SEAL_WRITE | G_F_SEAL_FUTURE_WRITE)) &&
@@ -474,6 +484,12 @@ static u64 mmap_locked(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
          * version test, so a backported kernel is judged by what it does.
          * ARM64EMU_MEMFD_SEAL_FORCE_OLD refuses the direct route to reach the same
          * path from a host that would have allowed it. */
+        /* A kernel memfd under an F_SEAL_FUTURE_WRITE the host does not have
+         * (sys_misc.c): shmem_mmap's answer -- no new writable shared
+         * mapping, and a read-only one that cannot be made writable -- made
+         * here, the host knowing of no seal. */
+        int fw = shared && !is_mfd && mfd_fw_sealed(fd);
+        if (fw && (pte & PTE_W)) return (u64)(s64)-EPERM;
         int seal_ro = shared && !is_mfd && !(pte & PTE_W);
         int forced = seal_ro && mfd_seal_map_force_old() &&
                      mfd_kernel_write_sealed(fd);
@@ -486,6 +502,10 @@ static u64 mmap_locked(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
                 Region *reg = (Region *)as_find_region(as, addr);
                 if (reg) { reg->shared = 1; reg->wr_ok = 0; }
             }
+        }
+        if (r == 0 && fw) {
+            Region *reg = (Region *)as_find_region(as, addr);
+            if (reg) reg->wr_ok = 0;
         }
         if (r == 0 && !is_mfd) {
             /* The name the kernel's maps line gives the mapping: a NATIVE

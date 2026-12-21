@@ -974,6 +974,11 @@ src/arm64emu/chroot/  chroot mode:
                   writable id maps of a faked user namespace — own or a
                   child's, per-process status rebuilt line by line, every
                   task's personality, ...)
+  sys_ofd.c       open-file descriptions the host will not make: a memfd's
+                  /proc fd link opened where the host refuses (Android), a
+                  host dup with mode, flags and position kept by the emulator
+                  (shared pages, so fork shares them; handed to a registry
+                  peer over SCM_RIGHTS)
   sys_seccomp.c   seccomp(2): classic-BPF evaluator over guest seccomp_data,
                   run by the dispatcher for every guest syscall
   proctab.c       shared-memory guest-PID registry (cross-process ps/top view,

@@ -2254,6 +2254,7 @@ SYSDEF(pidfd_getfd) {
     int fd = (int)lfd;
     if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     mfd_track_close(fd);   /* a fresh number: no stale class */
+    ofd_track_close(fd);   /* ...nor description (the host's comes over: sys_ofd.c) */
     mfd_track_recv(fd);
     return (u64)fd;
 }

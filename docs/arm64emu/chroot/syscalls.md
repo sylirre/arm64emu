@@ -2163,17 +2163,15 @@ then make the consequences the caller depends on true:
   trigger as a script in a sealed memfd via `execve("/proc/self/fd/N")` — the
   request is served from the fd itself: `execve`/`execveat` load the image
   through `pread`/a `dup` (the offset the guest owns never moves), and an
-  `O_RDONLY` `open` of a memfd-backed path returns a sealed-memfd snapshot of
-  its contents (writes keep failing, as they would on the sealed original;
-  `proc_own_fd_path` in `src/arm64emu/chroot/path.c`, fallback in `sys_file.c` openat). The
-  snapshot copies the file's **data extents** (`SEEK_DATA`/`SEEK_HOLE`,
-  `snapshot_data`) and sets the length once at the end, so it costs what the
-  guest itself wrote: a memfd is sparse, and a guest can `ftruncate` one to a
-  terabyte for the price of a syscall, which a copy read through to EOF turned
-  into a terabyte of zeros read and written — minutes, and every hole made
-  real in the host's memory — on a request the guest could repeat at will. A
-  filesystem that cannot answer `SEEK_DATA` is copied through as before
-  (`tests/arm64emu/chroot/fixtures/ownfdexec.c`, leg 5, over every tier). The
+  `open` of a memfd's link -- any mode -- is served by a host `dup` whose
+  open-file description the emulator keeps itself (`sys_ofd.c`, below;
+  `proc_own_fd_path` in `src/arm64emu/chroot/path.c`). It used to be a
+  read-only sealed copy of the contents, which is no description of the same
+  file: a write through it, or a read of what the original wrote after, told
+  the copy from the file (`tests/arm64emu/chroot/fixtures/reflinkobj.c` failed
+  on every phone), and a copy cost what the file's data did
+  (`tests/arm64emu/chroot/fixtures/ownfdexec.c`, leg 5, still asks that it
+  costs nothing of the kind). The
   execute-permission check (`exec_perm_check`, `sys_proc.c`) makes the same
   turn: with the path refused it applies the kernel's rule to the mode the
   descriptor reported rather than re-asking the path through `access(2)`, which
@@ -2456,13 +2454,31 @@ crashing guest can never corrupt IPC state.
 ## `memfd_create` and file sealing
 
 On a host whose kernel has `memfd_create` the guest call is forwarded 1:1 and
-seals are the kernel's own. A host without it (< 3.17 — the Android 7 class
-of device) is served by a fallback tier (`sys_misc.c`), and so is a memfd made
-with `MFD_ALLOW_SEALING` on a host whose own refuses `F_SEAL_FUTURE_WRITE`
-(< 5.1, a Galaxy S7's 3.18, asked once of a memfd of the emulator's own,
-`mfd_host_future_write`): the guest was told a kernel that has the seal, and
-the host's memfd took writes through it. One that cannot be sealed stays the
-kernel's there. The tier's fd comes from an
+seals are the kernel's own -- all but `F_SEAL_FUTURE_WRITE` on a host before
+5.1 (a Galaxy S7's 3.18, a Pixel 5's 4.19; asked once of a memfd of the
+emulator's own, `mfd_host_future_write`), which refuses that one `EINVAL`
+while the guest was told a kernel that has it. There the emulator keeps it:
+`F_ADD_SEALS` hands the rest of the mask to the host -- which is where every
+refusal comes from, a description not open for writing, a memfd made
+without `MFD_ALLOW_SEALING`, `F_SEAL_SEAL` -- and then records the memfd's
+`(dev,ino)` in a table of the registry's shared mapping (`proctab.c`,
+`MfwTab`), since a seal is the inode's and holds in every process the memfd
+reaches. Once anything is in it, the write family, `sendfile`/`splice`/
+`copy_file_range` into a memfd, a hole punch and a shared writable `mmap`
+(`EPERM`; a read-only one's `mprotect` `EACCES`) ask it about a kernel memfd
+the descriptor class cache knows (`mfd_fw_sealed`), a memory read; and
+`F_GET_SEALS` adds the bit. Nothing pins the memfd for its record, so a
+record can outlive its memfd -- harmless while it lasts, a shmem inode number
+coming from a counter that would have to wrap -- and a window of the table
+that fills is swept of the records whose memfd no process of the registry
+holds a descriptor of (`fw_sweep`, which lets nothing go where a process's
+descriptors cannot be looked at; a memfd only in flight in a socket at that
+moment loses its seal). Until then such a host made every sealable memfd the
+file tier's, whose registry ran out at the 256th memfd made, closed or not;
+`ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1` serves the seal so on any host
+(the `(old-future-write tier)` rows, `tests/arm64emu/chroot/fixtures/mfdfuture.c`).
+A host without `memfd_create` (< 3.17 — the Android 7 class of device) is
+served by a fallback tier (`sys_misc.c`). The tier's fd comes from an
 unlinked file in the session's tmpfs backing dir, and everything the host
 cannot hold moves into the IPC broker daemon's **seal registry**
 (`proctab.c`), keyed by the backing file's `(dev,ino)` — seals are an inode
@@ -2577,9 +2593,56 @@ oracle both ways, and run_tests.sh re-runs the memfd tests through the tier
 there is nothing to build a hugetlb mapping from on such a host. The two tiers
 compose, and `tests/arm64emu/chroot/fixtures/ownfdexec.c` is run over the cross product: the
 descriptor fallback for a re-open has to recognise a tier memfd's backing file
-where it recognised `"/memfd:…"`, and build its sealed snapshot from another
-one — with the seals in the registry, since the host will not refuse a write to
+where it recognised `"/memfd:…"`, and make its description of it the same
+way — with the seals in the registry, since the host will not refuse a write to
 a plain file.
+
+### A description the host will not make (`sys_ofd.c`)
+
+An `open` of `/proc/self/fd/N` is not a `dup`: it makes a new open-file
+description, with its own access mode, status flags and position, shared by
+`dup` and `fork` and by nothing else. Android's policy refuses it for a memfd
+on every device met (`EACCES`, whatever the mode; `dup`, `SCM_RIGHTS` and an
+`O_PATH` open get through), so the emulator makes the description itself. The
+open is checked as the kernel checks it -- the link must name a memfd (or one
+of the tier's files), `O_CREAT|O_EXCL` is `EEXIST`, `O_DIRECTORY` `ENOTDIR`,
+the mode against the guest's identity (`--fake-id`'s included), `O_DIRECT`
+where the host's shmem takes it (6.6), `O_TRUNC` against the seals -- and
+answered with a host `dup`, tagged with a state of the emulator's: mode,
+flags, position, in a page of shared anonymous memory of its own, so a `fork`
+shares it as it shares the description, and a lock in it (a futex word naming
+its holder, taken over from a holder that is gone) orders the position's
+users across processes. Every call that would show the dup's shared host
+description through answers from the state instead: the read/write family
+(`EBADF` for the mode, `O_APPEND` by `RWF_APPEND` -- an `fstat` and a
+`pwrite` before 4.16 -- and every transfer at an explicit offset, the
+position moved after), `lseek`, `F_GETFL`/`F_SETFL`, `ftruncate` (`EINVAL`),
+`fallocate`, `readahead`, record locks (the lock type against the mode),
+`F_ADD_SEALS` (`EPERM`), `FIONREAD`, `mmap` (`EACCES` for a mapping the mode
+cannot back, and a read-only one's shared mapping never made writable), and
+`sendfile`, `splice` and `copy_file_range` in their own orders, each end's
+position handed to the host as an offset where the call names none.
+
+A descriptor sent over `SCM_RIGHTS` names the same description, and Chrome's
+and Firefox's receivers check every region handle's mode (`F_GETFL`; a
+read-only one that reads back `O_RDWR` is a `CHECK` failure). So a message to
+another process of the registry that carries such a descriptor carries the
+descriptions along: a small memfd of the emulator's, put before the guest's
+descriptors (a receiver whose buffer is short loses the guest's last ones, as
+without it), holding each one's mode, flags and position by its index. The
+receiving emulator validates it, takes it out before the guest sees anything,
+moves the guest's descriptors down to the numbers the kernel would have given
+them, and tags each with a state of its own. What is not served: the position
+after such a hand-off is the receiver's own; `pidfd_getfd` hands over the
+host description; what the host keeps on the description itself stays shared
+with the original (OFD locks, `flock`, `F_SETOWN`, `O_ASYNC`, an `O_APPEND`
+set on the original); `fdinfo` shows the host's state; `SEEK_DATA`/
+`SEEK_HOLE` answer for a file with no holes; two `O_APPEND` writers race
+before 4.16; and another process's `/proc/<pid>/fd/N` is still the host's
+refusal. `ARM64EMU_OWNFD_FORCE_DENY=1` reaches the path on any host, and
+`tests/arm64emu/chroot/fixtures/mfdreopen.c`, `mfdreopenv2.c` and `mfdlock.c`
+are checked over it against what a real kernel prints (`mfdlock.c` where the
+host grants a lock on a memfd, which Android's policy does not).
 
 ## `personality(2)`
 

@@ -416,6 +416,64 @@ static inline void *fd_table_room(void *tab, int count, int *cap, size_t esz) {
     return n;
 }
 
+/* ---- descriptions the host will not make (sys_ofd.c) ---------------------
+ * A memfd opened again through its own /proc fd link, where the host refuses
+ * the open (Android's SELinux policy): the guest is handed a host dup, and the
+ * emulator keeps what a new open file description has of its own -- access
+ * mode, status flags, file position -- and applies it at every call that
+ * consults it. sys_ofd.c has the story.
+ *
+ * ofd_reopen makes the descriptor for an own fd `own` refused by the host:
+ * the new fd (to be judged against the limit, then given its state with
+ * ofd_tag), or -1 with errno; *acc and *fl are its mode and status flags.
+ * ofd_track_dup / ofd_track_close are fd_track_dup/close's (0 or -ENOMEM).
+ * ofd_acc: the description's access mode, or -1 for a descriptor that has no
+ * state of ours. fd_getfl: F_GETFL as the guest's description has it, in the
+ * host's spelling -- every question about a descriptor's mode asks this.
+ * ofd_rw_check: the refusals the read and write families meet first (EINVAL
+ * for a negative offset, then EBADF for the mode), 0 to go on; ofd_xfer the
+ * host transfer at the description's position (`cur`) or with its O_APPEND,
+ * 1 with *n the host call's answer, 0 to make the ordinary call.
+ * ofd_pos_take/ofd_pos_give: the position for a splice-family call, held
+ * against every other user of it until it is given back (moved or not).
+ * ofd_scm_*: the descriptions an SCM_RIGHTS message carries to a peer of the
+ * registry (sys_net.c). ofd_locks_*: the atfork triple's (main.c). */
+extern int g_ofd_n;
+static inline int ofd_any(void) { return __atomic_load_n(&g_ofd_n, __ATOMIC_RELAXED) != 0; }
+int  ofd_reopen(CPU *c, int own, int hflags, int *acc, int *fl);
+int  ofd_tag(int fd, int acc, int fl, s64 pos);
+int  ofd_track_dup(int oldfd, int newfd);
+void ofd_track_close(int fd);
+int  ofd_acc(int fd);
+int  fd_getfl(int fd);
+s64  ofd_rw_check(int fd, int write, int cur, s64 pos);
+int  ofd_xfer(int fd, int write, const struct iovec *iov, int cnt, int cur, s64 pos,
+              u32 flags, ssize_t *n);
+int  ofd_lseek(int fd, s64 off, u32 whence, s64 *ret);
+int  ofd_fcntl(int fd, int cmd, u64 arg, u64 *ret);
+int  ofd_pos_take(int fd, s64 *pos, void **h);
+void ofd_pos_give(void *h, s64 pos, int moved);
+int  ofd_append_flag(int fd);
+int  ofd_same(int a, int b);
+typedef struct OfdScm { void *rec; u32 n; } OfdScm;
+/* The control-buffer room the token takes: one SCM_RIGHTS element of one
+ * descriptor, the host's layout. */
+#define OFD_SCM_ROOM CMSG_SPACE(sizeof(int))
+ssize_t ofd_scm_attach(int sock, u8 *hb, size_t hlen, size_t hcap, int *tok);
+size_t  ofd_scm_strip(u8 *fdp, size_t nfd, OfdScm *out);
+void    ofd_scm_apply(OfdScm *in, const u8 *fdp, size_t keep);
+void ofd_locks_take(void);
+void ofd_locks_drop(void);
+void ofd_locks_reinit(void);
+/* The read and write families' first look: free until the process has one. */
+static inline s64 ofd_rw_refused(int fd, int write, int cur, s64 pos) {
+    return __builtin_expect(ofd_any(), 0) ? ofd_rw_check(fd, write, cur, pos) : 0;
+}
+static inline int ofd_rw(int fd, int write, const struct iovec *iov, int cnt, int cur,
+                         s64 pos, u32 flags, ssize_t *n) {
+    return __builtin_expect(ofd_any(), 0) && ofd_xfer(fd, write, iov, cnt, cur, pos, flags, n);
+}
+
 /* ---- memfd_create fallback tier (sys_misc.c) ----------------------------
  * Client side of the broker seal registry: a per-process fd classification
  * cache plus the seal policy the host kernel cannot apply. The cache's only
@@ -441,6 +499,11 @@ int  mfd_fallocate_denied(CPU *c, int fd, int mode, u64 off, u64 len);
 int  mfd_fcntl(CPU *c, int fd, int cmd, u64 arg, u64 *ret); /* 1 = handled */
 int  mfd_link_rewrite(CPU *c, const char *hostlink, char *buf /*PATH_MAX*/);
 void mfd_track_native(int fd, u64 dev, u64 ino);   /* a real kernel memfd */
+int  mfd_kernel(int fd);   /* is `fd` a kernel memfd, the guest's or not? */
+/* F_SEAL_FUTURE_WRITE on a kernel memfd where the host has none (sys_misc.c):
+ * whether it is served so, and whether it holds `fd`'s memfd. */
+int  mfd_fw_emulated(void);
+int  mfd_fw_sealed(int fd);
 
 /* ---- a write-sealed memfd, mapped read-only and shared --------------------
  * F_SEAL_WRITE takes a deny-writable reference on the inode's address space,

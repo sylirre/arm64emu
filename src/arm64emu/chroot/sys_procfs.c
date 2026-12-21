@@ -1773,7 +1773,7 @@ int procfs_mem_lseek(CPU *c, int fd, s64 off, u32 whence, s64 *ret) {
 /* The other end of a splice-family call, as the kernel asks about it:
  * F_GETFL's access mode writes (FMODE_WRITE), and what kind of file it is. */
 static int mem_out_writes(int out) {
-    int fl = fcntl(out, F_GETFL);
+    int fl = fd_getfl(out);   /* a description of ours: its own mode */
     return fl >= 0 && mem_writes(fl & O_ACCMODE);
 }
 
@@ -1793,7 +1793,7 @@ int procfs_mem_sendfile(CPU *c, int in, int out, const s64 *pos, u64 count, s64 
     struct PfFd e;
     if (!mem_fd(c->m, in, &e)) return 0;
     u64 p = pos ? (u64)*pos : mem_pos(in);
-    int fl = fcntl(out, F_GETFL);
+    int fl = fd_getfl(out);   /* a description of ours: its own mode */
     if (!mem_reads(e.acc))            *ret = -EBADF;
     else if ((s64)count < 0)          *ret = -EINVAL;      /* rw_verify_area */
     else if (mem_overflows(p, count)) *ret = -EOVERFLOW;
@@ -1837,7 +1837,7 @@ int procfs_mem_copy_range(CPU *c, int in, int out, u32 flags, s64 *ret) {
     struct PfFd e;
     if (!mem_fd(c->m, in, &e)) return 0;
     struct stat st;
-    int fl = fcntl(out, F_GETFL);
+    int fl = fd_getfl(out);   /* a description of ours: its own mode */
     if (flags)                                          *ret = -EINVAL;
     else if (fstat(out, &st) != 0)                      *ret = -EBADF;
     else if (S_ISDIR(st.st_mode))                       *ret = -EISDIR;
