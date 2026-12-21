@@ -799,10 +799,21 @@ out of: its stop reports the guest's registers from the dispatch's own record,
 and a tracer that changes them abandons the call in flight, which is then made
 again as the tracer left it. The kick is `SA_RESTART`, so a call it interrupts
 is restarted rather than failed with `EINTR`. That covers what the kernel
-restarts after any `SA_RESTART` handler. A `poll`, `select`, `nanosleep` or
-timed futex the guest makes natively is one the kernel restarts only when no
-handler runs at all, and the kick is a handler, so after an attach such a call
-still returns `EINTR` (a known gap, recorded under M106 in native-history.md).
+restarts after any `SA_RESTART` handler. A `ppoll`, `pselect6` or
+`epoll_pwait` without a mask, or a `nanosleep`, that the guest makes natively
+-- the filter lets them through -- is one the kernel restarts only when no
+handler runs at all, or never cuts short for an attach, and the kick is a
+handler: such a call came back `EINTR`, with `orig_x0` gone from the frame
+(strace's own start SEIZEs a child in `pause()` and kills it, and the child
+exited 0 first). So the tracer reads the call the task is blocked in from
+`/proc/<pid>/task/<tid>/syscall` before it kicks, and the kick's handler
+puts it back at its svc to be made again where the frame shows that call
+come back `EINTR` (`cng_pt_attach_rewind`); a sleep is made again for what
+is left of it, which the kernel wrote to its remaining-time argument. Still
+`EINTR`: a relative sleep that asks for no remaining time, a timed
+`FUTEX_WAIT` (a spurious wakeup to its caller), and any of them where that
+file cannot be read -- under `arm64emu chroot` among them, which does not
+serve it (the gap recorded under M106 in native-history.md).
 
 The kick is an ordinary signal, and a thread can block it, where the kernel's
 attach is a `SIGSTOP` no mask holds back. To a thread whose mask holds the

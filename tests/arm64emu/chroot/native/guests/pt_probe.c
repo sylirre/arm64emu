@@ -3437,6 +3437,76 @@ static void ct_leg(const char *name, int seize, int sys, int how,
     close(g_ct_ready[1]);
 }
 
+/* A SEIZE of a child blocked in a call leaves the call where it is: an
+ * attach is a stop, not a delivery, and no stop is asked for here. Three
+ * calls the filter lets through, made raw so that no libc wrapper turns them
+ * into another (Bionic's pause is an rt_sigsuspend, which is trapped): a
+ * ppoll and an epoll_pwait without a mask, and a nanosleep that asks for the
+ * time left. The child says on a pipe what its call came back with; the
+ * tracer looks a while after the SEIZE, then lets the sleep run out and
+ * kills the others. The kick the emulation attaches with cut every one of
+ * them short with EINTR: strace's own start (test_ptrace_seize) SEIZEs a
+ * child in pause() and kills it, and the child came out of the pause and
+ * exited 0 first ("unexpected wait status 0"). */
+static int sc_seizewait(void) {
+    static const char *legs[] = {"ppoll", "nanosleep", "epoll"};
+    for (int l = 0; l < 3; l++) {
+        int fds[2];
+        if (pipe(fds) != 0)
+            return 1;
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(fds[0]);
+            long r;
+            if (l == 0) {
+                r = syscall(SYS_ppoll, NULL, 0, NULL, NULL, 8);
+            } else if (l == 1) {
+                struct timespec ts = {0, 400000000}, rem;
+                r = syscall(SYS_nanosleep, &ts, &rem);
+            } else {
+                int ep = epoll_create1(0);
+                struct epoll_event ev;
+                r = syscall(SYS_epoll_pwait, ep, &ev, 1, -1, NULL, 8);
+            }
+            char b[64];
+            int n = snprintf(b, sizeof b, "%s %s", legs[l],
+                             r == 0 ? "done" : errno == EINTR ? "EINTR" : "failed");
+            ssize_t ignore = write(fds[1], b, (size_t)n);
+            (void)ignore;
+            _exit(0);
+        }
+        close(fds[1]);
+        usleep(100000); /* in its call by now */
+        if (ptrace(PTRACE_SEIZE, pid, 0, 0) != 0) {
+            printf("%s: seize failed %d\n", legs[l], errno);
+            kill(pid, SIGKILL);
+            int st;
+            wait_for(pid, &st);
+            return 1;
+        }
+        usleep(100000);
+        int fl = fcntl(fds[0], F_GETFL);
+        fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+        char b[64];
+        ssize_t n = read(fds[0], b, sizeof b - 1);
+        printf("%s: %s\n", legs[l], n > 0 ? "came out" : "still in its call");
+        if (l == 1) {
+            fcntl(fds[0], F_SETFL, fl);
+            if (n <= 0)
+                n = read(fds[0], b, sizeof b - 1);
+            b[n > 0 ? n : 0] = 0;
+            printf("%s\n", b);
+        } else {
+            kill(pid, SIGKILL);
+        }
+        int st;
+        wait_for(pid, &st);
+        show(st);
+        close(fds[0]);
+    }
+    return 0;
+}
+
 static int sc_clonethr(const char *self) {
     signal(SIGALRM, ss_alarm);
     alarm(40);
@@ -3640,6 +3710,8 @@ int main(int argc, char **argv) {
         return sc_jobctl();
     if (!strcmp(s, "seizestop"))
         return sc_seizestop();
+    if (!strcmp(s, "seizewait"))
+        return sc_seizewait();
     if (!strcmp(s, "clonethr"))
         return sc_clonethr(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(s, "groupexit"))

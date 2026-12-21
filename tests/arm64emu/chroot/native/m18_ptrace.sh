@@ -173,6 +173,17 @@ else
     # stop (running or not), and a detach before any SIGCONT leaves it
     # stopped. The emulation attached it only once something continued it.
     pt_case seizestop
+    # A SEIZE of a child blocked in a call the filter lets through -- a ppoll
+    # or an epoll_pwait without a mask, a nanosleep -- leaves it in its call;
+    # the kick ended each with EINTR (strace's start SEIZEs a child in pause()
+    # and kills it, and the child exited 0 first). The tracer reads the call
+    # from /proc/<pid>/task/<tid>/syscall, which arm64emu chroot does not
+    # serve.
+    if [ -z "$ARM64EMU_NATIVE_EMU" ]; then
+        pt_case seizewait
+    else
+        skip "ptrace seizewait: the tracer reads the blocked call from /proc/<pid>/task/<tid>/syscall, which arm64emu chroot does not serve"
+    fi
     # The threads a tracee makes, followed under PTRACE_O_TRACECLONE: the
     # creator's EVENT_CLONE naming the tid, the thread's first stop before
     # its first instruction, an entry for its first syscall stop; and the

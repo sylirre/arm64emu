@@ -339,6 +339,7 @@ static void pt_kick_handler(int sig, cng_siginfo_t *si, void *ucv) {
             cng_pt_arm_tracer();
             break;
         case CNG_PT_KICK_ATTACH:
+            cng_pt_attach_rewind(uc);
             cng_pt_set_frame(cng_pt_uregs(uc), uc);
             cng_pt_service_kick(uc);
             break;

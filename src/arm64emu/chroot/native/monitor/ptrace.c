@@ -130,6 +130,13 @@ struct pt_link {
                 * not re-read after the entry stop) */
     u64 sc_args[6], sc_pc, sc_sp;
     s64 sc_rval;
+    /* The call the tracee sat in, natively, when an attach was asked: the
+     * tracer reads it from /proc before the kick (pt_attach_blocked), and
+     * the tracee's handler of the kick makes it again where the kick cut it
+     * short (cng_pt_attach_rewind). bc_on is written last, released. */
+    u32 bc_on;
+    s32 bc_nr;
+    u64 bc_args[6], bc_sp, bc_pc;
     /* Mailbox: the tracer bumps cmd_seq to submit, the tracee bumps done_seq. */
     u32 cmd_seq, done_seq;
     u32 cmd;
@@ -582,6 +589,79 @@ static void pt_sigsys_kick(s32 tgid, s32 tid) {
  * blocked, as GLib's threads do (the kernel's SIGSTOP stops them all the
  * same). The kick stays pending there, and finds nothing left to do if it is
  * ever let in. */
+/* One "0x..." field of a /proc syscall line, past the spaces before it. */
+static int pt_hexfield(const char **pp, u64 *out) {
+    const char *p = *pp;
+    while (*p == ' ')
+        p++;
+    if (p[0] != '0' || p[1] != 'x')
+        return -1;
+    p += 2;
+    u64 v = 0;
+    int n = 0;
+    for (;; p++, n++) {
+        int d;
+        if (*p >= '0' && *p <= '9')
+            d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f')
+            d = *p - 'a' + 10;
+        else
+            break;
+        v = v << 4 | (u64)d;
+    }
+    if (!n)
+        return -1;
+    *out = v;
+    *pp = p;
+    return 0;
+}
+
+/* The call task `tid` is blocked in, as the kernel shows it
+ * (/proc/<tgid>/task/<tid>/syscall: the number, the six arguments, sp, and
+ * pc past the svc), kept in the link for the tracee -- read before the kick,
+ * while the call is still there to be read. An attach is a stop, not a
+ * delivery: the kernel restarts the call it cuts short, or does not cut it
+ * short at all. The kick is a handler, and the kernel then answers EINTR for
+ * the calls it restarts only when no handler runs -- ERESTARTNOHAND (ppoll,
+ * pselect6 and epoll_pwait without a mask, which the filter lets through,
+ * and so musl's pause), ERESTART_RESTARTBLOCK (the sleeps) -- and for the
+ * calls never restarted, with orig_x0 gone from the frame. strace's start
+ * (test_ptrace_seize) SEIZEs a child in pause() and kills it, and the child
+ * came out of the pause and exited 0 first. Nothing is kept for a task that
+ * is not in a call, nor where /proc will not say (the tracee then answers
+ * EINTR as before). */
+static void pt_attach_blocked(struct pt_link *e, s32 tgid, s32 tid) {
+    __atomic_store_n(&e->bc_on, 0, __ATOMIC_RELAXED);
+    char path[64];
+    cng_snprintf(path, sizeof path, "/proc/%d/task/%d/syscall", (int)tgid,
+                 (int)tid);
+    long fd = sys_openat(CNG_AT_FDCWD, path, CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    char buf[256];
+    long n = sys_read((int)fd, buf, sizeof buf - 1);
+    sys_close((int)fd);
+    if (n <= 0)
+        return;
+    buf[n] = 0;
+    const char *p = buf;
+    if (*p < '0' || *p > '9') /* "running", or -1: in no call */
+        return;
+    s32 nr = 0;
+    while (*p >= '0' && *p <= '9')
+        nr = nr * 10 + (*p++ - '0');
+    u64 v[8];
+    for (int i = 0; i < 8; i++)
+        if (pt_hexfield(&p, &v[i]) < 0)
+            return;
+    e->bc_nr = nr;
+    for (int i = 0; i < 6; i++)
+        e->bc_args[i] = v[i];
+    e->bc_sp = v[6];
+    e->bc_pc = v[7];
+    __atomic_store_n(&e->bc_on, 1, __ATOMIC_RELEASE);
+}
+
 static void pt_kick_attach(s32 tgid, s32 tid) {
     cng_pt_kick(tgid, tid, CNG_PT_KICK_ATTACH);
     if (tid > 0 && pt_sigsys_kickable() && pt_kick_blocked(tgid, tid))
@@ -3169,8 +3249,60 @@ static int pt_trap_displaced(const struct cng_ucontext *uc) {
            pt_filter_stacked(CNG_TRAP_TAG_TRACER);
 }
 
+/* The guest's own call that the attach's kick cut short (pt_attach_blocked),
+ * put back at its svc to be made again, as the kernel's attach would have
+ * left it: only where the frame shows it -- a guest svc, not the host's
+ * (ours, or the libc's under ours), come back EINTR, with the registers the
+ * tracer read, number, arguments and stack -- and where making it again is
+ * what the kernel does. A restartable sleep is made again for what is left
+ * of it, which the kernel wrote to its remaining-time argument, and not at
+ * all without one (it would sleep its whole time again); a timed FUTEX_WAIT
+ * is not made again either, its EINTR a spurious wakeup to its caller, and
+ * FUTEX_WAIT_BITSET's time is absolute. A call an SA_RESTART handler
+ * restarts is at its svc already, with orig_x0. Taken whether it applies or
+ * not: the record is this attach's. */
+int cng_pt_attach_rewind(struct cng_ucontext *uc) {
+    struct pt_link *e = pt_find((s32)sys_gettid());
+    if (!e || !__atomic_exchange_n(&e->bc_on, 0, __ATOMIC_ACQ_REL))
+        return 0;
+    struct cng_uregs *r = cng_pt_uregs(uc);
+    s32 nr = e->bc_nr;
+    if ((s64)r->x[0] != -EINTR || r->pc != e->bc_pc || r->sp != e->bc_sp ||
+        (s32)r->x[8] != nr || (r->pc & 3) || r->pc < 4 ||
+        cng_seccomp_host_pc((unsigned long)r->pc - 4))
+        return 0;
+    for (int i = 1; i < 6; i++)
+        if (r->x[i] != e->bc_args[i])
+            return 0;
+    u32 w;
+    if (cng_user_copyin(&w, (const void *)(unsigned long)(r->pc - 4), 4) < 0 ||
+        w != 0xD4000001u /* svc #0 */)
+        return 0;
+    u64 a[6];
+    for (int i = 0; i < 6; i++)
+        a[i] = e->bc_args[i];
+    long code = cng_pt_restart_code(nr, a);
+    if (code == -516) {
+        if (nr == __NR_nanosleep && a[1])
+            a[0] = a[1];
+        else if (nr == __NR_clock_nanosleep && a[3])
+            a[2] = a[3];
+        else if (!(nr == __NR_futex && ((int)a[1] & 127) == 9))
+            return 0;
+    } else if (code != -514 && code != -EINTR) {
+        return 0;
+    }
+    for (int i = 0; i < 6; i++)
+        r->x[i] = a[i];
+    r->pc -= 4;
+    return 1;
+}
+
 void cng_pt_sigsys_kick(struct cng_ucontext *uc, int direct) {
     struct cng_uregs *r = cng_pt_uregs(uc);
+    /* A native call of the guest's the request cut short: made again. */
+    if (direct && cng_pt_attach_rewind(uc))
+        direct = 0;
     /* The displaced call is made again once the stops are over, from its svc,
      * which is also where the kernel shows a call it is about to make. Only a
      * request delivered straight onto the guest's frame can have displaced
@@ -3520,6 +3652,7 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
                          __ATOMIC_RELAXED);
         s32 par = 0;
         int wake = pt_attach_stopped(e, (s32)pid, tgid, me, &par);
+        pt_attach_blocked(e, tgid, (s32)pid);
         __atomic_store_n(&e->attach_pending, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_tab->any_trace, 1, __ATOMIC_RELEASE);
         g_pt_local = 1;

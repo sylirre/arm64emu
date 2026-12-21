@@ -372,6 +372,10 @@ void cng_pt_kick_taken(struct cng_ucontext *uc, int magic);
  * kernel would have restarted (an attach is a stop, not a delivery), put back
  * to be made again (cng_bounce_unwind), after the exit stop it owes. */
 void cng_pt_kick_unwind(struct cng_ucontext *uc);
+/* ...and, before anything else of an attach's kick, a call of the guest's own
+ * it cut short, made natively, put back at its svc to be made again, from
+ * what the tracer read of it (ptrace.c, pt_attach_blocked): 1 if it was. */
+int cng_pt_attach_rewind(struct cng_ucontext *uc);
 /* A request of the kick's kind carried by SIGSYS, to a thread that held the
  * kick blocked (sigsys.c), on the frame it interrupted: a trap it displaced is
  * made again when it was delivered `direct`ly onto that frame, and the stops
