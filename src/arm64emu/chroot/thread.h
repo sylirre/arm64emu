@@ -127,6 +127,8 @@ typedef struct {
      * interrupted -- no entry stop, no filter, its number and orig_x0
      * (syscall_dispatch). */
     u8  sc_exit_owed, sc_seen, sc_resume;
+    u8  sc_chld_open;         /* this call waited under a mask of its own that
+                               * lets SIGCHLD through (sig_chld_stolen) */
     u64 sc_wait_t0;           /* CLOCK_MONOTONIC ns this attempt began to wait
                                * (syscall_wait_begin); 0 = not a timed wait */
     u64 sc_waited_ns;         /* how long earlier attempts at this same call

@@ -5580,6 +5580,7 @@ static int pwait_mask_enter(CPU *c, u64 gmask) {
     g_tls.saved_sigmask = g_tls.sigmask;
     g_tls.have_saved_sigmask = 1;
     guest_sigmask_set(gmask & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1))));
+    if (!(gmask & (1ULL << (SIGCHLD - 1)))) g_tls.sc_chld_open = 1;
     sig_sync_host_mask(c->m);
     /* The kernel tests for a pending signal before it sleeps. Without this, one
      * that arrived while the caller had it blocked -- already sitting in the
@@ -5616,7 +5617,13 @@ static void pwait_host_mask(sigset_t *ss, u64 gmask) {
 }
 
 static void pwait_mask_leave(CPU *c) {
-    if (sig_pending_deliverable(c->m)) return;   /* a handler is about to run */
+    /* A handler is about to run -- or one the wait let through, caught though
+     * nothing handles it (a SIGCHLD at its default, a clone child about), is
+     * to be dropped: under this mask too, as the kernel drops it as it is
+     * sent. The caller's given back first, it was found blocked: it stayed
+     * pending, and the wait answered EINTR for it. The delivery point gives
+     * the mask back after it (sig_saved_mask_back). */
+    if (sig_pending_unblocked()) return;
     int e = errno;                               /* callers still owe host_err() */
     guest_sigmask_set(g_tls.saved_sigmask);
     g_tls.have_saved_sigmask = 0;

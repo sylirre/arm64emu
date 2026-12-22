@@ -805,6 +805,7 @@ int sig_on_trampoline(CPU *c, u64 pc);
 /* Would sig_deliver_pending act on this thread's queue right now?
  * (rt_sigsuspend's sleep gate; see signal.c.) */
 int sig_pending_deliverable(struct Machine *m);
+int sig_pending_unblocked(void);   /* ...or dropped, there and then */
 /* rt_sigtimedwait: consume one pending signal from `set` off this thread's
  * capture ring without invoking its handler; fills the guest siginfo at
  * info_va when non-zero. timeout_ns < 0 = forever. Returns the signal number
@@ -884,6 +885,11 @@ void sig_chld_settle(void);   /* let a SIGCHLD the watcher took reach this threa
  * signal, or gone. 1 when the watcher runs, and a look the caller made before
  * may have missed one (signal.c). */
 int  sig_chld_sync(void);
+/* A call that began when the watcher had taken `takes` of the host's SIGCHLDs
+ * (sig_chld_takes) came back EINTR, no handler of ours having run: resumed
+ * unseen if the watcher took the one that woke it (signal.c). */
+u32  sig_chld_takes(void);
+void sig_chld_stolen(u32 takes);
 /* How many host SIGCHLDs have been judged to be no SIGCHLD of the guest's. */
 u32  sig_chld_none(void);
 /* The host mask of a thread the emulator runs of its own (the tracer

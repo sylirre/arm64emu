@@ -680,7 +680,16 @@ loop then declined to run the handler, leaving the guest with a bare `EINTR`
 and no signal. The enter path also
 tests for an already-deliverable signal before sleeping, as the kernel does —
 without it the queued-before-the-wait case, the one the idiom exists for, was
-not noticed until some later signal happened to wake the wait.
+not noticed until some later signal happened to wake the wait. A wait that ends
+with something queued that the temporary mask lets through leaves the caller's
+mask to the delivery point even where nothing handles it (`pwait_mask_leave`):
+a `SIGCHLD` at its default, caught because a clone child is about, is dropped
+under the mask it came under. Looked at after the caller's was back, it was
+blocked, stayed pending, and the wait answered `EINTR` for it
+(`tests/arm64emu/chroot/fixtures/chldwake.c`). One case differs from the
+kernel's: a signal ignored by default and pending already as an `epoll_pwait`
+lets it through ends that wait with `EINTR` there, and here is dropped and the
+wait goes on.
 
 The mask comes with its *size*, and `set_user_sigmask` refuses any but the
 kernel's own (8 bytes) with `EINVAL`, exactly as `rt_sigprocmask` and its
@@ -1718,6 +1727,19 @@ but those `signal(7)` lists as failing with `EINTR` whatever the disposition
 `sc_restart_nohandler`). The emulator used to hand the guest the `EINTR`: a
 `read` or an `epoll_wait` failed because a child died, in a process whose
 children's deaths the kernel would never have told it of.
+
+And one more is the emulator's own with no handler of its having run at all. The
+host wakes a thread that has `SIGCHLD` unblocked for one, but gives it to
+whoever asks first, and the watcher, going back to its `rt_sigtimedwait` at that
+moment — a fork had parked it, or a thread had called it out — may be that one.
+The host then restarts by itself most calls it finds nothing to deliver for, but
+not the ones that answer a plain `EINTR`: an `epoll_wait` failed with no signal
+to show for it, or ahead of the handler the watcher's hand-back was still to
+run, some two times in a hundred on a loaded machine where a child died as its
+parent forked another. A call that comes back `EINTR` with no handler of ours
+having said why is resumed the same way when the watcher took a `SIGCHLD` while
+it ran and the thread had it unblocked (`sig_chld_stolen`).
+`tests/arm64emu/chroot/fixtures/chldwake.c`.
 
 That was mostly theory until pidfds: Go's probe for them is exactly a clone
 child — a `CLONE_PIDFD` vfork child with exit signal 0, waited for through its

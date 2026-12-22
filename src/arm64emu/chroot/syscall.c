@@ -788,6 +788,8 @@ void syscall_dispatch(CPU *c) {
     /* Only an interruption that lands from here on interrupted *this* call; one
      * already flagged was serviced, or is about to be, at a boundary. */
     g_sig_selfintr = 0;
+    g_tls.sc_chld_open = 0;
+    u32 takes = sig_chld_takes();
     g_tls.sc_wait_t0 = 0;
     /* A call reached by rewinding keeps the wait it has already served; any
      * other dispatch is a fresh call, including the next turn of a guest loop
@@ -892,6 +894,7 @@ void syscall_dispatch(CPU *c) {
      * it by (sc_restart_code). Not a call filtered out, which never ran, nor
      * one whose number is -1 by now (rt_sigreturn forgets its own). */
     int intr = (s64)ret == -EINTR && !scskip && fn && g_ptrace_scno != -1;
+    if (UNLIKELY(intr && !g_sig_selfintr)) sig_chld_stolen(takes);
     s64 rcode = intr ? sc_restart_code(c, nr, a0) : 0;
 
     /* ptrace syscall-exit stop (sc_exit_stop): publish the result in x0 so

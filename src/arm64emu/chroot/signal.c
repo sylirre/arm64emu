@@ -3454,6 +3454,7 @@ static u32 cw_hold;  /* 1 while it holds a SIGCHLD it took -- from the take (or
 static u32 cw_turn;  /* odd while it asks the host for one: it may have taken a
                       * SIGCHLD and not have said so yet (cw_hold); a futex */
 static u32 cw_poked; /* its own pending set may hold a call-out (cw_poke) */
+static u32 cw_takes; /* how many it has taken from the host (sig_chld_stolen) */
 
 /* A SIGCHLD reached the guest: the one the watcher handed back, or one that
  * took its place and could not be told of it (cw_overtake). Either way the
@@ -3619,6 +3620,26 @@ int sig_chld_sync(void) {
     return 1;
 }
 
+/* A call came back EINTR and no handler of ours has said why. The host wakes
+ * a thread that has SIGCHLD unblocked for one, but whoever asks first has it:
+ * the watcher, back in its rt_sigtimedwait at that moment (a fork had parked
+ * it, or a thread called it out), takes it before the thread woken is there.
+ * The host restarts most calls then by itself, having found nothing to
+ * deliver, but not an epoll_wait, nor any other that answers a plain EINTR:
+ * the guest had one with no signal, or ahead of the handler the watcher's
+ * hand-back was yet to run. With no watcher no kernel ends the call so, and
+ * the interruption is ours to undo (syscall_restart_internal): a hand-back
+ * that is the guest's finds the call again. `takes` is what sig_chld_takes
+ * said as the call began; what the watcher has taken since and not said is
+ * waited for. A thread that had SIGCHLD blocked all along was not woken for
+ * it, and its EINTR stands: a stop of the host's makes one, too. */
+u32 sig_chld_takes(void) { return __atomic_load_n(&cw_takes, __ATOMIC_RELAXED); }
+void sig_chld_stolen(u32 takes) {
+    if (!g_tls.sc_chld_open && (g_tls.sigmask & (1ULL << (SIGCHLD - 1)))) return;
+    if (__atomic_load_n(&cw_takes, __ATOMIC_SEQ_CST) == takes) sig_chld_sync();
+    if (__atomic_load_n(&cw_takes, __ATOMIC_SEQ_CST) != takes) g_sig_selfintr = 1;
+}
+
 /* A tracee leaves a stop: a SIGCHLD that came while it was parked is the
  * process's since then, and the kernel has it taken before the tracee runs
  * on. One the watcher took is on its way back to the process instead, so it
@@ -3719,7 +3740,10 @@ static int cw_fetch(siginfo_t *si, s64 ns) {
     __atomic_add_fetch(&cw_turn, 1, __ATOMIC_SEQ_CST);
     int got = host_sigtimedwait(1ULL << (SIGCHLD - 1), si, ns) == SIGCHLD &&
               !(si->si_code == SI_TKILL && si->si_pid == getpid());
-    if (got) __atomic_store_n(&cw_hold, 1, __ATOMIC_SEQ_CST);
+    if (got) {
+        __atomic_store_n(&cw_hold, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&cw_takes, 1, __ATOMIC_SEQ_CST);
+    }
     __atomic_add_fetch(&cw_turn, 1, __ATOMIC_SEQ_CST);
     syscall(SYS_futex, &cw_turn, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     return got;
@@ -5145,6 +5169,15 @@ bad: {
 void sig_badframe_deliver(CPU *c) {
     g_tls.badframe = 0;
     sig_deliver_fault(c, SIGSEGV, g_tls.badframe_code, g_tls.badframe_addr);
+}
+
+/* Is there anything queued that this thread's mask lets through -- ignored
+ * or not? The delivery point has it to take, or to drop, under this mask. */
+int sig_pending_unblocked(void) {
+    sigq_sync();
+    for (int sig = 1; sig <= 64; sig++)
+        if (sigq_pend(sig) && !(g_tls.sigmask & (1ULL << (sig - 1)))) return 1;
+    return 0;
 }
 
 /* Does this thread's capture queue hold a signal that sig_deliver_pending

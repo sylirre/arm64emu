@@ -4249,6 +4249,12 @@ check_fixture sfdready $'poll: a dead child missed 0, a clone child\'s death tol
 # the ordinary ones lost behind it or told again (sys_proc.c, "clone children";
 # signal.c, chld_judged). Self-checking: as above.
 check_fixture clonebirth $'killed at birth: clone child wrong 0, ordinary child wrong 0\nno child left: ECHILD, __WALL ECHILD, __WCLONE ECHILD\na clone child alone: ECHILD, __WALL none ready, __WCLONE none ready\nkilled together at birth, SIGCHLD blocked: lost 0, extra 0\nkilled together at birth, SIGCHLD default: lost 0, extra 0\nkilled together at birth, SIGCHLD handled: lost 0, extra 0\nkilled together, SIGCHLD blocked: lost 0, extra 0\nkilled together, SIGCHLD default: lost 0, extra 0\nkilled together, SIGCHLD handled: lost 0, extra 0\nan ordinary child beside it, SIGCHLD blocked, told first: lost 0, wrong 0, extra 0\nan ordinary child beside it, SIGCHLD handled, told first: lost 0, wrong 0, extra 0\nan ordinary child beside it, SIGCHLD blocked, waited for first: lost 0, wrong 0, extra 0\nan ordinary child beside it, SIGCHLD handled, waited for first: lost 0, wrong 0, extra 0\ndead ordinary children, SIGCHLD taken: told in 12 of 12, again 0\ndead ordinary children, SIGCHLD discarded: told later 0\ndead ordinary children, SIGCHLD taken before any clone child: told in 12 of 12, again 0\nborn together: wrong 0\ndone'
+# A child's SIGCHLD that is not to end a wait does not, a clone child about:
+# one taken by the watcher after it had woken the guest's thread (signal.c,
+# sig_chld_stolen; seen on a loaded machine only), and one at its default let
+# through by the wait's own mask (sys_file.c, pwait_mask_leave).
+# Self-checking: as above.
+check_fixture chldwake $'default: EINTR for nothing 0\nignored: EINTR for nothing 0\nhandled: EINTR for nothing 0\nhandled, by the wait\'s mask: EINTR for nothing 0\nppoll, child dead meanwhile: timeout, SIGCHLD pending 0\npselect, child dead meanwhile: timeout, SIGCHLD pending 0\nepoll_pwait, child dead meanwhile: timeout, SIGCHLD pending 0\nppoll, child dead before: timeout, SIGCHLD pending 0\npselect, child dead before: timeout, SIGCHLD pending 0\ndone'
 # A signal sent to a child as soon as it has a pid, or into an execve, is not
 # lost (signal.c, sig_fork_child and sigq_exec). Self-checking: the block is
 # the kernel's.
