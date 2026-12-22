@@ -9,11 +9,24 @@
  * it runs on: here, before the execve it makes next. Every round, once.
  *
  * The emulator's notice came after the parent had been resumed, was dropped
- * by the execve it met, and where it came in time went without its stop. */
+ * by the execve it met, and where it came in time went without its stop.
+ *
+ * Twice over: the parent with SIGCHLD deliverable in its fork's event stop,
+ * and with it blocked there and unblocked right after, as a libc's fork that
+ * blocks every signal around the clone leaves it (glibc's, since 2.41) --
+ * where the emulator's own thread, its SIGCHLD watcher, takes the host's
+ * signal in the parent's place, and handed the notice back behind the release
+ * of the death, still pending: the host dropped it, whoever took the release
+ * found nothing to tell in it, and the notice came 10 ms later. So neither is
+ * left to the libc: the clones are raw. And a third time with the death by a
+ * SIGKILL, which no code of the child's reports: collected all the same, and
+ * told in the same order. */
+#define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,16 +37,18 @@ static pid_t wait_st(pid_t pid, int *st) {
     return waitpid(pid, st, __WALL);
 }
 
-int main(int argc, char **argv) {
-    setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc > 1 && !strcmp(argv[1], "image")) _exit(7);
+static int rounds(char **argv, const char *what, int blocked, int killed) {
     int before = 0, after = 0, bad = 0;
     for (int k = 0; k < ROUNDS; k++) {
         pid_t p = fork();
         if (p == 0) {
             ptrace(PTRACE_TRACEME, 0, 0, 0);
             raise(SIGSTOP);
-            if (fork() == 0) _exit(0);
+            sigset_t all, old;
+            sigfillset(&all);
+            if (blocked) sigprocmask(SIG_BLOCK, &all, &old);
+            if (syscall(SYS_clone, (long)SIGCHLD, 0L, 0L, 0L, 0L) == 0) _exit(0);
+            if (blocked) sigprocmask(SIG_SETMASK, &old, NULL);
             execl(argv[0], argv[0], "image", (char *)0);
             _exit(2);
         }
@@ -46,8 +61,10 @@ int main(int argc, char **argv) {
         if (st >> 8 != (SIGTRAP | PTRACE_EVENT_FORK << 8)) bad++;
         ptrace(PTRACE_GETEVENTMSG, p, 0, &g);
         wait_st((pid_t)g, &st);                    /* its first stop */
-        ptrace(PTRACE_CONT, (pid_t)g, 0, 0);
-        if (wait_st((pid_t)g, &st) != (pid_t)g || !WIFEXITED(st)) bad++;
+        if (killed) kill((pid_t)g, SIGKILL);
+        else ptrace(PTRACE_CONT, (pid_t)g, 0, 0);
+        if (wait_st((pid_t)g, &st) != (pid_t)g ||
+            (killed ? !WIFSIGNALED(st) : !WIFEXITED(st))) bad++;
         ptrace(PTRACE_CONT, p, 0, 0);
         while (wait_st(p, &st) == p && WIFSTOPPED(st)) {
             if (st >> 8 == (SIGTRAP | PTRACE_EVENT_EXEC << 8)) execd = 1;
@@ -58,11 +75,19 @@ int main(int argc, char **argv) {
         }
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 7) bad++;
     }
-    if (before != ROUNDS || after || bad) {
-        printf("FAIL: of %d SIGCHLDs %d came before the execve, %d after it; %d other\n",
-               ROUNDS, before, after, bad);
-        return 1;
-    }
+    if (before == ROUNDS && !after && !bad) return 0;
+    printf("FAIL: %s: of %d SIGCHLDs %d came before the execve, %d after it; %d other\n",
+           what, ROUNDS, before, after, bad);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "image")) _exit(7);
+    int r = rounds(argv, "deliverable", 0, 0);
+    r |= rounds(argv, "blocked over the fork", 1, 0);
+    r |= rounds(argv, "blocked, the child killed", 1, 1);
+    if (r) return 1;
     printf("OK\n");
     return 0;
 }

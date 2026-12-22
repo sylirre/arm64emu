@@ -865,6 +865,10 @@ u64  sig_cld_times_tv(const struct timeval *ut, const struct timeval *st);
  * guest's -- before the child is forked. */
 void sig_chld_watch(void);
 void sig_chld_settle(void);   /* let a SIGCHLD the watcher took reach this thread */
+/* Have what the watcher has taken of the host's SIGCHLDs back where the kernel
+ * keeps a pending signal, for a caller that found none: 1 when the watcher
+ * runs, and the caller is to look again (signal.c). */
+int  sig_chld_sync(void);
 /* The host mask of a thread the emulator runs of its own (the tracer
  * watchdog, the SIGCHLD watcher): every signal but the host libc's own, 32 up
  * to its SIGRTMIN -- glibc's set*id broadcast (SIGSETXID) and musl's

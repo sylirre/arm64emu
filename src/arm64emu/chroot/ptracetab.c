@@ -2357,14 +2357,19 @@ static void pt_release_held(PtLink *e) {
  * for: the process's own teardown, then the parent's word that it has the
  * notice (JCA_DEATH_TOLD) -- what the watcher still holds then, the parent's
  * stop waits for as it ends (sig_chld_settle). A parent that cannot say so --
- * stopped by the host, dying -- costs the tracer no more than the bound. */
-static int pt_task_zombie(s32 t);
+ * stopped by the host, dying -- costs the tracer no more than the bound. Nor
+ * does a zombie the host does not show (an old hidepid /proc: unreadable is
+ * dead enough here, a release too early being made good by the host's own
+ * notice). However the death came: a SIGKILL's, which no exit of the
+ * tracee's published (ptrace_reap_dead), used to be released without the
+ * wait. */
+static int pt_task_dead(s32 t);
 static void pt_release_collected(PtLink *e) {
     s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
     s32 rp = __atomic_load_n(&e->rparent, __ATOMIC_ACQUIRE);
     int held = t > 0 && t == e->tgid && rp > 0 && rp != __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE);
     if (held)
-        for (int i = 0; i < 2000 && kill((pid_t)t, 0) == 0 && !pt_task_zombie(t); i++)
+        for (int i = 0; i < 2000 && kill((pid_t)t, 0) == 0 && !pt_task_dead(t); i++)
             usleep(100);
     pt_release_held(e);
     if (held)
@@ -3046,7 +3051,7 @@ int ptrace_reap_dead(PtWaitSel sel, int keep, int *status, s32 *outpid, PtRusage
          * died with the task). */
         if (ru) *ru = e->ru;
         if (!keep) {
-            pt_release_held(e);
+            pt_release_collected(e);   /* the real parent's turn, as above */
             pt_free(e);
         }
         return 1;

@@ -50,6 +50,8 @@ typedef struct {
     u64 sigmask;              /* written by guest_sigmask_set alone */
     u64 *sigmask_pub;         /* where other processes read it, for this
                                * thread's /proc status (proctab.c), or NULL */
+    u8 chld_blocked;          /* the last mask given to the host blocked
+                               * SIGCHLD (sig_sync_host_mask) */
     u64 saved_sigmask;        /* rt_sigsuspend: mask to record in the frame */
     int have_saved_sigmask;
     /* Copies of the Machine's call-out counters (machine.h). stop_gen is

@@ -308,6 +308,12 @@ static void help(void) {
                         "condition under which a dead tracer's notice and the "
                         "release of the child it traced must keep the "
                         "kernel's order."},
+        {"ARM64EMU_SIGCHLD_WATCH_DELAY=MS", "Hold the emulator's SIGCHLD watcher "
+                        "MS milliseconds as it starts on each SIGCHLD it took, "
+                        "so the next one is sent meanwhile and the host drops "
+                        "what the watcher hands back behind it -- the "
+                        "condition under which whoever takes that next one "
+                        "must tell the guest of the watcher's."},
         {"ARM64EMU_FORK_DELAY=MS", "Keep a guest fork's sibling threads held "
                         "MS milliseconds before the host fork is made (a "
                         "fork holds every other thread of its process where "

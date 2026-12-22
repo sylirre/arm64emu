@@ -4229,6 +4229,13 @@ check_fixture sigchldflags $'nocldwait handler: notices=1 code=1 wait=ECHILD\nno
 # still take it for a clone child. Self-checking: qemu-user gives a clone
 # child SIGCHLD; the block is the kernel's.
 check_fixture clonenotice $'blocked, sigtimedwait: SIGUSR2 code=1 from the child=1 status=3\n  then: pending SIGCHLD=0 SIGUSR2=0\nblocked, handler: runs=1 code=1 from the child=1 status=4\nordinary first: handler runs=1 from the clone child=1 status=5\n  then: pending SIGCHLD=1 SIGUSR2=0\n  SIGCHLD: taken from the ordinary child=1 status=1\nclone child first: pending SIGCHLD=1 SIGUSR2=1\n  SIGCHLD: taken from the ordinary child=1 status=2\n  SIGUSR2: taken from the clone child=1 status=6\nexit-0 child: pending SIGCHLD=0 SIGUSR2=0\n  SIGCHLD: nothing\nsigtimedwait for SIGCHLD: nothing\n  then: pending SIGCHLD=0 SIGUSR2=1\nsignalfd for SIGUSR2: read code=1 pid=0 status=0 band is the pid=1 fd=9\nsignalfd for SIGCHLD: nothing\nreaped first: reaped status=10\n  SIGUSR2: taken from the child=1 status=10\n  then: pending SIGCHLD=0 SIGUSR2=0\nafter exec: SIGCHLD=1 code=2 from the child=1, SIGUSR2=0\nafter exec, plain wait: ECHILD\nafter exec, __WCLONE wait: found, killed by 15\nafter exec, SIGCHLD ignored: usr2=0, __WCLONE wait: ECHILD\ndone'
+# ...and an ordinary child's SIGCHLD the watcher hands back while another host
+# SIGCHLD is pending -- the clone child's death, one somebody sent -- which the
+# host drops behind that one: whoever takes the other must find it, at once and
+# once (signal.c, cw_resend, sig_chld_sync). Self-checking, as above; the tier
+# holds the watcher long enough for the other to be sent meanwhile, every time.
+check_fixture chldbehind $'handler, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nhandler, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nsigtimedwait, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nsigtimedwait, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nsignalfd, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nsignalfd, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nhandler, behind it nothing: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0' \
+    "ARM64EMU_SIGCHLD_WATCH_DELAY=40" "slow-watcher tier"
 # A signal sent to a child as soon as it has a pid, or into an execve, is not
 # lost (signal.c, sig_fork_child and sigq_exec). Self-checking: the block is
 # the kernel's.
@@ -5030,12 +5037,17 @@ for pt in tests/arm64emu/chroot/ptrace/*.c; do
     fi
     # waitsel's pidfd waits once more as a host without waitid's P_PIDFD
     # (the old-pidfd tier: see the C rows of that name).
-    ptenvs=("")
-    [ "$pt" = tests/arm64emu/chroot/ptrace/waitsel.c ] &&
-        ptenvs+=("ARM64EMU_PIDFD_FORCE_OLD=1")
+    # chldorder's once more with the SIGCHLD watcher held as it starts on each
+    # notice (the slow-watcher tier): a release then waits behind it every time,
+    # as it does on a loaded host now and then.
+    ptenvs=("") pttier=
+    case "$pt" in
+    */waitsel.c)   ptenvs+=("ARM64EMU_PIDFD_FORCE_OLD=1"); pttier="old-pidfd tier" ;;
+    */chldorder.c) ptenvs+=("ARM64EMU_SIGCHLD_WATCH_DELAY=5"); pttier="slow-watcher tier" ;;
+    esac
     for ptenv in "${ptenvs[@]}"; do
     for eng in "" "--jit"; do
-        lbl="ptrace: $(basename "$pt" .c)${eng:+ (jit)}${ptenv:+ (old-pidfd tier)}"
+        lbl="ptrace: $(basename "$pt" .c)${eng:+ (jit)}${ptenv:+ ($pttier)}"
         [ -n "$ptenv" ] && [ -n "$eng" ] && continue   # the interpreter's alone
         # By its absolute path, which is what names this run's processes
         # and no other checkout's.

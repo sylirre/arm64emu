@@ -507,13 +507,21 @@ static int sigfd_record(GSignalfdSiginfo *r) {
  * child's death, say, which is that child's own signal or nothing -- is taken
  * out of what the read returns. A read left with none goes on: the kernel's
  * would have found nothing pending, and blocked, or answered EAGAIN on an
- * O_NONBLOCK descriptor, which the read again does. */
+ * O_NONBLOCK descriptor, which the read again does. One that finds nothing
+ * looks again, once, where the SIGCHLD watcher had one in hand
+ * (sig_chld_sync). */
 s64 sigfd_fill(CPU *c, int fd, u8 *out, size_t len) {
     (void)c;
     const size_t rec = sizeof(GSignalfdSiginfo);
+    int synced = 0;
     for (;;) {
         ssize_t n = read(fd, out, len);
-        if (n < 0) return -errno;
+        if (n < 0) {
+            int e = errno;
+            if (e != EAGAIN || synced || !sig_chld_sync()) return -e;
+            synced = 1;
+            continue;
+        }
         size_t keep = 0, off = 0;
         for (; off + rec <= (size_t)n; off += rec) {
             GSignalfdSiginfo *r = (GSignalfdSiginfo *)(out + off);

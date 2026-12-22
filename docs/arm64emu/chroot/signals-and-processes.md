@@ -1620,7 +1620,21 @@ coalescing has it go. A host `SIGCHLD` that a guest thread takes while the
 watcher still holds one — handed back and not yet taken, or still being asked
 about (`cw_hold`) — came after it, and coalesces into it: the guest is told of
 the watcher's, whose siginfo a kernel that never let it go would have kept
-(`cw_overtake`), and the hand-back finds its slot taken when it arrives. A wait that reaps a clone child before anything took its
+(`cw_overtake`), and the hand-back finds its slot taken when it arrives. Where
+the one taken is none of the guest's, or is a clone child's own signal, the
+hand-back may have been dropped behind it, and whoever took it sends it again,
+under the same token, before going on (`cw_resend`; the slot is claimed once,
+so one that was not dropped is no second notice). And a thread that unblocks
+`SIGCHLD` has a pending one before it goes on, as the kernel delivers it before
+the unblocking call returns, and finds it in a `sigpending`, a `sigtimedwait`
+or a `signalfd` read that does not wait: what the watcher has in hand is waited
+for (`sig_chld_sync`). A flag it sets once it has one (`cw_hold`) is not enough
+for that -- the host gives it the signal inside its `rt_sigtimedwait`, and a
+loaded host is likeliest to preempt it on the way out -- so while it is in
+there (`cw_turn`) it is called out and its answer waited for.
+`tests/arm64emu/chroot/fixtures/chldbehind.c` asks for each, a second time with
+the watcher held 40 ms at every notice (`ARM64EMU_SIGCHLD_WATCH_DELAY`, the
+`slow-watcher tier` row). A wait that reaps a clone child before anything took its
 notice sends it as it reaps (`clonekid_reaped`): the kernel's went at the
 death, before any wait could see it. Each notice goes once (`clonekid_tell`).
 The capture hands a clone child's signal that its own thread blocks to the
@@ -2487,11 +2501,18 @@ returned before `strace` had heard of its child's exit. So
   wait returns, as the kernel's is (`wait_task_zombie` notifies the parent
   before it hands the status over): the collection waits for the process to be
   a zombie and for the parent to have taken the notice
-  (`pt_release_collected`, with a bound), and a tracee leaving a stop for one
-  its watcher is still handing back (`sig_chld_settle`). A parent the tracer
+  (`pt_release_collected`, with a bound), however the child died -- a
+  `SIGKILL`'s death, which no exit of the child's publishes, included
+  (`ptrace_reap_dead`) -- and a tracee leaving a stop for one
+  its watcher is still handing back (`sig_chld_settle`), or, where it blocks
+  `SIGCHLD` there, as it unblocks it (`sig_chld_sync`). A parent the tracer
   holds in a stop so takes its `SIGCHLD` first when it is resumed; it used to
-  be past the next `execve` by then, which lost the notice
-  (`tests/arm64emu/chroot/ptrace/chldorder.c`). While the
+  be past the next `execve` by then
+  (`tests/arm64emu/chroot/ptrace/chldorder.c`). Blocking it is the usual case:
+  glibc's `fork` blocks every signal around its clone since 2.41, so a shell
+  is stopped at its fork event with `SIGCHLD` blocked, and it is the watcher
+  that takes the host's notice -- while the release, sent meanwhile, waits
+  pending and has the hand-back dropped behind it (`cw_resend`). While the
   collection waits, the death is still on the link, and is that wait's alone
   (`pt_claim_death`): another thread of the tracer's in a wait of its own was
   given the same death again (`tests/arm64emu/chroot/ptrace/deathonce.c`). The death of a tracer that is the
