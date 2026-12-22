@@ -2294,6 +2294,13 @@ notice:
     return cw_overtake(p) ? 2 : 1;
 }
 
+/* How many host SIGCHLDs were taken that were no SIGCHLD of the guest's:
+ * while one is pending the host's signalfds are readable for it, so a wait
+ * that said so, with one of these counted since it began, may have said it of
+ * nothing (sys_sig.c, "a signalfd in a wait"). */
+static u32 chld_none;
+u32 sig_chld_none(void) { return __atomic_load_n(&chld_none, __ATOMIC_SEQ_CST); }
+
 /* A SIGCHLD was taken that is none of the guest's: the children whose own
  * went behind it, one for all of them, as the kernel would have it
  * pending. 2 with `p` that one, or the one the watcher took before it
@@ -2349,7 +2356,10 @@ static int chld_judged(PendSig *p, int k) {
             rq_put_quick(&q);
         }
     }
-    if (!k || p->signo != SIGCHLD) cw_resend();
+    if (!k || p->signo != SIGCHLD) {
+        __atomic_add_fetch(&chld_none, 1, __ATOMIC_SEQ_CST);
+        cw_resend();
+    }
     errno = e;
     return k;
 }

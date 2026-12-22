@@ -857,6 +857,23 @@ int sigfd_tracked(struct Machine *m, int fd);
 s64 sigfd_fill(CPU *c, int fd, u8 *out, size_t len);
 void sigfd_unmark_fd(struct Machine *m, int fd);
 int  sigfd_track_dup(struct Machine *m, int oldfd, int newfd);   /* 0 or -ENOMEM */
+/* A signalfd in a wait -- ppoll, pselect6, epoll_pwait (sys_sig.c). begin,
+ * before the host's wait, given whether a signalfd may answer it (sigfd_polled,
+ * per descriptor; Machine.sfd_epolled for an epoll set); stands, after it and
+ * after every look that follows, with what the host said: 0 to look again
+ * without waiting. sigfd_wait_on: what a wait returns that nothing has
+ * answered after all. */
+typedef struct {
+    u8 may;          /* a signalfd may answer, for a thread that blocks SIGCHLD */
+    u8 waited;       /* the last look may have slept */
+    u32 none;        /* sig_chld_none() from before the last look */
+} SigfdWait;
+int  sigfd_polled(struct Machine *m, int fd);
+void sigfd_wait_begin(SigfdWait *w, int may, int nowait);
+int  sigfd_wait_stands(SigfdWait *w, int r);
+int  sigfd_wait_on(void);
+struct epoll_event;
+int  sigfd_epoll_true(int epfd, struct epoll_event *evs, int r);
 
 /* sys_seccomp.c: guest seccomp-BPF. seccomp_gate runs the installed filters
  * for one guest syscall; it returns 1 when the call must not run (with *ret as

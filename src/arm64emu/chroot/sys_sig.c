@@ -5,9 +5,13 @@
  * so process-fatal semantics (pipelines, Ctrl-C on the group) behave; guest
  * handler invocation arrives with the sigframe machinery in M5. */
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -507,21 +511,15 @@ static int sigfd_record(GSignalfdSiginfo *r) {
  * child's death, say, which is that child's own signal or nothing -- is taken
  * out of what the read returns. A read left with none goes on: the kernel's
  * would have found nothing pending, and blocked, or answered EAGAIN on an
- * O_NONBLOCK descriptor, which the read again does. One that finds nothing
- * looks again, once, where the SIGCHLD watcher had one in hand
- * (sig_chld_sync). */
+ * O_NONBLOCK descriptor, which the read again does. What was sent before the
+ * read is there for it, in the kernel's order (sig_chld_sync). */
 s64 sigfd_fill(CPU *c, int fd, u8 *out, size_t len) {
     (void)c;
     const size_t rec = sizeof(GSignalfdSiginfo);
-    int synced = 0;
+    if (g_tls.sigmask & (1ULL << (SIGCHLD - 1))) sig_chld_sync();
     for (;;) {
         ssize_t n = read(fd, out, len);
-        if (n < 0) {
-            int e = errno;
-            if (e != EAGAIN || synced || !sig_chld_sync()) return -e;
-            synced = 1;
-            continue;
-        }
+        if (n < 0) return -errno;
         size_t keep = 0, off = 0;
         for (; off + rec <= (size_t)n; off += rec) {
             GSignalfdSiginfo *r = (GSignalfdSiginfo *)(out + off);
@@ -531,6 +529,157 @@ s64 sigfd_fill(CPU *c, int fd, u8 *out, size_t len) {
         }
         if (keep || off == 0) return (s64)(keep + ((size_t)n - off));
     }
+}
+
+/* ---- a signalfd in a wait ------------------------------------------------
+ *
+ * poll, select and epoll ask the host's own signalfd, which is readable while
+ * a signal of its mask is pending for the host -- and that is not always while
+ * it is for the guest. In a process with a child the host's SIGCHLD misreports
+ * (signal.c, "the SIGCHLD watcher"), the host's pending set is ahead of the
+ * guest's, or behind it:
+ *
+ *   - a SIGCHLD of the guest's that the watcher has in hand, or a clone
+ *     child's own signal still to be sent for the SIGCHLD that stands for it,
+ *     is in no set. A child dead and waited for with WNOWAIT, a poll that did
+ *     not sleep then found its SIGCHLD missing every other time;
+ *   - a SIGCHLD that is none of the guest's -- a clone child's death, that of
+ *     a child its tracer has yet to collect -- is in the host's until the
+ *     watcher takes it, and it wakes whoever sleeps on the signalfd at the
+ *     same moment. The wait said "readable" four times in five, and the read
+ *     that followed, on a descriptor without O_NONBLOCK, never returned.
+ *
+ * So a wait a signalfd may answer has every SIGCHLD sent before it judged
+ * first (sig_chld_sync), and what it was told is held to have been so only if
+ * no SIGCHLD was found to be none of the guest's (sig_chld_none) from before
+ * the host's look until every one sent by then had been judged: any that was
+ * pending at the look is counted by the end of that. Otherwise the look is
+ * made again, without waiting, by the same rule. A wait that slept until its
+ * timeout is looked at again too, for what came in its last moment. And one
+ * that nothing answers after all goes on: it returns as if a signal of the
+ * emulator's own had cut it short, which the dispatcher resumes unseen with
+ * what is left of its time (syscall_restart_internal).
+ *
+ * poll and select look again at every descriptor they were given, whose state
+ * they would report just the same a moment later. An epoll set cannot be asked
+ * twice -- an edge or a one-shot is reported once -- so what it reported is
+ * looked at instead, event by event (sigfd_epoll_true). */
+
+/* May `fd` be a signalfd's readiness: one of ours by its number (a number
+ * reused behind our back costs a look, no more), or, once a signalfd is in an
+ * epoll set, any descriptor, which may be that set or one around it. */
+int sigfd_polled(struct Machine *m, int fd) {
+    if (__atomic_load_n(&m->sfd_epolled, __ATOMIC_RELAXED)) return 1;
+    if (!m->sfd_fds_count || fd < 0) return 0;   /* unlocked fast path */
+    int r = 0;
+    EMU_LOCK(&sfd_lock, EMU_LK_SFD);
+    for (int i = 0; i < m->sfd_fds_count && !r; i++) r = m->sfd_fds[i].fd == fd;
+    EMU_UNLOCK(&sfd_lock, EMU_LK_SFD);
+    return r;
+}
+
+/* A thread with SIGCHLD unblocked takes the host's itself, on its way out of
+ * the wait at the latest. The mask is the wait's own (pwait_mask_enter). */
+void sigfd_wait_begin(SigfdWait *w, int may, int nowait) {
+    w->may = may && (g_tls.sigmask & (1ULL << (SIGCHLD - 1)));
+    w->waited = !nowait;
+    if (w->may) sig_chld_sync();
+    w->none = sig_chld_none();
+}
+
+int sigfd_wait_stands(SigfdWait *w, int r) {
+    if (!w->may || r < 0 || (r == 0 && !w->waited)) return 1;
+    int e = errno;
+    int on = sig_chld_sync();
+    errno = e;
+    u32 none = sig_chld_none();
+    if (none == w->none && (r > 0 || !on)) return 1;
+    w->none = none;
+    w->waited = 0;
+    return 0;
+}
+
+int sigfd_wait_on(void) {
+    g_sig_selfintr = 1;
+    errno = EINTR;
+    return -1;
+}
+
+/* Is `fd`, as an epoll set names it, a signalfd or another epoll set? */
+static int sigfd_epoll_kind(int fd) {
+    char path[40], to[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, to, sizeof to - 1);
+    if (n <= 0) return 0;
+    to[n] = 0;
+    return !strcmp(to, "anon_inode:[signalfd]") || !strcmp(to, "anon_inode:[eventpoll]");
+}
+
+/* The events an epoll set reported, some of them maybe of a signalfd that was
+ * readable for no signal of the guest's: those are taken out. How many are
+ * left. An event names no descriptor, only what the guest attached to it, so
+ * the set is asked what it holds (its fdinfo): a signalfd, or a set that may
+ * hold one, that is not ready now -- by the rule above -- is not what an event
+ * of its data came from, unless another descriptor with the same data is
+ * ready and accounts for it. A one-shot entry reported for nothing is armed
+ * again: a signalfd is only ever readable, and an epoll set too, so that is
+ * what it was waiting for. An fdinfo that cannot be read leaves the events as
+ * they are. Only a wait during which such a SIGCHLD came pays for it. */
+int sigfd_epoll_true(int epfd, struct epoll_event *evs, int r) {
+    struct Item { int fd; unsigned events; unsigned long long data; u8 ours, ready; } *t = NULL;
+    int n = 0, cap = 0;
+    char line[256];
+    snprintf(line, sizeof line, "/proc/self/fdinfo/%d", epfd);
+    fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
+    FILE *f = fopen(line, "re");
+    while (f && fgets(line, sizeof line, f)) {
+        struct Item it = { 0 };
+        if (sscanf(line, "tfd: %d events: %x data: %llx", &it.fd, &it.events, &it.data) != 3)
+            continue;
+        if (n == cap) {
+            struct Item *g = realloc(t, sizeof *t * (size_t)(cap = cap ? cap * 2 : 64));
+            if (!g) { n = 0; break; }
+            t = g;
+        }
+        t[n++] = it;
+    }
+    if (f) fclose(f);
+    fdwin_leave();
+    for (int i = 0; i < n; i++) {
+        int named = 0;
+        for (int k = 0; k < r && !named; k++) named = evs[k].data.u64 == t[i].data;
+        if (!named) continue;
+        t[i].ours = (u8)sigfd_epoll_kind(t[i].fd);
+        if (!t[i].ours && (t[i].events & EPOLLONESHOT)) {
+            t[i].ready = 1;   /* disarmed: what it waited for is not known */
+            continue;
+        }
+        struct pollfd pf = { t[i].fd, (short)(t[i].ours ? POLLIN : t[i].events & 0x7fff), 0 };
+        SigfdWait w;
+        int k;
+        sigfd_wait_begin(&w, t[i].ours, 1);
+        do k = poll(&pf, 1, 0); while (!sigfd_wait_stands(&w, k));
+        t[i].ready = k != 0;
+    }
+    for (int i = 0; i < n; i++) {
+        if (!t[i].ours || t[i].ready) continue;
+        int said = 0, ready = 0, last = -1;
+        for (int k = 0; k < r; k++)
+            if (evs[k].data.u64 == t[i].data) {
+                said++;
+                if (!(evs[k].events & ~(unsigned)(EPOLLIN | EPOLLRDNORM))) last = k;
+            }
+        for (int k = 0; k < n; k++) ready += t[k].data == t[i].data && t[k].ready;
+        if (last < 0 || said <= ready) continue;
+        memmove(&evs[last], &evs[last + 1], sizeof *evs * (size_t)(r - last - 1));
+        r--;
+        if (t[i].events & EPOLLONESHOT) {
+            struct epoll_event ev = { .events = t[i].events | EPOLLIN, .data.u64 = t[i].data };
+            epoll_ctl(epfd, EPOLL_CTL_MOD, t[i].fd, &ev);
+        }
+    }
+    free(t);
+    return r;
 }
 
 SYSDEF(signalfd4) {

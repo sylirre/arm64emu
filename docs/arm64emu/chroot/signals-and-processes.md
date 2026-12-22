@@ -598,6 +598,29 @@ unmarks it explicitly. `readv` with **no bytes** in it (`iovcnt == 0`, or every
 segment empty) is 0, not the `EINVAL` a buffer too small for one record earns:
 a vector of no bytes never reaches the file, since `do_iter_read` returns as
 soon as the imported total is zero — the kernel's own asymmetry.
+
+Readiness needs more than the host's file in one case: a process with a child
+the host's `SIGCHLD` misreports (a clone child, or one another process traces;
+*Clone children, and pidfds*, below), which blocks `SIGCHLD` and waits for it on
+a signalfd. The host's pending set is then not the guest's. The guest's own
+`SIGCHLD` may be in the SIGCHLD watcher's hand, and a clone child's signal not
+sent yet, so a `poll` that did not sleep missed one it should have found, every
+other time; and a `SIGCHLD` that is none of the guest's is in the set until the
+watcher takes it, waking whoever sleeps on the signalfd, so four waits in five
+said "readable" at a clone child's death and the read after that, on a blocking
+descriptor, never returned. So `ppoll`, `pselect6` and `epoll_pwait`, where a
+signalfd may be what answers (`sys_sig.c`, "a signalfd in a wait"), have every
+`SIGCHLD` sent before them judged first, and hold what the host answered to be
+true only if none was found to be nobody's from before the host's look until all
+of those sent by then had been judged. Otherwise `poll` and `select` look again,
+without sleeping; an epoll set cannot be asked twice (an edge, a one-shot), so
+each event it reported of a signalfd, or of a set that may hold one, is checked
+against the descriptor instead, the set's own fdinfo saying which that is, and
+one reported for nothing is taken out, a one-shot armed again
+(`sigfd_epoll_true`). A wait left with nothing goes on for what remains of its
+time. It costs such a process a few microseconds a wait, the watcher's wake and
+its answer, and no other anything.
+`tests/arm64emu/chroot/fixtures/sfdready.c`.
 `tests/arm64emu/chroot/c/sigmaskmirror.c` reads one from a worker while the main thread sits
 in a `read` with the signal blocked.
 

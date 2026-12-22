@@ -415,6 +415,8 @@ struct Machine {
      * heap): a name that found no slot would be a signalfd read untranslated. */
     struct SfdFd { int fd; u64 ino; } *sfd_fds;
     int sfd_fds_count, sfd_fds_cap;
+    u32 sfd_epolled;   /* one has been added to an epoll set, ever: a wait on
+                        * any of them may be answered by it (sigfd_wait_*) */
 
     /* Open fds of time-varying synthesized /proc files (loadavg, uptime,
      * stat — sys_procfs.c): a read starting at offset 0 regenerates the
@@ -882,6 +884,8 @@ void sig_chld_settle(void);   /* let a SIGCHLD the watcher took reach this threa
  * signal, or gone. 1 when the watcher runs, and a look the caller made before
  * may have missed one (signal.c). */
 int  sig_chld_sync(void);
+/* How many host SIGCHLDs have been judged to be no SIGCHLD of the guest's. */
+u32  sig_chld_none(void);
 /* The host mask of a thread the emulator runs of its own (the tracer
  * watchdog, the SIGCHLD watcher): every signal but the host libc's own, 32 up
  * to its SIGRTMIN -- glibc's set*id broadcast (SIGSETXID) and musl's

@@ -4236,6 +4236,14 @@ check_fixture clonenotice $'blocked, sigtimedwait: SIGUSR2 code=1 from the child
 # holds the watcher long enough for the other to be sent meanwhile, every time.
 check_fixture chldbehind $'handler, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nhandler, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nsigtimedwait, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nsigtimedwait, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nsignalfd, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nsignalfd, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nhandler, behind it nothing: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0' \
     "ARM64EMU_SIGCHLD_WATCH_DELAY=40" "slow-watcher tier"
+# A signalfd in a poll, a select and an epoll set, in a process with a child
+# whose death the host's SIGCHLD misreports: readable for a signal that is
+# pending, at once, and for nothing else (sys_sig.c, "a signalfd in a wait").
+# The second row holds the watcher at each notice, so every one is in its hand
+# as the wait looks. Self-checking: qemu-user gives a clone child SIGCHLD; the
+# block is the kernel's.
+check_fixture sfdready $'poll: a dead child missed 0, a clone child\'s death told 0\nselect: a dead child missed 0, a clone child\'s death told 0\nepoll: a dead child missed 0, a clone child\'s death told 0\npoll of the epoll set: a dead child missed 0, a clone child\'s death told 0\nbeside a ready pipe: missed 0\na clone child\'s own signal: poll missed 0, sigpending wrong 0, sigtimedwait missed 0\n...unblocked: late 0\npoll, asleep: told of a clone child\'s death 0, short 0\nselect, asleep: told of a clone child\'s death 0, short 0\nepoll, asleep: told of a clone child\'s death 0, short 0\npoll of the epoll set, asleep: told of a clone child\'s death 0, short 0\nppoll, asleep: time left or an answer 0\nlevel: told of a clone child\'s death 0, a child\'s lost 0, told twice 0\nedge: told of a clone child\'s death 0, a child\'s lost 0, told twice 0\none-shot: told of a clone child\'s death 0, a child\'s lost 0, told twice 0\na pipe with the same data: empty, told 0; ready, not told of alone 0\na blocking read of what poll said is readable: wrong 0\na traced child: told of before its tracer was 0, wrong after 0\na traced clone child: told of before its tracer was 0, wrong after 0\ndone' \
+    "ARM64EMU_SIGCHLD_WATCH_DELAY=3" "slow-watcher tier"
 # Clone children killed as they are born, together, beside an ordinary child,
 # and born together: each death told of once, with its own signal, and none of
 # the ordinary ones lost behind it or told again (sys_proc.c, "clone children";

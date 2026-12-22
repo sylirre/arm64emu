@@ -5744,7 +5744,20 @@ SYSDEF(ppoll) {
             return pwait_tmo_finish(c, &tmo, (u64)(s64)-EINTR);
         }
     }
-    int r = ppoll(pf, nfds, tsp, ssp);
+    int nowait = tsp && !tsp->tv_sec && !tsp->tv_nsec, may = 0;
+    for (unsigned i = 0; i < nfds && !may; i++)
+        may = (pf[i].events & (POLLIN | POLLRDNORM)) && sigfd_polled(c->m, pf[i].fd);
+    SigfdWait sw;   /* what a signalfd said is made sure of (sys_sig.c) */
+    sigfd_wait_begin(&sw, may, nowait);
+    int r = ppoll(pf, nfds, tsp, ssp), ready = r > 0;
+    if (ready && may) {
+        may = 0;
+        for (unsigned i = 0; i < nfds && !may; i++)
+            may = (pf[i].revents & (POLLIN | POLLRDNORM)) && sigfd_polled(c->m, pf[i].fd);
+        sw.may = sw.may && may;
+    }
+    while (!sigfd_wait_stands(&sw, r)) r = poll(pf, nfds, 0);
+    if (r == 0 && ready && !nowait) r = sigfd_wait_on();
     if (ssp) pwait_mask_leave(c);
     u64 ret;
     if (r < 0) ret = host_err();
@@ -5817,7 +5830,7 @@ SYSDEF(pselect6) {
     }
     size_t setb = ((size_t)nfds + 63) / 64 * 8;
     unsigned long sets[3][FD_SETSIZE / (8 * sizeof(unsigned long))];
-    unsigned long *r = sets[0], *w = sets[1], *e = sets[2], *heap = NULL;
+    unsigned long *r = sets[0], *w = sets[1], *e = sets[2], *heap = NULL, *asked = NULL;
     if (setb > sizeof sets[0]) {
         heap = calloc(3, setb);
         if (!heap) return pwait_tmo_finish(c, &tmo, (u64)(s64)-ENOMEM);
@@ -5840,7 +5853,26 @@ SYSDEF(pselect6) {
         ssp = &ss;
         if (pwait_mask_enter(c, gmask)) { ret = (u64)(s64)-EINTR; goto out; }
     }
-    int rr = pselect(nfds, rp, wp, ep, tsp, ssp);
+    int nowait = tsp && !tsp->tv_sec && !tsp->tv_nsec, may = 0;
+    if (rp && c->m->sfd_fds_count + c->m->sfd_epolled)
+        for (int i = 0; i < nfds && !may; i++)
+            may = (((u8 *)r)[i / 8] >> (i % 8) & 1) && sigfd_polled(c->m, i);
+    if (may && (asked = malloc(3 * setb))) {   /* the sets, for a second look */
+        memcpy(asked, r, setb);
+        memcpy((u8 *)asked + setb, w, setb);
+        memcpy((u8 *)asked + 2 * setb, e, setb);
+    }
+    SigfdWait sw;   /* what a signalfd said is made sure of (sys_sig.c) */
+    sigfd_wait_begin(&sw, asked != NULL, nowait);
+    int rr = pselect(nfds, rp, wp, ep, tsp, ssp), ready = rr > 0;
+    while (!sigfd_wait_stands(&sw, rr)) {
+        struct timespec zero = { 0, 0 };
+        memcpy(r, asked, setb);
+        memcpy(w, (u8 *)asked + setb, setb);
+        memcpy(e, (u8 *)asked + 2 * setb, setb);
+        rr = pselect(nfds, rp, wp, ep, &zero, NULL);
+    }
+    if (rr == 0 && ready && !nowait) rr = sigfd_wait_on();
     if (ssp) pwait_mask_leave(c);
     if (rr < 0) { ret = host_err(); goto out; }
     /* A set that cannot be written back is EFAULT, whatever the call found:
@@ -5855,6 +5887,7 @@ SYSDEF(pselect6) {
     else
         ret = (u64)rr;
 out:
+    free(asked);
     free(heap);
     return pwait_tmo_finish(c, &tmo, ret);
 }
@@ -6082,6 +6115,8 @@ SYSDEF(epoll_ctl) {
         ev.data.u64 = g.data;
         evp = &ev;
     }
+    if ((int)a1 == EPOLL_CTL_ADD && !c->m->sfd_epolled && sigfd_polled(c->m, (int)a2))
+        __atomic_store_n(&c->m->sfd_epolled, 1, __ATOMIC_RELAXED);
     return epoll_ctl((int)a0, (int)a1, (int)a2, evp) < 0 ? host_err() : 0;
 }
 
@@ -6114,7 +6149,17 @@ SYSDEF(epoll_pwait) {
     if (!evs) { if (ssp) pwait_mask_leave(c); return (u64)(s64)-ENOMEM; }
     int tmo = (int)a3;
     syscall_wait_begin_ms(&tmo);
-    int r = epoll_pwait((int)a0, evs, maxevents, tmo, ssp);
+    SigfdWait sw;   /* what a signalfd said is made sure of (sys_sig.c) */
+    sigfd_wait_begin(&sw, c->m->sfd_epolled != 0, tmo == 0);
+    int r = epoll_pwait((int)a0, evs, maxevents, tmo, ssp), ready = r > 0;
+    while (!sigfd_wait_stands(&sw, r)) {
+        if (r > 0) {
+            r = sigfd_epoll_true((int)a0, evs, r);
+            break;
+        }
+        r = epoll_wait((int)a0, evs, maxevents, 0);
+    }
+    if (r == 0 && ready && tmo != 0) r = sigfd_wait_on();
     if (ssp) pwait_mask_leave(c);
     if (r < 0) { u64 e = host_err(); free(evs); return e; }
     for (int i = 0; i < r; i++) {
