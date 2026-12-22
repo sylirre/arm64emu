@@ -847,16 +847,28 @@ int  clonekid_exit_signal(s32 pid);
  * and the SIGCHLD watcher ask as they take the host's SIGCHLD for it, a wait
  * as it reaps it. Async-signal-safe (sys_proc.c). */
 int  clonekid_tell(s32 pid);
-/* The SIGCHLD watcher's look at the clone children whose host SIGCHLD went
- * behind another one pending: each dead one's notice that has not gone is
- * sent now (sys_proc.c). */
-void clonekids_tell_dead(void);
+/* Is a child being forked just now, and `pid` none we know: that one, maybe,
+ * killed as it was born? The SIGCHLD watcher asks (sys_proc.c). */
+int  clonekid_unknown(s32 pid);
+/* A look at the clone children whose host SIGCHLD went behind another one
+ * pending: each dead one's notice that has not gone is sent now. `quick` in a
+ * signal handler: async-signal-safe, one that cannot be sent from there left
+ * for the next look. clonekids_dead_untold: is there one? (Async-signal-safe;
+ * sys_proc.c.) */
+void clonekids_tell_dead(int quick);
+int  clonekids_dead_untold(void);
 /* A clone child's notice, sent to this process as the kernel's
  * do_notify_parent sends it: signal `es`, `code` CLD_EXITED/KILLED/DUMPED
  * with `status`, from `pid`, with its CPU time packed as sig_cld_times
  * packs it. Handed to the host process-directed, so it is routed to a thread
- * that has it unblocked, or waits in the process's pending set (signal.c). */
-void sig_send_clone_notice(int es, int code, int status, s32 pid, u64 times);
+ * that has it unblocked, or waits in the process's pending set (signal.c).
+ * `quick` from a signal handler. 0, or -errno where it could not be sent. */
+int  sig_send_clone_notice(int es, int code, int status, s32 pid, u64 times, int quick);
+/* ...and an ordinary child's SIGCHLD that the host's went without, from
+ * whoever finds it is owed once every other has been judged: a second behind
+ * one that stands, or none, as the guest's disposition has it. */
+void sig_send_chld_late(int code, int status, s32 pid, u64 times);
+int  sig_chld_watched(void);   /* the SIGCHLD watcher runs */
 /* The packing sig_cld_times makes, of a user and a system time. */
 struct timeval;
 u64  sig_cld_times_tv(const struct timeval *ut, const struct timeval *st);
@@ -865,9 +877,10 @@ u64  sig_cld_times_tv(const struct timeval *ut, const struct timeval *st);
  * guest's -- before the child is forked. */
 void sig_chld_watch(void);
 void sig_chld_settle(void);   /* let a SIGCHLD the watcher took reach this thread */
-/* Have what the watcher has taken of the host's SIGCHLDs back where the kernel
- * keeps a pending signal, for a caller that found none: 1 when the watcher
- * runs, and the caller is to look again (signal.c). */
+/* Have every SIGCHLD the host sent before now judged: back where the kernel
+ * keeps a pending signal if it is the guest's, sent on as a clone child's own
+ * signal, or gone. 1 when the watcher runs, and a look the caller made before
+ * may have missed one (signal.c). */
 int  sig_chld_sync(void);
 /* The host mask of a thread the emulator runs of its own (the tracer
  * watchdog, the SIGCHLD watcher): every signal but the host libc's own, 32 up
@@ -1987,6 +2000,15 @@ typedef struct {
 struct rusage;
 void proctab_helper_charge(const struct rusage *ru);
 void proctab_helper_charge_k(const KRusage *k);
+/* What clonekids_dead_untold is to clone children, of the children whose
+ * notice is SIGCHLD, from entry `i` on: the next one dead that no SIGCHLD of
+ * the guest's accounts for, marked as accounted for -- `owed`, by one about to
+ * be sent for it, else by one the guest is getting -- its death in `x` and
+ * `ru`; where to go on from, 0 for none left. And a host SIGCHLD for the
+ * death of `pid`: 1 and marked likewise, or 0 for a second, one having been
+ * sent for it so. Async-signal-safe (sys_proc.c). */
+int  clonekid_chld_next(int i, int owed, siginfo_t *x, KRusage *ru);
+int  clonekid_chld_claim(s32 pid);
 int  proctab_children_adjust(struct rusage *ru);
 /* The guest's own reaped children as the waits that reaped them reported
  * each (sys_proc.c): their CPU time summed in microseconds, and how many. */

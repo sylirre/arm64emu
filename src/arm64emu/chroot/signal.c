@@ -2063,6 +2063,37 @@ static void pendsig_from_host(PendSig *p, int sig, const siginfo_t *si) {
     jc_stamp(p);   /* as it is sent, as far as the guest can tell */
 }
 
+/* The notice of a zombie's death, as do_notify_parent makes it: read off what
+ * a waitid that takes nothing says of it. */
+static void chld_from_zombie(PendSig *p, const siginfo_t *x, const KRusage *kru) {
+    u64 ut = (u64)kru->utime_sec * 100 + (u64)kru->utime_usec / 10000;
+    u64 st = (u64)kru->stime_sec * 100 + (u64)kru->stime_usec / 10000;
+    memset(p, 0, sizeof *p);   /* a signal of its own, no stop behind it */
+    p->signo = SIGCHLD;
+    p->code = x->si_code;
+    p->pid = (int)x->si_pid;
+    p->uid = (int)sig_ruid_of((s32)x->si_pid);
+    p->status = x->si_status;
+    p->utime = (s64)(ut > 0xffffffffu ? 0xffffffffu : ut);
+    p->stime = (s64)(st > 0xffffffffu ? 0xffffffffu : st);
+}
+
+/* An ordinary child the kernel would have reaped at its death
+ * (sig_chld_host): reaped now, and never waited for. Raw, and WNOHANG: a
+ * signal handler, and a wait may have beaten us. The kernel's own reaping
+ * folds nothing into RUSAGE_CHILDREN, where this reap folded the child in
+ * whole: charged back out, as the emulator's own children are (proctab.c). */
+static void chld_reap_for_kernel(s32 kid) {
+    siginfo_t x;
+    KRusage kru;
+    memset(&x, 0, sizeof x);
+    if (syscall(SYS_waitid, P_PID, (id_t)kid, &x, WEXITED | WNOHANG, &kru) == 0 &&
+        x.si_pid == kid) {
+        proctab_helper_charge_k(&kru);
+        proctab_reaped(kid);
+    }
+}
+
 /* ---- what the host's SIGCHLD is to the guest ----------------------------
  *
  * The host sends SIGCHLD for every child of a guest process, and to the
@@ -2076,7 +2107,8 @@ static void pendsig_from_host(PendSig *p, int sig, const siginfo_t *si) {
  * on. `p` is the host siginfo `si` as pendsig_from_host made it; 1 when it is
  * a signal for the guest -- `p` itself, which may now be another signal than
  * SIGCHLD -- 2 when it is, but `p` is now another SIGCHLD's, one the watcher
- * took before `si` came, which `si` coalesces into (cw_overtake), and 0 when
+ * took before `si` came, which `si` coalesces into (cw_overtake), or one that
+ * the host dropped behind `si`, which was none (chld_behind), and 0 when
  * it is none. What only a notice the host kernel made can
  * be is asked only of one (si_code > 0): the emulator's own, the notices it
  * sends and the signals handed back through rq_tab, were asked as they were
@@ -2098,16 +2130,7 @@ static int chld_released(PendSig *p, s32 kid) {
     if (syscall(SYS_waitid, P_PID, (id_t)kid, &x, WEXITED | WNOHANG | WNOWAIT, &kru) != 0 ||
         x.si_pid != kid)
         return 0;
-    u64 ut = (u64)kru.utime_sec * 100 + (u64)kru.utime_usec / 10000;
-    u64 st = (u64)kru.stime_sec * 100 + (u64)kru.stime_usec / 10000;
-    memset(p, 0, sizeof *p);   /* a signal of its own, no stop behind it */
-    p->signo = SIGCHLD;
-    p->code = x.si_code;
-    p->pid = (int)kid;
-    p->uid = (int)sig_ruid_of(kid);
-    p->status = x.si_status;
-    p->utime = (s64)(ut > 0xffffffffu ? 0xffffffffu : ut);
-    p->stime = (s64)(st > 0xffffffffu ? 0xffffffffu : st);
+    chld_from_zombie(p, &x, &kru);
     int es = clonekid_exit_signal(kid);   /* a traced clone child: its own */
     if (es >= 0) {
         if (es == 0 || es > 64 || !clonekid_tell(kid)) {
@@ -2122,13 +2145,24 @@ static int chld_released(PendSig *p, s32 kid) {
     /* A parent that has its children reaped at their death has this one
      * reaped now, at its release (do_notify_parent's autoreap): the host
      * cannot have, the zombie having been kept for the tracer. */
-    if (sig_chld_reaps(&g_machine) &&
-        syscall(SYS_waitid, P_PID, (id_t)kid, &x, WEXITED | WNOHANG, &kru) == 0 &&
-        x.si_pid == kid) {
-        proctab_helper_charge_k(&kru);   /* as below */
-        proctab_reaped(kid);
-    }
+    if (sig_chld_reaps(&g_machine)) chld_reap_for_kernel(kid);
     return 1;
+}
+
+int sig_chld_watched(void) { return __atomic_load_n(&cw_on, __ATOMIC_SEQ_CST) != 0; }
+
+/* The guest is getting a SIGCHLD, or is past having one: every child dead by
+ * now whose own is not on its way still is accounted for by that, the kernel's
+ * having coalesced into it. (One whose own is on its way has it judged as it
+ * comes, like any.) Kept while the watcher runs, and from its start
+ * (sig_chld_watch): only then can a SIGCHLD be none of the guest's.
+ * Async-signal-safe. */
+static void chld_accounted(void) {
+    siginfo_t x;
+    KRusage kru;
+    if (!sig_chld_watched()) return;
+    for (int i = 0; (i = clonekid_chld_next(i, 0, &x, &kru)) != 0; )
+        if (sig_chld_emulating()) chld_reap_for_kernel((s32)x.si_pid);
 }
 
 static int sig_chld_verdict(PendSig *p, const siginfo_t *si) {
@@ -2233,22 +2267,10 @@ static int sig_chld_verdict(PendSig *p, const siginfo_t *si) {
             p->signo = es;
             return 1;
         }
-        if (sig_chld_emulating()) {
-            /* An ordinary child the kernel would have reaped at its death
-             * (sig_chld_host): reaped now, and never waited for. Raw, and
-             * WNOHANG: a signal handler, and a wait may have beaten us. The
-             * kernel's own reaping folds nothing into RUSAGE_CHILDREN, where
-             * this reap folded the child in whole: charged back out, as the
-             * emulator's own children are (proctab.c). */
-            siginfo_t x;
-            KRusage kru;
-            memset(&x, 0, sizeof x);
-            if (syscall(SYS_waitid, P_PID, (id_t)p->pid, &x, WEXITED | WNOHANG, &kru) == 0 &&
-                x.si_pid == p->pid) {
-                proctab_helper_charge_k(&kru);
-                proctab_reaped(p->pid);
-            }
-        }
+        /* An ordinary child's, which the guest was sent a SIGCHLD for when it
+         * was not known to be on its way (chld_behind): once is enough. */
+        if (!clonekid_chld_claim(p->pid)) return 0;
+        if (sig_chld_emulating()) chld_reap_for_kernel(p->pid);
     }
 notice:
     /* A stop or continue notice is never sent to a parent that set
@@ -2265,14 +2287,76 @@ notice:
         *(volatile u64 *)&g_machine.sigact[SIGCHLD].handler == GSIG_IGN)
         return 0;
     /* A SIGCHLD the guest takes: the watcher's turn with it -- and the one
-     * the watcher took before it, if it holds one, to tell instead. */
+     * the watcher took before it, if it holds one, to tell instead. What it
+     * accounts for is said first: that may be waited for, and the watcher be
+     * looking for what is owed meanwhile (chld_behind). */
+    chld_accounted();
     return cw_overtake(p) ? 2 : 1;
+}
+
+/* A SIGCHLD was taken that is none of the guest's: the children whose own
+ * went behind it, one for all of them, as the kernel would have it
+ * pending. 2 with `p` that one, or the one the watcher took before it
+ * (cw_overtake), 0 when there is none, or none for this parent. */
+static int chld_behind(PendSig *p) {
+    siginfo_t x;
+    KRusage kru;
+    int n = 0;
+    if (!sig_chld_watched()) return 0;
+    for (int i = 0; (i = clonekid_chld_next(i, 1, &x, &kru)) != 0; ) {
+        if (!n++) chld_from_zombie(p, &x, &kru);
+        if (sig_chld_emulating()) chld_reap_for_kernel((s32)x.si_pid);
+    }
+    if (!n || *(volatile u64 *)&g_machine.sigact[SIGCHLD].handler == GSIG_IGN) return 0;
+    cw_overtake(p);
+    return 2;
+}
+
+/* A host SIGCHLD has been judged, `k` and `p` as sig_chld_notice answers: what
+ * the host dropped behind it. A standard signal pending is one instance
+ * however many are sent, so the children that died between this one's sending
+ * and its taking sent a SIGCHLD each that went nowhere. That is as it should be
+ * of an ordinary child's behind another SIGCHLD of the guest's, and of nothing
+ * else:
+ *
+ *   - with a clone child's went the signal of its own that the kernel sent
+ *     there and then. Nobody says so again before a wait reaps the child, and
+ *     a parent that waits for the signal first waited forever. They are looked
+ *     for, and told now; this one's own signal, if that is what it is, first,
+ *     and through the process like the rest, its death having come before
+ *     theirs (clonekids_tell_dead);
+ *   - an ordinary child's behind one that is none of the guest's -- a clone
+ *     child that died a moment earlier -- is the guest's first, not its
+ *     second, and was lost all the same: a parent asleep on a signalfd for it
+ *     slept on. It is told in this one's place (chld_behind).
+ *
+ * And the watcher's hand-back, dropped behind one that was none, goes again. A
+ * stop or a continue dropped so is not looked for: a wait finds it.
+ * tests/arm64emu/chroot/fixtures/clonebirth.c. */
+static int chld_judged(PendSig *p, int k) {
+    int e = errno;
+    if (clonekids_dead_untold()) {
+        if (k && p->signo != SIGCHLD && rq_put_quick(p) == 0) k = 0;
+        clonekids_tell_dead(1);
+    }
+    if (!k || p->signo != SIGCHLD) {
+        PendSig q;
+        int b = chld_behind(&q);
+        if (b && (!k || rq_put_quick(p) == 0)) {
+            *p = q;
+            k = b;
+        } else if (b) {
+            rq_put_quick(&q);
+        }
+    }
+    if (!k || p->signo != SIGCHLD) cw_resend();
+    errno = e;
+    return k;
 }
 
 static int sig_chld_notice(PendSig *p, const siginfo_t *si) {
     int k = sig_chld_verdict(p, si);
-    if (!k || p->signo != SIGCHLD) cw_resend();
-    return k;
+    return si->si_signo == SIGCHLD ? chld_judged(p, k) : k;
 }
 
 static void host_catcher(int sig, siginfo_t *si, void *uctx) {
@@ -2407,14 +2491,14 @@ static u64 sig_host_pending(void) {
     return m;
 }
 
-/* The signals pending for the guest: the kernel's set and the ring's -- and a
- * blocked SIGCHLD the watcher has just taken from the former, which it is
- * asked to be done with first (sig_chld_sync). */
+/* The signals pending for the guest: the kernel's set and the ring's -- once
+ * every SIGCHLD in the former has been judged (sig_chld_sync), where the
+ * thread blocks it: it may be none of the guest's, or a clone child's own
+ * signal. */
 u64 sig_pending_set(void) {
-    const u64 chld = 1ULL << (SIGCHLD - 1);
+    if (g_tls.sigmask & (1ULL << (SIGCHLD - 1))) sig_chld_sync();
     sigq_sync();
     u64 m = sig_host_pending();
-    if (!(m & chld) && (g_tls.sigmask & chld) && sig_chld_sync()) m = sig_host_pending();
     for (int sig = 1; sig <= 64; sig++)
         if (sigq_pend(sig)) m |= 1ULL << (sig - 1);
     return m;
@@ -3460,33 +3544,68 @@ static void cw_wait_done(void) {
         host_futex_wait(&cw_hold, 1, 1);
 }
 
-/* The caller found no SIGCHLD where the kernel would have one that was sent
- * before now -- delivered by the unblock that let it through, or in the set a
- * sigpending or a wait that does not sleep looks at -- and the watcher may be
- * why. One it holds is waited for. But the host gives it a SIGCHLD inside its
- * rt_sigtimedwait, and it says so (cw_hold) only once it is back from there,
- * with the return to user mode between, where a loaded host is the likeliest
- * to put another thread in its place: whether it sleeps with nothing or has
- * one in hand cannot be told from here. So while it is in there (cw_turn odd)
- * it is called out and its next step waited for: with nothing in hand it goes
- * back in, and with one it holds it by then. The dequeue is before the
- * caller's look, which did not find it, so the turn is seen odd here.
+/* The caller asks what is pending -- a sigpending, a poll of a signalfd, a
+ * read of one or a sigtimedwait -- or has just unblocked a signal that may be,
+ * and the kernel would answer for every signal sent before now. Here the
+ * host's SIGCHLDs may not have been judged yet: one still pending in the
+ * host's set is not known to be the guest's, one the watcher has in hand is in
+ * no set at all, and a clone child's own signal is not sent before its
+ * SIGCHLD has been judged. So all of them are waited for: those the host sent
+ * before the call are handed back, sent on as what they are, or found nothing.
  *
- * It costs the watcher's wake and its answer, and only a thread that had
- * SIGCHLD blocked, in a process with such a child, ever asks. Ordinary
- * context. 1 when the caller is to look again: whenever the watcher is on,
- * for it may have handed one back since the caller looked, with nothing left
- * to wait for here. */
+ * What the host still holds is looked at first, and the watcher asked after
+ * it: a SIGCHLD sent before the look is in the set, and then there is another
+ * round, or was taken before it, and then the watcher says so. That takes a
+ * call-out. The host gives it a SIGCHLD inside its rt_sigtimedwait, and it
+ * says so (cw_hold) only once it is back from there, with the return to user
+ * mode between, where a loaded host is the likeliest to put another thread in
+ * its place: whether it sleeps with nothing or has one in hand cannot be told
+ * from here. So while it is in there (cw_turn odd) it is called out and its
+ * next step waited for: with nothing in hand it goes back in, and with one it
+ * holds it by then. In every round: the SIGCHLD seen pending may have been
+ * judged since, and this be a turn that nothing else would end. A turn that
+ * has not begun (a watcher woken for a new child, or let go by a fork) is
+ * waited for.
+ *
+ * It ends with a SIGCHLD of the guest's standing (cw_tok): what the host sends
+ * behind it goes nowhere, but for the clone children's own signals, sent here
+ * rather than at the watcher's next look, 10 ms later. Or with none pending;
+ * or with this thread's own alone, which no other thread can take. The bound
+ * is far past what a loaded host needs, for one that never answers.
+ *
+ * It costs the watcher's wake and its answer, a few microseconds, and only a
+ * process with a child the host's SIGCHLD misreports ever pays it. Ordinary
+ * context. 1 when the watcher is on, and the caller's own look, made before
+ * this, may have missed one. */
 int sig_chld_sync(void) {
-    if (!__atomic_load_n(&cw_on, __ATOMIC_SEQ_CST)) return 0;
-    u32 turn = __atomic_load_n(&cw_turn, __ATOMIC_SEQ_CST);
-    s32 w = __atomic_load_n(&cw_tid, __ATOMIC_ACQUIRE);
-    if ((turn & 1) && w > 0) {
-        cw_poke(w);
-        for (int i = 0; i < 1000 && __atomic_load_n(&cw_turn, __ATOMIC_SEQ_CST) == turn; i++)
+    const u64 chld = 1ULL << (SIGCHLD - 1);
+    int ms = 1000;   /* left of the bound */
+    for (int round = 0; ms > 0; round++) {
+        if (!__atomic_load_n(&cw_on, __ATOMIC_SEQ_CST)) return round != 0;
+        u64 pend = 0;
+#ifdef SYS_rt_sigpending
+        if (syscall(SYS_rt_sigpending, &pend, (size_t)8) != 0) pend = 0;
+#endif
+        pend &= chld;
+        if (pend && round == 1 && (host_private_pending() & chld)) break;
+        u32 turn = __atomic_load_n(&cw_turn, __ATOMIC_SEQ_CST);
+        s32 w = __atomic_load_n(&cw_tid, __ATOMIC_ACQUIRE);
+        if ((turn & 1) && w > 0) {
+            cw_poke(w);
+            for (; ms > 0 && __atomic_load_n(&cw_turn, __ATOMIC_SEQ_CST) == turn; ms--)
+                host_futex_wait(&cw_turn, turn, 1);
+        }
+        cw_wait_done();
+        if (__atomic_load_n(&cw_tok, __ATOMIC_SEQ_CST)) {
+            clonekids_tell_dead(0);
+            break;
+        }
+        if (!pend) break;
+        if (!(turn & 1)) {
             host_futex_wait(&cw_turn, turn, 1);
+            ms--;
+        }
     }
-    cw_wait_done();
     return 1;
 }
 
@@ -3600,6 +3719,15 @@ static int cw_fetch(siginfo_t *si, s64 ns) {
  * handed on. */
 static void cw_take(const siginfo_t *si) {
     PendSig p;
+    /* A child killed as it was born, maybe, whom the fork's own thread is
+     * about to enter (sys_proc.c, "clone children"): the fork has let us go
+     * already. One still to be made (hp_req) is not it. */
+    if (si->si_code > 0)
+        for (int i = 0; i < 1000 && clonekid_unknown((s32)si->si_pid) &&
+                        !__atomic_load_n(&hp_req, __ATOMIC_ACQUIRE); i++) {
+            struct timespec ts = { 0, i < 50 ? 20000 : 1000000 };
+            nanosleep(&ts, NULL);
+        }
     pendsig_from_host(&p, SIGCHLD, si);
     if (sig_chld_notice(&p, si)) cw_deliver(&p);
     cw_unhold();
@@ -3615,7 +3743,7 @@ static void *sig_chld_watcher(void *arg) {
         u32 tok = __atomic_load_n(&cw_tok, __ATOMIC_ACQUIRE);
         if (tok) {
             host_futex_wait(&cw_tok, tok, 10);
-            clonekids_tell_dead();
+            clonekids_tell_dead(0);
             cw_check();
             continue;
         }
@@ -3654,6 +3782,7 @@ void sig_chld_watch(void) {
     if (!__atomic_compare_exchange_n(&cw_on, &z, 1, false,
                                      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
         return;
+    chld_accounted();   /* the dead so far: every SIGCHLD was the guest's */
     if (__atomic_load_n(&cw_tid, __ATOMIC_ACQUIRE) > 0) {   /* dormant: woken */
         syscall(SYS_futex, &cw_on, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
         return;
@@ -3685,7 +3814,7 @@ void sig_chld_watch(void) {
 
 /* A clone child's notice, from whoever learned of the death outside a host
  * SIGCHLD -- the watcher's look, a wait that reaped the child first. */
-void sig_send_clone_notice(int es, int code, int status, s32 pid, u64 times) {
+int sig_send_clone_notice(int es, int code, int status, s32 pid, u64 times, int quick) {
     PendSig p;
     memset(&p, 0, sizeof p);
     p.signo = es;
@@ -3695,9 +3824,28 @@ void sig_send_clone_notice(int es, int code, int status, s32 pid, u64 times) {
     p.status = status;
     p.utime = (s64)(times >> 32);
     p.stime = (s64)(u32)times;
+    if (quick) return rq_put_quick(&p);
     u64 prev = host_block_all();
-    rq_put(&p);
+    int r = rq_put(&p);
     host_set_mask(prev);
+    return r;
+}
+
+/* One pending already is looked for in every set, for this one goes nowhere
+ * behind it: the guest's, and that is as it should be, or one still to be
+ * judged, which is waited for. A parent that ignores SIGCHLD is sent none, and
+ * one that leaves it at its default, unblocked, has it discarded as it is
+ * sent. */
+void sig_send_chld_late(int code, int status, s32 pid, u64 times) {
+    const u64 chld = 1ULL << (SIGCHLD - 1);
+    u64 h = *(volatile u64 *)&g_machine.sigact[SIGCHLD].handler;
+    if (h == GSIG_IGN || (h == GSIG_DFL && !(g_tls.sigmask & chld))) return;
+    for (int i = 0; i < 8; i++) {
+        if (__atomic_load_n(&cw_tok, __ATOMIC_SEQ_CST)) return;
+        if (!(host_shared_pending() & chld)) break;
+        sig_chld_sync();
+    }
+    sig_send_clone_notice(SIGCHLD, code, status, pid, times, 0);
 }
 
 u64 sig_cld_times_tv(const struct timeval *ut, const struct timeval *st) {
@@ -3745,6 +3893,7 @@ int sig_sfd_requeued(GSignalfdSiginfo *r) {
     if (!rq_claim((int)r->ssi_signo, &si, &p) &&
         !sig_carry_claim((int)r->ssi_signo, &si, 0, &p))   /* our inbox's */
         return 0;
+    if (p.signo == SIGCHLD) chld_accounted();
     GSignalfdSiginfo n;
     memset(&n, 0, sizeof n);
     n.ssi_signo = (u32)p.signo;
@@ -3797,13 +3946,15 @@ int sig_sfd_chld(GSignalfdSiginfo *r) {
         /* An SI_QUEUE of our own that sig_sfd_requeued did not claim: the
          * watcher's hand-back, given up (sig_chld_verdict). */
         if (rq_stale(&si)) {
-            cw_resend();
-            return 0;
+            k = chld_judged(&p, 0);
+            if (!k) return 0;
+        } else {
+            /* One somebody sent, the guest's as it is -- unless the watcher
+             * holds an earlier one, which it coalesces into (cw_overtake). */
+            chld_accounted();
+            if (!cw_overtake(&p)) return 1;
+            k = 2;
         }
-        /* One somebody sent, the guest's as it is -- unless the watcher holds
-         * an earlier one, which it coalesces into (cw_overtake). */
-        if (!cw_overtake(&p)) return 1;
-        k = 2;
     } else {
         /* A child's notice, or a traced child's death released to us, which
          * is that death's record. */
@@ -3820,7 +3971,7 @@ int sig_sfd_chld(GSignalfdSiginfo *r) {
         host_set_mask(prev);
         return 0;
     }
-    if (r->ssi_code == SI_QUEUE || k == 2) {   /* ...or the notice the watcher held */
+    if (r->ssi_code == SI_QUEUE || k == 2) {   /* ...or another one's (sig_chld_notice) */
         GSignalfdSiginfo n;
         memset(&n, 0, sizeof n);
         n.ssi_signo = SIGCHLD;
@@ -3986,11 +4137,14 @@ void sig_sync_host_mask(struct Machine *m) {
     sig_retarget(0);   /* what the thread now blocks, back to the process */
     /* ...and what it unblocks it has before it goes on, as the kernel
      * delivers a pending signal before the call that unblocked it returns:
-     * the host did, but for a SIGCHLD the watcher has just taken
-     * (sig_chld_sync). */
-    u8 was = g_tls.chld_blocked;
-    g_tls.chld_blocked = (g_tls.sigmask >> (SIGCHLD - 1)) & 1;
-    if (was && !g_tls.chld_blocked) sig_chld_sync();
+     * the host did, but for a SIGCHLD the watcher has just taken, or a clone
+     * child's own signal, whose SIGCHLD nobody has judged yet
+     * (sig_chld_sync). Sent by then, and taken on the way out of a system
+     * call. */
+    u64 was = g_tls.host_blocked;
+    g_tls.host_blocked = g_tls.sigmask;
+    if ((was & (1ULL << (SIGCHLD - 1))) && (was & ~g_tls.sigmask) && sig_chld_sync())
+        syscall(SYS_getpid);
 }
 
 /* rt_sigsuspend's sleep: the host's, under the mask the guest asked for
@@ -4211,9 +4365,14 @@ static void sig_action_snapshot(struct Machine *m, int sig, GSigAction *out) {
 
 void sig_action_swap(struct Machine *m, int sig, const GSigAction *act,
                      GSigAction *old) {
+    int unowed = 0;
     EMU_LOCK(&sigact_lock, EMU_LK_SIGACT);
     if (old) *old = m->sigact[sig];
     if (act) {
+        unowed = sig == SIGCHLD &&
+                 (act->handler <= GSIG_IGN ||
+                  (m->sigact[sig].handler <= GSIG_IGN &&
+                   !(g_tls.sigmask & (1ULL << (SIGCHLD - 1)))));
         m->sigact[sig] = *act;
         /* sigdelsetmask(SIGKILL|SIGSTOP), which do_sigaction does at install
          * rather than at use: neither can be blocked, and stripping them here
@@ -4224,6 +4383,10 @@ void sig_action_swap(struct Machine *m, int sig, const GSigAction *act,
         sig_host_update_locked(m, sig);
     }
     EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
+    /* A SIGCHLD that is discarded -- as it was sent, so far, or now, with what
+     * is pending -- was one all the same: none is owed for the children dead by
+     * now (chld_judged). */
+    if (unowed) chld_accounted();
 }
 
 /* Re-mirror every disposition. Called when a thread of this process becomes a
@@ -5220,6 +5383,10 @@ s64 sig_timedwait(CPU *c, u64 set, u64 info_va, s64 timeout_ns) {
         dl.tv_nsec += (long)(timeout_ns % 1000000000);
         if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
     }
+    /* What was sent before the call is there to be found, in the kernel's
+     * order (sig_chld_sync): a wait that does not sleep needs no second look. */
+    if (((hset | g_tls.sigmask) & (1ULL << (SIGCHLD - 1))) && sig_chld_sync() && timeout_ns == 0)
+        synced = 2;
     for (;;) {
         sigq_sync();
         int t = sigq_pick(set);   /* in the kernel's order, as dequeue_signal */
@@ -5291,7 +5458,9 @@ s64 sig_timedwait(CPU *c, u64 set, u64 info_va, s64 timeout_ns) {
         if (errno == EAGAIN) {
             /* Unless the watcher had one in hand: one more look, which does
              * not wait. */
-            if (synced || !(hset & (1ULL << (SIGCHLD - 1))) || !sig_chld_sync()) return -EAGAIN;
+            if (synced || !((hset | g_tls.sigmask) & (1ULL << (SIGCHLD - 1))) ||
+                !sig_chld_sync())
+                return -EAGAIN;
             synced = 1;
             continue;
         }
@@ -5496,7 +5665,17 @@ void sig_deliver_pending(CPU *c) {
                 sig_jc_stop(c, sig);
                 continue;
             }
-            /* Default-ignore/continue disposition: let the host default apply. */
+            /* One the kernel ignores by default: nothing more is done with it
+             * (get_signal). It used to be raised again with the host's own
+             * default in place for a moment, which discards what the process
+             * has pending of that number and what is sent meanwhile -- of
+             * SIGCHLD the notice of another child's death, and with a clone
+             * child's the signal of its own that it stands for. */
+            if (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH) {
+                sig_taken_quietly(c, g_ptrace_active);
+                continue;
+            }
+            /* Stop and continue: let the host default apply. */
             struct sigaction sa;
             memset(&sa, 0, sizeof sa);
             sa.sa_handler = SIG_DFL;

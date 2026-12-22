@@ -1541,10 +1541,18 @@ only under `__WCLONE` (or `__WALL`), while a wait without either finds only the
 others (`eligible_child`). A guest process is a host fork, whose exit signal is
 always `SIGCHLD`, so the host knows none of it. The parent keeps a table of its
 children — every one, clone children and ordinary ones alike (`sys_proc.c`,
-"clone children") — in a shared page made at its first fork, which each child
-enters *itself* into before it runs a guest instruction — so its death, and
-its `SIGCHLD`, cannot come before its entry — and consults it where the
-difference shows: the capture handler turns the host's `SIGCHLD` for a clone
+"clone children") — in a shared page made at its first fork, where it claims an
+entry before each host fork and whichever side of the fork is there first puts
+the pid in: the child before it runs a guest instruction, so its death, and its
+`SIGCHLD`, do not come before its entry, and the parent, before any other thread
+of its goes on, for a child killed before it got that far (the watcher, below,
+waits for a child being born to be known, `clonekid_unknown`). A child used to
+claim the entry too. One `SIGKILL`ed the moment `clone` returned was then no
+clone child to anyone, its death a `SIGCHLD`, and was counted as being born ever
+after; and two born at once in a process that had reaped a table's worth of them
+went for the same entry, the loser going without
+(`tests/arm64emu/chroot/fixtures/clonebirth.c`). The table is consulted where
+the difference shows: the capture handler turns the host's `SIGCHLD` for a clone
 child into the child's own signal, or drops it (`clonekid_exit_signal`, with
 `SIGCHLD` kept caught while such a child is to signal, since a `SIGCHLD` at its
 default is discarded as it is sent); and a wait that *names* the child —
@@ -1556,7 +1564,7 @@ its answer is the first child ready, whichever kind — a clone child without
 answered from the table instead (`ck_waitid_any`): each child of the kind the
 kernel's rule selects, and of the group, is asked of the host by pid, `WNOHANG`,
 and the first with something to report is the answer; none of that kind at
-all — counting one forked and not yet entered — is `ECHILD`. To block it asks
+all — counting one being forked — is `ECHILD`. To block it asks
 the host for any child's state change without taking it (`WNOWAIT`), so it
 sleeps in the kernel and a signal ends it as it would, and goes round again;
 a ready child of the other kind makes that return at once, and the wait then
@@ -1571,7 +1579,7 @@ clone child: a parent that ignores `SIGCHLD` or set `SA_NOCLDWAIT` has its
 children reaped at their death — by the kernel, only those whose death signal
 is `SIGCHLD`, and by the host, which knows every child as one of those, all of
 them. So while a clone child is about (`clonekids_any`, counting a child from
-the fork, before it has entered itself), such a parent's `SIGCHLD` is caught
+before the fork), such a parent's `SIGCHLD` is caught
 rather than handed to the host to act on, the capture reaps the ordinary
 children itself, and a wait that gets to one first passes it by
 (`chld_autoreaped`), as a kernel's wait never sees it. The clone child used to
@@ -1626,17 +1634,44 @@ hand-back may have been dropped behind it, and whoever took it sends it again,
 under the same token, before going on (`cw_resend`; the slot is claimed once,
 so one that was not dropped is no second notice). And a thread that unblocks
 `SIGCHLD` has a pending one before it goes on, as the kernel delivers it before
-the unblocking call returns, and finds it in a `sigpending`, a `sigtimedwait`
-or a `signalfd` read that does not wait: what the watcher has in hand is waited
-for (`sig_chld_sync`). A flag it sets once it has one (`cw_hold`) is not enough
-for that -- the host gives it the signal inside its `rt_sigtimedwait`, and a
-loaded host is likeliest to preempt it on the way out -- so while it is in
-there (`cw_turn`) it is called out and its answer waited for.
+the unblocking call returns, and finds it in a `sigpending`, a `sigtimedwait`,
+a `signalfd` read or a `poll` of one that does not wait: every `SIGCHLD` the
+host sent before the call is waited for to be judged, whether still pending or
+in the watcher's hand (`sig_chld_sync`), a clone child's own signal, which is
+sent only then, with it. A flag the watcher sets once it has one (`cw_hold`) is
+not enough for that -- the host gives it the signal inside its
+`rt_sigtimedwait`, and a loaded host is likeliest to preempt it on the way out
+-- so while it is in there (`cw_turn`) it is called out and its answer waited
+for.
 `tests/arm64emu/chroot/fixtures/chldbehind.c` asks for each, a second time with
 the watcher held 40 ms at every notice (`ARM64EMU_SIGCHLD_WATCH_DELAY`, the
 `slow-watcher tier` row). A wait that reaps a clone child before anything took its
 notice sends it as it reaps (`clonekid_reaped`): the kernel's went at the
 death, before any wait could see it. Each notice goes once (`clonekid_tell`).
+
+The host's coalescing takes more than that, for it keeps one `SIGCHLD` of
+however many deaths, where the kernel had a clone child's own signal, and the
+`SIGCHLD` of an ordinary child, each to itself. Whoever takes a `SIGCHLD`
+therefore looks for what went behind it (`chld_judged`). Clone children dead
+with nothing sent for them have their signals sent there and then
+(`clonekids_tell_dead`): of several killed together only the first used to be
+told of, and the others' signals came when they were waited for -- never, to a
+parent that waited for the signal first. And where the one taken was none of
+the guest's, an ordinary child that died a moment after the clone child it was
+for is told of in its place (`chld_behind`); its `SIGCHLD` used to be lost. For
+that the table keeps, while the watcher runs, which ordinary children's deaths a
+`SIGCHLD` of the guest's accounts for: its own, or one it rightly went behind
+(`chld_accounted`), since of children that died together the kernel tells once,
+and a clone child's death later on must tell of none of them again. One that a
+wait reaps before anybody looked is asked about by the wait (`ck_chld_owed`). A
+stop or a continue that went behind a clone child's death is not looked for: its
+notice stays lost, and a wait finds it. Nor is one lost to another's being
+discarded: a caught signal whose default is to be ignored is dropped where it
+would be delivered, as `get_signal` drops it. It used to be raised again with
+the host's own default in place for a moment, as a stop still is, and a child
+that died in that moment had its `SIGCHLD` discarded by the host, a clone
+child's own signal with it. `tests/arm64emu/chroot/fixtures/clonebirth.c`.
+
 The capture hands a clone child's signal that its own thread blocks to the
 process too (`rq_put_quick`), and a `signalfd` read drops a record that is no
 guest's — reading again, so a blocking read blocks and an `O_NONBLOCK` one

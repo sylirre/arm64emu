@@ -1231,10 +1231,23 @@ static void vfork_parent_wait(CPU *c, struct VforkBox *b, pid_t child) {
  * death like an ordinary child where the parent asks for that, though the
  * waits still take it for the clone child it is (ck_notice_sig).
  *
- * The table is a shared page, made at the process's first fork, so that each
- * child enters ITSELF before it runs a guest instruction: its death, and so
- * its SIGCHLD, cannot come before its entry, however the parent's threads are
- * scheduled -- nor can a wait for any child miss it. A reaped clone child's
+ * An entry is claimed by the parent before the host fork, with all there is to
+ * know but the pid (CK_BORN), and made live by whichever side of the fork
+ * gets there first: the table is a shared page, made at the process's first
+ * fork, so a child enters its own pid before it runs a guest instruction, and
+ * its death, and so its SIGCHLD, does not come before its entry however the
+ * parent's threads are scheduled -- nor can a wait for any child miss it. A
+ * child killed before it got that far is entered by the parent, before any
+ * other thread of the guest's goes on, and the SIGCHLD watcher, which the fork
+ * lets go a moment earlier, asks about a SIGCHLD that names nobody once the
+ * child being born is known (clonekid_unknown). The counts are the parent's
+ * alone, which survives the fork. A child used to do all of it, claim
+ * included: one killed the moment it was born was then no clone child to
+ * anyone -- its death came as a SIGCHLD -- and was counted as being born ever
+ * after, a child to every wait; and two born at once, late in a process that
+ * has reaped a table's worth of them, went for the same entry, of which the
+ * loser had none (tests/arm64emu/chroot/fixtures/clonebirth.c). A reaped clone
+ * child's
  * entry stays, marked, because its SIGCHLD may still be on its way to a
  * thread when a wait reaps it; a new child under the same pid clears it, and
  * a child that needs a slot takes the oldest such one. An ordinary child's
@@ -1249,23 +1262,33 @@ static void vfork_parent_wait(CPU *c, struct VforkBox *b, pid_t child) {
  * pidfd probe is the everyday clone child: a CLONE_PIDFD vfork child with exit
  * signal 0, waited for through its pidfd with __WCLONE. */
 #define CK_MAX 256
-enum { CK_FREE = 0, CK_CLAIMING, CK_LIVE, CK_REAPED };
+enum { CK_FREE = 0, CK_CLAIMING, CK_BORN, CK_LIVE, CK_REAPED };
 /* `sig` SIGCHLD is an ordinary child, anything else a clone child; `pgen`
  * the parent's image_gen when it was forked (ck_notice_sig); `told` its
- * death's notice has gone (clonekid_tell). */
+ * death's notice has gone (clonekid_tell) -- or, of a child whose notice is
+ * SIGCHLD, while the watcher runs: 1 when a SIGCHLD of the guest's accounts
+ * for the death, its own or one it went behind, and 2 when one was sent for it
+ * here, the host's having gone behind one that was none of the guest's, so
+ * that the host's, should it come after all, is a second (clonekid_chld_next,
+ * ck_chld_owed). */
 struct CloneKid { s32 pid; s32 sig; u32 state; u32 age; u32 pgen; u32 told; };
 struct CloneKids {
     u32 age;                     /* reap counter: the oldest reaped slot goes first */
-    u32 nlive;                   /* clone children in CK_LIVE, for the fast paths */
+    u32 nlive;                   /* clone children in CK_LIVE, for the fast
+                                  * paths; `nborn` until the parent counts one
+                                  * (ck_clones) */
     u32 nbirth;                  /* children with a death signal of their own
-                                  * forked but not yet entered: SIGCHLD must be
-                                  * caught for them already (clonekids_signalling) */
-    u32 nborn;                   /* every clone child forked but not yet entered:
-                                  * the host must not reap it at its death
-                                  * already (clonekids_any) */
-    u32 nordborn;                /* ordinary children forked but not yet
-                                  * entered: a wait for any child must count
-                                  * them already (ck_waitid_any) */
+                                  * being forked: SIGCHLD must be caught for
+                                  * them already (clonekids_signalling) */
+    u32 nborn;                   /* every clone child being forked: the host
+                                  * must not reap it at its death already
+                                  * (clonekids_any) */
+    u32 nordborn;                /* ordinary children being forked: a wait for
+                                  * any child must count them already
+                                  * (ck_waitid_any) */
+    u32 nmade;                   /* the host fork is being made, or has been and
+                                  * its child is not entered by us yet
+                                  * (clonekid_unknown) */
     u32 lost;                    /* an ordinary child found no slot: the table
                                   * no longer holds every child */
     struct CloneKid e[CK_MAX];
@@ -1288,9 +1311,9 @@ static int ck_notice_sig(const struct CloneKid *k) {
     return k->sig;
 }
 
-/* This process's table, made before its first child is forked (the child
- * enters itself into it). Under task_lock: two threads forking at once must
- * not each map one. */
+/* This process's table, made before its first child is forked (which needs an
+ * entry by then). Under task_lock: two threads forking at once must not each
+ * map one. */
 static struct CloneKids *clonekids_ensure(struct Machine *m) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
     if (t) return t;
@@ -1316,8 +1339,9 @@ static int ck_drop_stale(struct CloneKid *k) {
                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
-/* A child of this exit signal forked (+1, by the parent, before the fork) or
- * entered, or never born (-1). */
+/* A child of this exit signal is being forked (+1), or has been and is in the
+ * table, or was never born (-1): the parent's to say, before the fork and
+ * after it. */
 static void ck_birth(struct CloneKids *t, int exitsig, int d) {
     if (!t) return;
     if (exitsig == SIGCHLD) {
@@ -1328,30 +1352,36 @@ static void ck_birth(struct CloneKids *t, int exitsig, int d) {
     __atomic_add_fetch(&t->nborn, (u32)d, __ATOMIC_ACQ_REL);
 }
 
-/* Child side: enter ourselves into the table the parent made. */
-static void clonekid_enter(struct Machine *m, int exitsig) {
+/* Has the process a clone child, one being forked included? */
+static int ck_clones(struct CloneKids *t) {
+    return __atomic_load_n(&t->nborn, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE);
+}
+
+static int ck_take(struct CloneKid *k, u32 from) {
+    return __atomic_load_n(&k->state, __ATOMIC_RELAXED) == from &&
+           __atomic_compare_exchange_n(&k->state, &from, CK_CLAIMING, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+/* Parent side, before the fork: an entry for the child about to be made. Its
+ * number, or -1 where there is none to be had. Another thread may be forking
+ * too, and take the entry chosen here first: then the next one. */
+static int clonekid_claim(struct Machine *m, int exitsig) {
     struct CloneKids *t = m->clonekids;
-    if (!t) return;                            /* the parent could not map one */
+    if (!t) return -1;                         /* the page could not be mapped */
     int slot = -1;
-    for (int i = 0; i < CK_MAX && slot < 0; i++) {
-        u32 f = CK_FREE;
-        if (__atomic_compare_exchange_n(&t->e[i].state, &f, CK_CLAIMING, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            slot = i;
-    }
-    /* Full: an ordinary sibling's entry whose pid is gone altogether -- it
-     * was reaped where no wait saw it, and nothing now has the number. */
+    for (int i = 0; i < CK_MAX && slot < 0; i++)
+        if (ck_take(&t->e[i], CK_FREE)) slot = i;
+    /* Full: an ordinary child's entry whose pid is gone altogether -- it was
+     * reaped where no wait saw it, and nothing now has the number. */
     for (int i = 0; i < CK_MAX && slot < 0; i++) {
         struct CloneKid *k = &t->e[i];
-        if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) != CK_LIVE ||
-            k->sig != SIGCHLD || kill((pid_t)k->pid, 0) == 0 || errno != ESRCH)
-            continue;
-        u32 l = CK_LIVE;
-        if (__atomic_compare_exchange_n(&k->state, &l, CK_CLAIMING, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) == CK_LIVE && k->sig == SIGCHLD &&
+            kill((pid_t)k->pid, 0) != 0 && errno == ESRCH && ck_take(k, CK_LIVE))
             slot = i;
     }
-    if (slot < 0) {
+    while (slot < 0) {
         /* ...then the reaped one reaped longest ago, whose SIGCHLD has surely
          * been taken by now. */
         int best = -1;
@@ -1362,59 +1392,128 @@ static void clonekid_enter(struct Machine *m, int exitsig) {
                 best = i;
                 best_age = t->e[i].age;
             }
-        u32 r = CK_REAPED;
-        if (best >= 0 &&
-            __atomic_compare_exchange_n(&t->e[best].state, &r, CK_CLAIMING, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            slot = best;
+        if (best < 0) break;
+        if (ck_take(&t->e[best], CK_REAPED)) slot = best;
     }
     if (slot < 0) {
         if (exitsig == SIGCHLD) {
             __atomic_store_n(&t->lost, 1, __ATOMIC_RELEASE);   /* clonekid_wait_note */
-            return;
+            return -1;
         }
         static const char msg[] = "arm64emu: too many clone children at once; "
                                   "one reports its death with SIGCHLD\n";
         emu_notice(msg, sizeof msg - 1);
-        return;
+        return -1;
     }
-    t->e[slot].pid = (s32)getpid();
-    t->e[slot].sig = exitsig;
-    t->e[slot].pgen = __atomic_load_n(&m->image_gen, __ATOMIC_ACQUIRE);   /* the parent's */
-    t->e[slot].told = 0;
-    if (exitsig != SIGCHLD) __atomic_add_fetch(&t->nlive, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&t->e[slot].state, CK_LIVE, __ATOMIC_RELEASE);
+    struct CloneKid *k = &t->e[slot];
+    k->pid = 0;
+    k->sig = exitsig;
+    k->pgen = __atomic_load_n(&m->image_gen, __ATOMIC_ACQUIRE);
+    k->told = 0;
+    __atomic_store_n(&k->state, CK_BORN, __ATOMIC_RELEASE);
+    return slot;
 }
 
-/* Every fork child, first thing, in its parent's table (inherited, shared):
- * an entry under our pid is stale now -- a reaped clone child's, or an
- * ordinary child's nobody saw reaped: the pid is ours, and the SIGCHLD our
- * death sends is ours -- and we enter ourselves. Both before any guest code,
- * so before this child can die. Then the parent's table is dropped: it is not
- * ours to add our own children to. */
-static void clonekids_child_start(struct Machine *m, int exitsig) {
-    struct CloneKids *t = m->clonekids;
-    if (!t) return;
-    s32 me = (s32)getpid();
+/* Both sides, after the fork: the entry claimed for child `pid` is its. Any
+ * other under that pid is stale now -- a reaped clone child's, or an ordinary
+ * child's nobody saw reaped: the pid is this child's, and so is the SIGCHLD its
+ * death sends. */
+static void clonekid_enter(struct CloneKids *t, int slot, s32 pid) {
     for (int i = 0; i < CK_MAX; i++) {
         struct CloneKid *k = &t->e[i];
-        if (__atomic_load_n(&k->pid, __ATOMIC_RELAXED) != me) continue;
+        if (i == slot || __atomic_load_n(&k->pid, __ATOMIC_RELAXED) != pid) continue;
         u32 r = CK_REAPED;
         if (!__atomic_compare_exchange_n(&k->state, &r, CK_FREE, false,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
             k->sig == SIGCHLD)
             ck_drop_stale(k);
     }
-    clonekid_enter(m, exitsig);
+    if (slot < 0) return;
+    u32 b = CK_BORN;
+    __atomic_store_n(&t->e[slot].pid, pid, __ATOMIC_RELAXED);
+    __atomic_compare_exchange_n(&t->e[slot].state, &b, CK_LIVE, false,
+                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+static void ck_tell(struct CloneKid *k, int quick);
+static int ck_dead_untold(const struct CloneKid *k, int chld, siginfo_t *x, KRusage *ru);
+static u64 ck_times(const KRusage *ru);
+
+/* The SIGCHLD of dead child `k`, `pid`, is owed to the guest unless one it got
+ * accounts for it: with every one the host sent judged (sig_chld_sync), a
+ * death still not accounted for went behind one that was none of the guest's,
+ * where nobody looked for it -- no zombie any more, a wait having reaped it
+ * first, or in no table yet. Ordinary context. */
+static void ck_chld_owed(struct CloneKid *k, s32 pid, int code, int status, u64 times) {
+    if (!sig_chld_watched() || __atomic_load_n(&k->told, __ATOMIC_ACQUIRE)) return;
+    sig_chld_sync();
+    u32 z = 0;
+    if (__atomic_load_n(&k->pid, __ATOMIC_ACQUIRE) == pid &&
+        __atomic_compare_exchange_n(&k->told, &z, 2, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        sig_send_chld_late(code, status, pid, times);
+}
+
+/* An ordinary child just forked, with everything let go again: dead already,
+ * maybe, and its SIGCHLD gone behind another before it was in the table. */
+static void clonekid_chld_born(struct CloneKids *t, int slot) {
+    siginfo_t x;
+    KRusage ru;
+    if (t && slot >= 0 && sig_chld_watched() && ck_dead_untold(&t->e[slot], 1, &x, &ru) > 0)
+        ck_chld_owed(&t->e[slot], (s32)x.si_pid, x.si_code, x.si_status, ck_times(&ru));
+}
+
+/* The parent, once the host fork has returned `pid` (-1: no child), with the
+ * other guest threads still held: the child's entry, if the child has not made
+ * it yet, and the counts. */
+static void clonekid_forked(struct CloneKids *t, int slot, int exitsig, s32 pid) {
+    if (!t) return;
+    if (pid > 0) {
+        clonekid_enter(t, slot, pid);
+        __atomic_sub_fetch(&t->nmade, 1, __ATOMIC_ACQ_REL);
+        if (slot >= 0 && exitsig != SIGCHLD)
+            __atomic_add_fetch(&t->nlive, 1, __ATOMIC_ACQ_REL);
+    } else if (slot >= 0) {
+        __atomic_store_n(&t->e[slot].state, CK_FREE, __ATOMIC_RELEASE);
+    }
     ck_birth(t, exitsig, -1);
+    /* Dead already, its SIGCHLD gone behind another child's that was taken
+     * while this one was in no table yet: nobody else will say so. */
+    if (pid > 0 && slot >= 0) ck_tell(&t->e[slot], 0);
+}
+
+/* Every fork child, first thing, in its parent's table (inherited, shared):
+ * before any guest code, so before this child can die of its own. Then the
+ * parent's table is dropped: it is not ours to add our own children to. */
+static void clonekids_child_start(struct Machine *m, int slot) {
+    struct CloneKids *t = m->clonekids;
+    if (!t) return;
+    clonekid_enter(t, slot, (s32)getpid());
     m->clonekids = NULL;
     munmap(t, sizeof *t);
+}
+
+/* A child has just been forked, and `pid` is nobody the table has: it may be
+ * that child, killed before it could enter itself. The count is looked at
+ * first: a child is in the table before it leaves it. Only from the host fork
+ * on, when the forking thread waits for nobody: before it, it waits for the
+ * others to hold, one of which may be waiting for who asks here -- and a pid
+ * nobody knows is no rarity, an ordinary child's entry going as it is
+ * reaped. */
+int clonekid_unknown(s32 pid) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    if (!t || !__atomic_load_n(&t->nmade, __ATOMIC_ACQUIRE)) return 0;
+    for (int i = 0; i < CK_MAX; i++) {
+        u32 st = __atomic_load_n(&t->e[i].state, __ATOMIC_ACQUIRE);
+        if ((st == CK_LIVE || st == CK_REAPED) && t->e[i].pid == pid) return 0;
+    }
+    return 1;
 }
 
 /* Has this process a clone child it has not reaped? */
 static int clonekids_live(struct Machine *m) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-    return t && __atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE) != 0;
+    return t && ck_clones(t);
 }
 
 /* The live entry for child `pid`, of either kind, or NULL. */
@@ -1431,7 +1530,7 @@ static struct CloneKid *ck_entry(struct Machine *m, s32 pid) {
 /* The live entry for `pid` if it is a clone child, or NULL. */
 static struct CloneKid *clonekid_live(struct Machine *m, s32 pid) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-    if (!t || !__atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE)) return NULL;
+    if (!t || !ck_clones(t)) return NULL;
     for (int i = 0; i < CK_MAX; i++)
         if (__atomic_load_n(&t->e[i].state, __ATOMIC_ACQUIRE) == CK_LIVE &&
             t->e[i].pid == pid && t->e[i].sig != SIGCHLD)
@@ -1446,22 +1545,29 @@ static struct CloneKid *clonekid_live(struct Machine *m, s32 pid) {
  * a child found gone, of whose death nothing is known -- is the notice's to
  * send if nobody sent it yet: a wait can get to the child before its
  * SIGCHLD has been taken from the host, and the kernel's notice went at the
- * death, before any wait could see it. */
+ * death, before any wait could see it. So with a SIGCHLD nobody can find any
+ * more (ck_chld_owed); an entry one was sent for stays as a clone child's
+ * does, for the host's own. */
 static void clonekid_reaped(struct Machine *m, s32 pid, int code, int status, u64 times) {
     struct CloneKid *k = ck_entry(m, pid);
     if (!k) return;
-    if (k->sig == SIGCHLD) { ck_drop_stale(k); return; }
     int es = ck_notice_sig(k);
+    if (code > 0 && es == SIGCHLD) ck_chld_owed(k, pid, code, status, times);
+    if (k->sig == SIGCHLD && __atomic_load_n(&k->told, __ATOMIC_ACQUIRE) != 2) {
+        ck_drop_stale(k);
+        return;
+    }
     u32 z = 0;
     if (code > 0 && ck_signals(es) &&
         __atomic_compare_exchange_n(&k->told, &z, 1, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        sig_send_clone_notice(es, code, status, pid, times);
+        sig_send_clone_notice(es, code, status, pid, times, 0);
     struct CloneKids *t = m->clonekids;
     k->age = __atomic_add_fetch(&t->age, 1, __ATOMIC_RELAXED);
     u32 l = CK_LIVE;
     if (!__atomic_compare_exchange_n(&k->state, &l, CK_REAPED, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ||
+        k->sig == SIGCHLD)
         return;
     __atomic_sub_fetch(&t->nlive, 1, __ATOMIC_ACQ_REL);
     sig_host_update(m, SIGCHLD);   /* maybe the last, of either kind */
@@ -1471,7 +1577,7 @@ int clonekids_signalling(void) {
     struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
     if (!t) return 0;
     if (__atomic_load_n(&t->nbirth, __ATOMIC_ACQUIRE)) return 1;
-    if (!__atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE)) return 0;
+    if (!ck_clones(t)) return 0;
     for (int i = 0; i < CK_MAX; i++)
         if (__atomic_load_n(&t->e[i].state, __ATOMIC_ACQUIRE) == CK_LIVE &&
             ck_signals(ck_notice_sig(&t->e[i])))
@@ -1481,8 +1587,7 @@ int clonekids_signalling(void) {
 
 int clonekids_any(void) {
     struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
-    return t && (__atomic_load_n(&t->nborn, __ATOMIC_ACQUIRE) ||
-                 __atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE));
+    return t && ck_clones(t);
 }
 
 int clonekid_exit_signal(s32 pid) {
@@ -1514,37 +1619,109 @@ int clonekid_tell(s32 pid) {
     return 1;
 }
 
-void clonekids_tell_dead(void) {
+/* Is `k` a child that is dead, with its notice still to send: a clone child's
+ * own signal or, `chld`, a SIGCHLD? A look that takes nothing -- with the
+ * zombie's accounting, which waitid's siginfo does not carry: its own and its
+ * reaped children's, where the kernel's notice has its own alone. Not one that
+ * a tracer has to collect first, whose notice is not due before its release
+ * (signal.c, chld_released). -1 for one that is no child of ours any more. */
+static int ck_dead_untold(const struct CloneKid *k, int chld, siginfo_t *x, KRusage *ru) {
+    if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) != CK_LIVE ||
+        __atomic_load_n(&k->told, __ATOMIC_ACQUIRE))
+        return 0;
+    int es = ck_notice_sig(k);
+    if (chld ? es != SIGCHLD : !ck_signals(es)) return 0;
+    s32 pid = k->pid;
+    memset(x, 0, sizeof *x);
+    memset(ru, 0, sizeof *ru);
+    if (syscall(SYS_waitid, P_PID, (id_t)pid, x, WEXITED | WNOHANG | WNOWAIT, ru) != 0)
+        return errno == ECHILD ? -1 : 0;
+    return x->si_pid == pid && !ptrace_death_held(pid, 0) &&
+           (proctab_jc_art(pid) & (JCA_DEATH_HELD | JCA_DEATH_FREE)) != JCA_DEATH_HELD;
+}
+
+/* A zombie's CPU time as a notice packs it (sig_cld_times_tv). */
+static u64 ck_times(const KRusage *ru) {
+    u64 ut = (u64)ru->utime_sec * 100 + (u64)ru->utime_usec / 10000;
+    u64 st = (u64)ru->stime_sec * 100 + (u64)ru->stime_usec / 10000;
+    return (ut > 0xffffffffu ? 0xffffffffu : ut) << 32 | (st > 0xffffffffu ? 0xffffffffu : st);
+}
+
+/* The children from entry `i` on that are dead and whose SIGCHLD nothing
+ * accounts for yet: accounted for now, and the next such zombie's death in `x`
+ * and `ru`, with the entry to go on from; 0 when there is none left. `owed`,
+ * because the guest is about to be sent one for it, a SIGCHLD that was none of
+ * its own having been taken; else by one it is getting. That one accounts for
+ * a child a wait has reaped just now as well; one owed is the wait's to send
+ * (ck_chld_owed). */
+int clonekid_chld_next(int i, int owed, siginfo_t *x, KRusage *ru) {
     struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
-    if (!t || !__atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE)) return;
-    for (int i = 0; i < CK_MAX; i++) {
+    for (; t && i < CK_MAX; i++) {
         struct CloneKid *k = &t->e[i];
-        if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) != CK_LIVE ||
-            __atomic_load_n(&k->told, __ATOMIC_ACQUIRE))
-            continue;
-        int es = ck_notice_sig(k);
-        if (!ck_signals(es)) continue;
-        /* A look that takes nothing -- with the zombie's accounting, which
-         * waitid's siginfo does not carry: its own and its reaped
-         * children's, where the kernel's notice has its own alone. */
-        siginfo_t x;
-        KRusage ru;
-        memset(&x, 0, sizeof x);
-        memset(&ru, 0, sizeof ru);
-        if (syscall(SYS_waitid, P_PID, (id_t)k->pid, &x,
-                    WEXITED | WNOHANG | WNOWAIT, &ru) != 0 ||
-            x.si_pid != k->pid)
-            continue;
+        int dead = ck_dead_untold(k, 1, x, ru);
         u32 z = 0;
-        if (!__atomic_compare_exchange_n(&k->told, &z, 1, false,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        if (!dead || (dead < 0 && owed) ||
+            !__atomic_compare_exchange_n(&k->told, &z, owed ? 2 : 1, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ||
+            dead < 0)
             continue;
-        u64 ut = (u64)ru.utime_sec * 100 + (u64)ru.utime_usec / 10000;
-        u64 stt = (u64)ru.stime_sec * 100 + (u64)ru.stime_usec / 10000;
-        sig_send_clone_notice(es, x.si_code, x.si_status, k->pid,
-                              (ut > 0xffffffffu ? 0xffffffffu : ut) << 32 |
-                              (stt > 0xffffffffu ? 0xffffffffu : stt));
+        s32 pid = (s32)x->si_pid;
+        if (owed && (proctab_jc_art(pid) & JCA_DEATH_FREE) &&
+            (proctab_jc_art_or(pid, JCA_DEATH_TOLD) & JCA_DEATH_TOLD))
+            continue;   /* its release was told of (signal.c, chld_released) */
+        return i + 1;
     }
+    return 0;
+}
+
+/* The host's SIGCHLD for the death of `pid` is the guest's to have: 1, and the
+ * death is accounted for from here on, before whoever looks at the same moment
+ * finds it owed; 0 when one was sent for it here already. */
+int clonekid_chld_claim(s32 pid) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    for (int i = 0; t && i < CK_MAX; i++) {
+        struct CloneKid *k = &t->e[i];
+        u32 st = __atomic_load_n(&k->state, __ATOMIC_ACQUIRE), told = 0;
+        if ((st != CK_LIVE && st != CK_REAPED) || k->pid != pid) continue;
+        return ck_notice_sig(k) != SIGCHLD ||
+               __atomic_compare_exchange_n(&k->told, &told, 1, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+               told != 2;
+    }
+    return 1;
+}
+
+int clonekids_dead_untold(void) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    if (!t || !ck_clones(t)) return 0;
+    siginfo_t x;
+    KRusage ru;
+    for (int i = 0; i < CK_MAX; i++)
+        if (ck_dead_untold(&t->e[i], 0, &x, &ru) > 0) return 1;
+    return 0;
+}
+
+/* `k`'s notice, if it is a clone child that is dead and has none yet. */
+static void ck_tell(struct CloneKid *k, int quick) {
+    siginfo_t x;
+    KRusage ru;
+    u32 z = 0;
+    if (ck_dead_untold(k, 0, &x, &ru) <= 0 ||
+        !__atomic_compare_exchange_n(&k->told, &z, 1, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    if (sig_send_clone_notice(ck_notice_sig(k), x.si_code, x.si_status, (s32)x.si_pid,
+                              ck_times(&ru), quick) != 0 && quick)
+        /* No way to send it from a signal handler: whoever looks next. */
+        __atomic_store_n(&k->told, 0, __ATOMIC_RELEASE);
+    else if (proctab_jc_art((s32)x.si_pid) & JCA_DEATH_FREE)
+        proctab_jc_art_mark((s32)x.si_pid, JCA_DEATH_TOLD);   /* its release waits for it */
+}
+
+void clonekids_tell_dead(int quick) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    if (!t || !ck_clones(t)) return;
+    for (int i = 0; i < CK_MAX; i++) ck_tell(&t->e[i], quick);
 }
 
 /* A wait's options as the host is to be asked them. To the host every child
@@ -1577,7 +1754,7 @@ static int clonekid_wait_ok(struct Machine *m, s32 pid, u32 opts, u32 *host_opts
  * (it holds every child)? Then ck_waitid_any answers it. */
 static int ck_wait_any_here(struct Machine *m, u32 opts) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-    return t && !(opts & G_WALL) && __atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE) &&
+    return t && !(opts & G_WALL) && ck_clones(t) &&
            !__atomic_load_n(&t->lost, __ATOMIC_ACQUIRE);
 }
 
@@ -1585,7 +1762,7 @@ static int ck_wait_any_here(struct Machine *m, u32 opts) {
  * (see above), and the host is asked as it always was. Once per process. */
 static void clonekid_wait_note(struct Machine *m, u32 opts) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-    if (!t || (opts & G_WALL) || !__atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE) ||
+    if (!t || (opts & G_WALL) || !ck_clones(t) ||
         !__atomic_load_n(&t->lost, __ATOMIC_ACQUIRE))
         return;
     static char warned;
@@ -1639,12 +1816,12 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
     int nap_ms = 10;
     for (;;) {
         struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-        /* A child forked and not yet entered is one all the same: the
-         * kernel's wait finds it the moment fork returns. Counted before the
-         * table is looked at: a child enters itself (CK_LIVE) before it drops
-         * the count, so one entering while the table is looked at is in the
-         * one or the other -- counted after, it could be in neither, and the
-         * wait ECHILD with that child alive. */
+        /* A child being forked is one all the same: the kernel's wait finds it
+         * the moment fork returns. Counted before the table is looked at: a
+         * child is entered (CK_LIVE) before the count drops, so one entered
+         * while the table is looked at is in the one or the other -- counted
+         * after, it could be in neither, and the wait ECHILD with that child
+         * alive. */
         int any = t &&
             (((opts & (G_WALL | G_WCLONE)) && __atomic_load_n(&t->nborn, __ATOMIC_ACQUIRE)) ||
              ((opts & G_WALL || !(opts & G_WCLONE)) &&
@@ -2484,18 +2661,19 @@ SYSDEF(clone) {
                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (box == MAP_FAILED) { proctab_release(rsv); return (u64)(s64)-ENOMEM; }
     }
-    /* Every child enters itself into our table of them, which must exist
-     * before it does (see "clone children"). A clone child that is to report
-     * its death with a signal of its own needs SIGCHLD caught to turn into it
-     * -- from now, since a SIGCHLD at its default is discarded as it is sent,
-     * and this child might die before we run again; it drops the count itself
-     * once its entry is there to keep SIGCHLD caught instead. And the host's
+    /* Every child has an entry in our table of them, claimed before it exists
+     * (see "clone children"). A clone child that is to report its death with a
+     * signal of its own needs SIGCHLD caught to turn into it -- from now,
+     * since a SIGCHLD at its default is discarded as it is sent, and this
+     * child might die before we run again; the count keeps it caught until the
+     * entry does. And the host's
      * SIGCHLD for a clone child's death must be taken even while the guest
      * blocks SIGCHLD -- by the watcher, running before the child does
      * (signal.c, "the SIGCHLD watcher"). */
     int exitsig = (int)(flags & G_CSIGNAL);
     struct CloneKids *ck = clonekids_ensure(m);
     ck_birth(ck, exitsig, 1);
+    int ck_slot = clonekid_claim(m, exitsig);
     if (ck && exitsig != SIGCHLD) {
         sig_host_update(m, SIGCHLD);
         sig_chld_watch();
@@ -2508,7 +2686,7 @@ SYSDEF(clone) {
         if (r < 0) {
             if (box) munmap(box, VF_BOX_SIZE);
             proctab_release(rsv);
-            ck_birth(ck, exitsig, -1);
+            clonekid_forked(ck, ck_slot, exitsig, -1);
             if (ck && exitsig != SIGCHLD) sig_host_update(m, SIGCHLD);
             return (u64)(s64)r;
         }
@@ -2530,11 +2708,15 @@ SYSDEF(clone) {
     if (e == 0) {
         emu_fork_check("the guest fork/clone syscall");
         u64 held = sig_hold_all();    /* until sig_fork_child, in the child */
+        if (ck) __atomic_add_fetch(&ck->nmade, 1, __ATOMIC_ACQ_REL);
         pid = fork();
         e = errno;
         if (pid != 0) {
+            if (pid > 0) clonekid_forked(ck, ck_slot, exitsig, (s32)pid);
+            else if (ck) __atomic_sub_fetch(&ck->nmade, 1, __ATOMIC_ACQ_REL);
             fork_unquiesce(m);
             sig_release(held);
+            if (pid > 0 && exitsig == SIGCHLD) clonekid_chld_born(ck, ck_slot);
         }
     }
     if (pid < 0) {
@@ -2542,12 +2724,12 @@ SYSDEF(clone) {
         if (box) munmap(box, VF_BOX_SIZE);
         proctab_release(rsv);
         if (pidfd_slot >= 0) fdheld_close(pidfd_slot);
-        ck_birth(ck, exitsig, -1);
+        clonekid_forked(ck, ck_slot, exitsig, -1);
         if (ck && exitsig != SIGCHLD) sig_host_update(m, SIGCHLD);
         return (u64)(s64)-e;
     }
     if (pid == 0) {
-        clonekids_child_start(m, exitsig);   /* before anything can end us */
+        clonekids_child_start(m, ck_slot);   /* before anything can end us */
         if (pidfd_slot >= 0) fdheld_close(pidfd_slot);   /* the parent's */
         proctab_slot_adopt(rsv);          /* the slot our parent reserved */
         /* seccomp survives fork, but the reservation was zeroed before it, so
