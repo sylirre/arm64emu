@@ -2491,7 +2491,10 @@ returned before `strace` had heard of its child's exit. So
   its watcher is still handing back (`sig_chld_settle`). A parent the tracer
   holds in a stop so takes its `SIGCHLD` first when it is resumed; it used to
   be past the next `execve` by then, which lost the notice
-  (`tests/arm64emu/chroot/ptrace/chldorder.c`). The death of a tracer that is the
+  (`tests/arm64emu/chroot/ptrace/chldorder.c`). While the
+  collection waits, the death is still on the link, and is that wait's alone
+  (`pt_claim_death`): another thread of the tracer's in a wait of its own was
+  given the same death again (`tests/arm64emu/chroot/ptrace/deathonce.c`). The death of a tracer that is the
   parent's own child releases its held children first, as `exit_ptrace` does
   before the tracer's own notice — which then finds `SIGCHLD` pending already
   (`ptrace_tracer_died`). The watcher's look can release them as the tracer

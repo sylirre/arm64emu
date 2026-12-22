@@ -168,6 +168,8 @@ typedef struct {
                           * for this before it kicks the tracee) */
     u32 released;        /* the death held back from it has been released to
                           * it, once (pt_release_held) */
+    s32 collected;       /* the tracee, once a wait of its tracer's has its
+                          * death: no other wait's (pt_claim_death) */
     s32 pgid;            /* the tracee's process group as of its last stop or
                           * death (claimed with the one it had): what a wait
                           * for a group asks once the task itself is gone */
@@ -397,7 +399,7 @@ static void pt_link_fill(PtLink *e, s32 tgid) {
     e->attach_pending = e->interrupt_pending = 0;
     e->attach_stopped = 0;
     e->death_told = 0;
-    e->rparent = 0; e->rparent_ack = 0; e->released = 0;
+    e->rparent = 0; e->rparent_ack = 0; e->released = 0; e->collected = 0;
     e->trap_notify = 0; e->seize = 0; e->listening = 0;
     memset(&e->ru, 0, sizeof e->ru);   /* never inherit a recycled slot's */
     e->cmd_seq = e->done_seq = 0; e->cmd = PT_CMD_NONE;
@@ -2371,6 +2373,26 @@ static void pt_release_collected(PtLink *e) {
             usleep(100);
 }
 
+/* The death of `t` on link `e` is the calling wait's to report: one wait's
+ * only, as the kernel's is whose cmpxchg moves the zombie out of EXIT_ZOMBIE.
+ * The link stays while the collection waits for the parent, and a second
+ * thread of the tracer in its own wait used to report the same death from it.
+ * `keep`: a look (WNOWAIT), which takes nothing and sees nothing once another
+ * wait has it. The tid is what is claimed, so that a slot freed and filled
+ * again since the caller read it is given back untouched. */
+static int pt_claim_death(PtLink *e, s32 t, int keep) {
+    s32 none = 0;
+    if (keep) return __atomic_load_n(&e->collected, __ATOMIC_ACQUIRE) == 0;
+    if (!__atomic_compare_exchange_n(&e->collected, &none, t, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return 0;
+    if (__atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE) == t &&
+        __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) == (s32)getpid())
+        return 1;
+    __atomic_store_n(&e->collected, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
 int ptrace_death_held(s32 pid, int sure) {
     if (!g_tab || pid <= 0 || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
         return 0;
@@ -2508,6 +2530,7 @@ int ptrace_collect(PtWaitSel sel, int flags, int *status, s32 *outpid, PtRusage 
         /* Synthetic exit of an auto-attached tracee we cannot host-reap. */
         if (st_state == PT_ST_EXITED) {
             if (!(flags & PT_WAIT_EXITS)) continue;
+            if (!pt_claim_death(e, t, flags & PT_WAIT_KEEP)) continue;
             *status = e->exit_status;
             *outpid = t;
             if (ru) *ru = e->ru;   /* before pt_free: the slot is reusable after */
@@ -3015,6 +3038,7 @@ int ptrace_reap_dead(PtWaitSel sel, int keep, int *status, s32 *outpid, PtRusage
          * publishes its exit before it dies, so a second look is conclusive;
          * the publisher's wake (global_gen) sends the wait back to collect. */
         if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_EXITED) continue;
+        if (!pt_claim_death(e, t, keep)) continue;
         *status = SIGKILL;            /* WIFSIGNALED(SIGKILL) */
         *outpid = t;
         /* Killed outright: no guest code ran to stamp a fresh snapshot, so this
