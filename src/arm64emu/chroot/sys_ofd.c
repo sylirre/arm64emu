@@ -439,10 +439,8 @@ int ofd_reopen(CPU *c, int own, int hflags, int *acc, int *fl) {
     if (m->fake_id) {
         Cred cr;
         cred_get(m, &cr);
-        dac = mode_access_ok(cr.fsuid, cr.fsgid, cr.groups, cr.ngroups,
-                             vis_uid(m, (u32)st.st_uid, (u32)st.st_mode),
-                             vis_gid(m, (u32)st.st_gid, (u32)st.st_mode),
-                             (u32)st.st_mode, want);
+        dac = fake_access_ok(m, cr.fsuid, cr.fsgid, cr.groups, cr.ngroups,
+                             &st, want);
     } else {
         dac = mode_access_ok((u32)geteuid(), (u32)getegid(), NULL, 0,
                              (u32)st.st_uid, (u32)st.st_gid, (u32)st.st_mode, want);

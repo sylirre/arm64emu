@@ -538,7 +538,10 @@ that the host would reject succeed. The illusion is confined to what the
 emulator reports. It does not bypass host DAC, so fake-root still cannot
 read a file the host user genuinely cannot and there is no persistent
 per-file ownership database (a `chown` to an arbitrary third uid is accepted
-but not remembered).
+but not remembered). A guest that drops root (`su`, a daemon, apt's `_apt`)
+therefore still sees the files it makes as the fake identity's, and is not
+kept out of root's: `access` and `execve`, like the open itself, go by the
+owner's permission bits on any file the invoking user owns.
 
 ### What works
 

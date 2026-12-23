@@ -1895,14 +1895,14 @@ out:;
 
 /* access(2) for a guest whose credentials are the fake ones (--fake-id).
  *
- * The host cannot answer this. Its identity is the emulator's, and the file's
- * owner as the guest sees it is the REMAPPED owner that every stat reports --
- * so a guest that dropped to a non-root fake uid was told it could write files
- * its own model says belong to fake root, and a guest whose fake groups differ
- * from the host's was judged by the wrong triad entirely. The decision is made
- * here against the guest's credentials, the same way exec_perm_check makes it
- * for execve. Fake root's DAC bypass falls out of mode_access_ok rather than
- * being a special case bolted on after the host's answer.
+ * The host cannot answer this: its identity is the emulator's, so a guest
+ * whose fake groups differ from the host's was judged by the wrong triad, and
+ * fake root by none that knows it is root. The decision is made here against
+ * the guest's credentials (sys.h, fake_access_ok, which says which files are
+ * judged by the owner the guest is shown and which by the invoking user's
+ * bits), the same way exec_perm_check makes it for execve. Fake root's DAC
+ * bypass falls out of it rather than being a special case bolted on after the
+ * host's answer.
  *
  * The host is still asked what the guest model cannot know: whether the file is
  * there at all (the stat), and the refusals that are not about ownership -- a
@@ -1920,12 +1920,8 @@ static u64 access_faked(struct Machine *m, const PathPin *p, int mode, int eff) 
     mfd_stat_fixup(m, proc_own_fd_path(p->host), &st);
     Cred cr;
     cred_get(m, &cr);
-    int r = mode_access_ok(eff ? cr.euid : cr.ruid,
-                           eff ? cr.egid : cr.rgid,
-                           cr.groups, cr.ngroups,
-                           vis_uid(m, (u32)st.st_uid, (u32)st.st_mode),
-                           vis_gid(m, (u32)st.st_gid, (u32)st.st_mode),
-                           (u32)st.st_mode, mode);
+    int r = fake_access_ok(m, eff ? cr.euid : cr.ruid, eff ? cr.egid : cr.rgid,
+                           cr.groups, cr.ngroups, &st, mode);
     if (r < 0) return (u64)(s64)r;
     if (access_pinned(p, mode) == 0) return 0;
     return (errno == EACCES || errno == EPERM) ? 0 : host_err();

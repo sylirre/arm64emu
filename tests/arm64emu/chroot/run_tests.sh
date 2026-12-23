@@ -573,16 +573,29 @@ if [ -x "$ALPINE/bin/busybox" ]; then
 vfork child=1 waited=1 exited=1 status=0
 fork done rc=0" "$ALPINE" /tmp/ci_vfork
     rm -f "$ALPINE/tmp/ci_vfork"; fx_rm build/tests/arm64emu/chroot/fixtures/vfork.bin
-    # access(2) has to answer from the GUEST's credentials against the file's
-    # REMAPPED ownership. It used to answer from the host's, with a bypass for
-    # fake root bolted on after: a guest that dropped to a non-root fake uid was
-    # told it could read and write files its own model says belong to fake root,
-    # and faccessat2's AT_EACCESS made no difference to anything.
+    # access(2) has to answer from the GUEST's credentials: the host's, with a
+    # bypass for fake root bolted on after, made nothing of fake groups or of
+    # faccessat2's AT_EACCESS. But not from the owner the guest is shown, for a
+    # file of the invoking user's: that is fake root whoever made the file, and
+    # a guest that dropped root was refused what it had just made and opened --
+    # apt's gpgv its keyring. The owner's bits decide there, for access, execve
+    # and the reopen of a memfd the emulator serves (the second row's tier), and
+    # /proc/self/status names the ids the guest dropped to.
     "$AGCC" -O1 -static -o build/tests/arm64emu/chroot/fixtures/fakeidacc.bin tests/arm64emu/chroot/fixtures/fakeidacc.c 2>/dev/null &&
-        cp build/tests/arm64emu/chroot/fixtures/fakeidacc.bin "$ALPINE/tmp/ci_fakeidacc" &&
-        check_fakeid "access uses the fake credentials" "root r600=1 w600=1 x644=0 x755=1
-euid1000 real_r600=1 eff_r600=0
-uid1000 r600=0 r640=1 w640=0 x755=1" --fake-id "$ALPINE" /tmp/ci_fakeidacc
+        cp build/tests/arm64emu/chroot/fixtures/fakeidacc.bin "$ALPINE/tmp/ci_fakeidacc" && {
+        fakeidacc_want="root r600=1 w600=1 x644=0 x755=1
+euid1000 real_r600=1 eff_r600=1 real_r000=1 eff_r000=0
+uid1000 r600=1 r640=1 w640=1 x755=1 r000=0 w400=0
+own access=1 open=1 x600=0 exec700=ran exec600=13 memfd600=1 memfd000=0
+Uid: 1000 1000 1000 1000
+Gid: 0 0 0 0
+Groups: 7 9"
+        check_fakeid "access uses the fake credentials" "$fakeidacc_want" \
+            --fake-id "$ALPINE" /tmp/ci_fakeidacc
+        rm -f "$ALPINE"/tmp/ci_fa[0-9][0-9][0-9]
+        ARM64EMU_OWNFD_FORCE_DENY=1 check_fakeid "access uses the fake credentials (path-denied tier)" \
+            "$fakeidacc_want" --fake-id "$ALPINE" /tmp/ci_fakeidacc
+        }
     rm -f "$ALPINE/tmp/ci_fakeidacc" "$ALPINE"/tmp/ci_fa[0-9][0-9][0-9]
     fx_rm build/tests/arm64emu/chroot/fixtures/fakeidacc.bin
     # A setuid/setgid exec raises by bprm_fill_uid's rule: setgid wants group

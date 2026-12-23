@@ -653,11 +653,11 @@ static inline int access_pinned(const PathPin *p, int mode) {
  * (F_OK/R_OK/W_OK/X_OK); returns 0 or -EACCES.
  *
  * Needed wherever --fake-id is in force, because the host can only answer for
- * the emulator's own identity, and the owner the guest sees is the remapped
- * one (remap_uid/remap_gid) it sees in every stat. Root's bypass is the
- * kernel's own: CAP_DAC_OVERRIDE grants read and write whatever the mode says,
- * and execute only where at least one execute bit is set -- or where the file
- * is a directory, which root may always search. */
+ * the emulator's own identity (fake_access_ok, below, says which owner a file
+ * is judged by there). Root's bypass is the kernel's own: CAP_DAC_OVERRIDE
+ * grants read and write whatever the mode says, and execute only where at
+ * least one execute bit is set -- or where the file is a directory, which root
+ * may always search. */
 static inline int mode_access_ok(u32 uid, u32 gid, const u32 *groups, int ngroups,
                                  u32 fowner, u32 fgroup, u32 fmode, int mode) {
     unsigned want = ((mode & R_OK) ? 4u : 0u) | ((mode & W_OK) ? 2u : 0u) |
@@ -673,6 +673,32 @@ static inline int mode_access_ok(u32 uid, u32 gid, const u32 *groups, int ngroup
         grant = ingrp ? (fmode >> 3) & 7u : fmode & 7u;
     }
     return (want & ~grant) ? -EACCES : 0;
+}
+
+/* The same question under --fake-id, about a file as the host's stat gives it:
+ * may the guest identity uid:gid, one it holds now, do `mode` with it?
+ *
+ * A file of another host user's is judged by the ownership the guest is shown
+ * (vis_uid/vis_gid), and so is everything where the asker is fake root. A file
+ * of the invoking user's own is not, once the guest has dropped root. Every
+ * file the guest makes is the invoking user's on the host, whichever fake
+ * identity made it, and no record is kept of which (docs/arm64emu/README.md):
+ * the owner shown for it is always the configured identity. So the owner shown
+ * cannot tell a file the asker made a moment ago from one of root's, and
+ * judging by it refused a program its own private files -- apt's _apt user
+ * writes gpgv a 0600 keyring, which gpgv opened and then, asking access(R_OK),
+ * was told it might not read. What the host does with such a file is what an
+ * open of it gets: the owner's bits decide. The native tier answers the same,
+ * the host's own access(2) being its answer. */
+static inline int fake_access_ok(const struct Machine *m, u32 uid, u32 gid,
+                                 const u32 *groups, int ngroups,
+                                 const struct stat *st, int mode) {
+    u32 md = (u32)st->st_mode;
+    if (uid != 0 && (u32)st->st_uid == m->host_uid)
+        return mode_access_ok(uid, gid, groups, ngroups, uid, gid, md, mode);
+    return mode_access_ok(uid, gid, groups, ngroups,
+                          vis_uid(m, (u32)st->st_uid, md),
+                          vis_gid(m, (u32)st->st_gid, md), md, mode);
 }
 
 /* access(2) about an OPEN DESCRIPTOR rather than a name -- what execve needs,

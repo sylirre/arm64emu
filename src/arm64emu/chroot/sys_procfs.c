@@ -2523,7 +2523,10 @@ static char task_state_view(s32 tid, s32 tgid, char host) {
  *              PRIVS is answered from it: an inherited host flag (the Android
  *              zygote sets one) is not something the guest asked for.
  *   Uid/Gid    the real invoking ids, which --fake-id exists to hide; ps and
- *              top read these lines to name the owner.
+ *   Groups     top read these lines to name the owner. This process's are the
+ *              credentials every id syscall answers from, so a guest that
+ *              dropped root reads the ids it dropped to; another's are the
+ *              host's, remapped: the identity it started with.
  *   Cap*       under fake-root, capget(2) already answers with a full set
  *              (sys_misc.c), so leaving zeros here contradicts the emulator's
  *              own syscall. CapBnd is the host kernel's full set and is what
@@ -2644,6 +2647,8 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
     if (self) { scmode = (u8)seccomp_status(m, &scfilters); scknown = 1; }
     else scknown = proctab_seccomp_get(tid, &scmode, &scfilters);
     int fakeroot = self && fake_root(m) && capfull[0];
+    Cred cr = { .ngroups = 0 };
+    if (self && m->fake_id) cred_get(m, &cr);
     /* Threads: counts host tasks, and a host task in this process's thread
      * group need not be a guest thread -- an interposer between us and the
      * kernel can hold one (proc_foreign_sample). The guest is told what it has,
@@ -2740,6 +2745,15 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
             if (is_key(p, "CapPrm")) { dprintf(fd, "CapPrm:\t%s\n", capfull); goto next_line; }
             if (is_key(p, "CapEff")) { dprintf(fd, "CapEff:\t%s\n", capfull); goto next_line; }
         }
+        if (m->fake_id && self && (is_key(p, "Uid") || is_key(p, "Gid"))) {
+            if (p[0] == 'U')
+                dprintf(fd, "Uid:\t%u\t%u\t%u\t%u\n",
+                        cr.ruid, cr.euid, cr.suid, cr.fsuid);
+            else
+                dprintf(fd, "Gid:\t%u\t%u\t%u\t%u\n",
+                        cr.rgid, cr.egid, cr.sgid, cr.fsgid);
+            goto next_line;
+        }
         if (m->fake_id && (is_key(p, "Uid") || is_key(p, "Gid"))) {
             int is_uid = p[0] == 'U';
             u32 id[4];   /* real, effective, saved-set, filesystem */
@@ -2756,9 +2770,11 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
             /* The kernel's spelling is "Groups:\t" and then "%u " per group,
              * trailing space and all; readers that split on it notice. */
             dprintf(fd, "Groups:\t");
+            for (int i = 0; self && i < cr.ngroups; i++)
+                dprintf(fd, "%u ", cr.groups[i]);
             const char *g = p + 7;
             u32 gid; int adv;
-            while (sscanf(g, " %u%n", &gid, &adv) == 1) {
+            while (!self && sscanf(g, " %u%n", &gid, &adv) == 1) {
                 dprintf(fd, "%u ", remap_gid(m, gid));
                 g += adv;
             }

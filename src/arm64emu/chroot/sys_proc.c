@@ -4056,17 +4056,8 @@ static int dethread_begin(CPU *c, const char *gpath, int *carrier_is_me) {
     }
 }
 
-/* The kernel's execute-permission rule against one identity -- the general
- * rule (sys.h, mode_access_ok) asked for X_OK. Both callers below need it: the
- * fake identity judges the remapped ownership the guest sees, the real one
- * judges the host's, and neither can reach for access(2). */
-static int mode_exec_ok(u32 euid, u32 egid, const u32 *groups, int ngroups,
-                        u32 fowner, u32 fgroup, mode_t mode) {
-    return mode_access_ok(euid, egid, groups, ngroups, fowner, fgroup,
-                          (u32)mode, X_OK);
-}
-
-/* This process's own supplementary groups, for the rule above. Cold (an exec),
+/* This process's own supplementary groups, for the kernel's rule (sys.h,
+ * mode_access_ok) where the host cannot be asked it. Cold (an exec),
  * and asked for the real count first so a process in more groups than a fixed
  * buffer holds is judged on all of them rather than on none. */
 static int self_groups(u32 *out, int max) {
@@ -4099,9 +4090,8 @@ static int self_groups(u32 *out, int max) {
  * The identity doing the asking is the guest's. Without --fake-id that is this
  * process, and the host's own access(2) answers it exactly -- supplementary
  * groups, ACLs, mount flags and all -- asked of the descriptor (access_fd).
- * With one, the guest's credentials are the fake ones and the file's ownership
- * is the remapped ownership it sees everywhere else, so the kernel's rule is
- * applied against those.
+ * With one, the guest's credentials are the fake ones and the kernel's rule is
+ * applied to them, as access(2) applies it (sys.h, fake_access_ok).
  *
  * Being allowed to execute is not the same as being readable, and the emulator
  * needs the second too -- but that is not this function's business: the open
@@ -4135,14 +4125,13 @@ static int exec_perm_check(struct Machine *m, const PathPin *p, int fd,
          * identity, which is the guest's identity here. */
         u32 gs[64];
         int ng = self_groups(gs, (int)(sizeof gs / sizeof gs[0]));
-        return mode_exec_ok((u32)geteuid(), (u32)getegid(), gs, ng,
-                            (u32)st.st_uid, (u32)st.st_gid, st.st_mode);
+        return mode_access_ok((u32)geteuid(), (u32)getegid(), gs, ng,
+                              (u32)st.st_uid, (u32)st.st_gid,
+                              (u32)st.st_mode, X_OK);
     }
     Cred cr;
     cred_get(m, &cr);
-    return mode_exec_ok(cr.euid, cr.egid, cr.groups, cr.ngroups,
-                        vis_uid(m, (u32)st.st_uid, (u32)st.st_mode),
-                        vis_gid(m, (u32)st.st_gid, (u32)st.st_mode), st.st_mode);
+    return fake_access_ok(m, cr.euid, cr.egid, cr.groups, cr.ngroups, &st, X_OK);
 }
 
 /* load_script's two scanners, both over the CLOSED range [first, last]: the
