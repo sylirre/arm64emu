@@ -757,24 +757,26 @@ static NOINL void ldst_cas_up(CPU *c, u32 insn, bool strict) {
 /* CASP/CASPA/CASPL/CASPAL: 2-register compare-and-swap (Rs:Rs+1 vs Rt:Rt+1).
  * sz bit30: 0=two 32-bit words (8-byte total), 1=two 64-bit (16-byte). The
  * pair is naturally aligned, so it never crosses a page: once the first
- * write succeeds the second cannot fault. */
+ * write succeeds the second cannot fault. Rs and Rt are even here
+ * (ldst_exclusive), so the second of each pair is `| 1`: X30's is XZR. */
 static NOINL void ldst_casp_up(CPU *c, u32 insn, bool strict) {
     bool sz = BIT(30);
     unsigned Rs = BITS(20, 16), Rn = BITS(9, 5), Rt = BITS(4, 0);
+    unsigned Rs2 = Rs | 1, Rt2 = Rt | 1;         /* Rs and Rt are even */
     unsigned bytes = sz ? 8 : 4;
     u64 emask = sz ? ~0ULL : 0xffffffffULL;
     u64 va = reg_xsp(c, Rn), lo, hi;
     if (!mem_read(c, va, bytes, &lo)) return;
     if (!mem_read(c, va + bytes, bytes, &hi)) return;
-    if (lo == (reg_x(c, Rs) & emask) && hi == (reg_x(c, Rs + 1) & emask)) {
+    if (lo == (reg_x(c, Rs) & emask) && hi == (reg_x(c, Rs2) & emask)) {
         if (!mem_write(c, va, bytes, reg_x(c, Rt) & emask)) return;
-        if (!mem_write(c, va + bytes, bytes, reg_x(c, Rt + 1) & emask)) return;
+        if (!mem_write(c, va + bytes, bytes, reg_x(c, Rt2) & emask)) return;
     } else if (strict) {
         if (!mem_write(c, va, bytes, lo)) return;
         if (!mem_write(c, va + bytes, bytes, hi)) return;
     }
     set_x(c, Rs, lo);
-    set_x(c, Rs + 1, hi);
+    set_x(c, Rs2, hi);
 }
 
 /* ---- guest threads running concurrently ----
@@ -876,29 +878,30 @@ static NOINL void ldst_casp_smp(CPU *c, u32 insn) {
     bool sz = BIT(30);
     bool A = BIT(22), R = BIT(15);
     unsigned Rs = BITS(20, 16), Rn = BITS(9, 5), Rt = BITS(4, 0);
+    unsigned Rs2 = Rs | 1, Rt2 = Rt | 1;         /* Rs and Rt are even */
     unsigned bytes = sz ? 16 : 8;
     u64 va = reg_xsp(c, Rn);
     void *hp = mem_host_ptr(c, va, bytes, ACC_WRITE);
     if (!hp) { ldst_casp_up(c, insn, true); return; }
     int mo = lse_order(A, R);
     if (!sz) {                                   /* pair of 32-bit -> one u64 */
-        u64 cmp = (reg_x(c, Rs) & 0xffffffff) | (reg_x(c, Rs + 1) << 32);
-        u64 newv = (reg_x(c, Rt) & 0xffffffff) | (reg_x(c, Rt + 1) << 32);
+        u64 cmp = (reg_x(c, Rs) & 0xffffffff) | (reg_x(c, Rs2) << 32);
+        u64 newv = (reg_x(c, Rt) & 0xffffffff) | (reg_x(c, Rt2) << 32);
         u64 e = cmp;
         __atomic_compare_exchange_n((u64 *)hp, &e, newv, false, mo, __ATOMIC_RELAXED);
         set_x(c, Rs, (u32)e);
-        set_x(c, Rs + 1, (u32)(e >> 32));
+        set_x(c, Rs2, (u32)(e >> 32));
     } else {                                      /* pair of 64-bit -> u128 */
 #ifdef __SIZEOF_INT128__
         unsigned __int128 cmp = (unsigned __int128)reg_x(c, Rs) |
-                                ((unsigned __int128)reg_x(c, Rs + 1) << 64);
+                                ((unsigned __int128)reg_x(c, Rs2) << 64);
         unsigned __int128 newv = (unsigned __int128)reg_x(c, Rt) |
-                                 ((unsigned __int128)reg_x(c, Rt + 1) << 64);
+                                 ((unsigned __int128)reg_x(c, Rt2) << 64);
         unsigned __int128 e = cmp;
         __atomic_compare_exchange_n((unsigned __int128 *)hp, &e, newv, false, mo,
                                     __ATOMIC_RELAXED);
         set_x(c, Rs, (u64)e);
-        set_x(c, Rs + 1, (u64)(e >> 64));
+        set_x(c, Rs2, (u64)(e >> 64));
 #else
         /* 32-bit hosts lack lock-free 128-bit CAS: serialize on a global mutex.
          * Correct (single interpreter thread per lock) at the cost of speed. */
@@ -908,12 +911,12 @@ static NOINL void ldst_casp_smp(CPU *c, u32 insn) {
         u64 lo, hi;
         bool ok1 = mem_read(c, va, 8, &lo), ok2 = mem_read(c, va + 8, 8, &hi);
         if (ok1 && ok2) {
-            if (lo == reg_x(c, Rs) && hi == reg_x(c, Rs + 1)) {
+            if (lo == reg_x(c, Rs) && hi == reg_x(c, Rs2)) {
                 mem_write(c, va, 8, reg_x(c, Rt));
-                mem_write(c, va + 8, 8, reg_x(c, Rt + 1));
+                mem_write(c, va + 8, 8, reg_x(c, Rt2));
             }
             set_x(c, Rs, lo);
-            set_x(c, Rs + 1, hi);
+            set_x(c, Rs2, hi);
         }
         casp16_mutex_unlock();
 #endif
@@ -1577,13 +1580,17 @@ static void ldst_exclusive(CPU *c, u32 insn) {
     bool o2 = BIT(23), L = BIT(22), o1 = BIT(21);
     unsigned Rn = BITS(9, 5);
     u64 va = reg_xsp(c, Rn);
+    bool casp = !o2 && o1 && !BIT(31);         /* CASP/CASPA/CASPL/CASPAL (LSE) */
+    /* A CASP names each of its pairs by the even register; an odd Rs or Rt is
+     * UNDEFINED, which comes ahead of any alignment. */
+    if (casp && (BIT(16) || BIT(0))) { undefined(c, insn); return; }
     if (!sp_align_ok(c, Rn)) return;
 
     if (o2 && o1) {                            /* CAS/CASA/CASL/CASAL (LSE) */
         ldst_cas(c, insn);
         return;
     }
-    if (!o2 && o1 && BIT(31) == 0) {           /* CASP/CASPA/CASPL/CASPAL (LSE) */
+    if (casp) {
         ldst_casp(c, insn);
         return;
     }

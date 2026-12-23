@@ -8,8 +8,9 @@
  * shift>4, add/sub shifted-register ROR and 32-bit imm6>=32, logical shifted
  * 32-bit imm6>=32, AdvSIMD copy reserved imm5/imm4/Q (imm5==0, SMOV/UMOV bad
  * size/Q), PMUL with size!=0, the vector LDR Q-form with size!=0,
- * add/sub-with-carry with bits[15:10]!=0 (the RMIF/SETF neighbourhood), and
- * the sizes the AdvSIMD three-different group does not allocate.
+ * add/sub-with-carry with bits[15:10]!=0 (the RMIF/SETF neighbourhood),
+ * the sizes the AdvSIMD three-different group does not allocate, and CASP
+ * with an odd register.
  *
  * Each unallocated .inst is preceded by a sentinel in x21 (0xffff); the sync
  * handler overwrites x21 with the ESR EC, so after the trap x21 must read 0
@@ -299,6 +300,42 @@ _start:
     movz    x11, #47
     cbnz    x21, fail
 
+    movz    x21, #0xffff
+    .inst   0x483f7ca2                  /* CASP Rs=31: X31 and "X32", PSTATE's place */
+    movz    x11, #48
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x48267cbf                  /* CASP Rt=31 */
+    movz    x11, #49
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x48277ca2                  /* CASP Rs=7 (odd) */
+    movz    x11, #50
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x48267ca3                  /* CASP Rt=3 (odd) */
+    movz    x11, #51
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x083f7ca2                  /* CASP, 32-bit pair, Rs=31 */
+    movz    x11, #52
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x487ffca2                  /* CASPAL Rs=31 */
+    movz    x11, #53
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    add     x0, x5, #8
+    .inst   0x483f7c02                  /* CASP Rs=31, misaligned: UNDEFINED first */
+    movz    x11, #54
+    cbnz    x21, fail
+
     /* ================= valid neighbours: must NOT trap (x21 stays 0xffff) === */
 
     movz    x21, #0xffff
@@ -350,6 +387,9 @@ _start:
     .inst   0x0ee0e020                  /* PMULL v0.1q,v1.1d,v0.1d: size=3, valid */
     .inst   0x990000a0                  /* stlur w0,[x5]: valid (LRCPC2) */
     .inst   0xd94000a0                  /* ldapur x0,[x5]: valid (LRCPC2) */
+    .inst   0x48267ca2                  /* casp x6,x7,x2,x3,[x5]: valid (even) */
+    .inst   0x48267cbe                  /* casp x6,x7,x30,xzr,[x5]: valid */
+    .inst   0x08267ca2                  /* casp w6,w7,w2,w3,[x5]: valid */
     movz    x11, #100
     movz    x10, #0xffff
     cmp     x21, x10                    /* none of the above may have trapped */
