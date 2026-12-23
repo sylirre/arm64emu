@@ -7,6 +7,12 @@
 # of test-arm64emu-boot-pd / test-arm64emu-boot-jit) want a kernel and initrd
 # that are not in the repository; without them they report SKIP and the asm
 # suites carry the run.
+#
+# No suite waits for another's verdict. The long ones, chroot mode's, have a
+# runner each (two suites may not run at once on one machine), and the short
+# ones that share a runner all run there, whichever of them fails: a suite that
+# is not run because an earlier one failed is one whose own failures go unseen
+# until that one is mended.
 
 name: arm64emu
 
@@ -66,32 +72,58 @@ jobs:
             gcc-aarch64-linux-gnu clang lld llvm libc6-dev-arm64-cross qemu-user
 
       - name: Build
-        run: make arm64emu
+        id: build
+        run: make -j"$(nproc)" arm64emu
 
       - name: Interpreter
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make test-arm64emu-boot
 
       - name: Predecoded tier
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make test-arm64emu-boot-pd
 
       - name: JIT
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make test-arm64emu-boot-jit
 
       - name: Embedded configuration
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make test-arm64emu-embed
 
       - name: Cross-engine fuzzing
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make fuzz-arm64emu
 
       - name: AArch64 JIT backend (qemu-user)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make test-arm64emu-boot-jit-a64
 
   chroot:
-    name: chroot mode (x86_64 host)
+    name: chroot mode, ${{ matrix.what }} (x86_64 host)
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: interpreter, suite: test-arm64emu-chroot, program: arm64emu }
+          - { what: 'interpreter, Android seccomp', suite: test-arm64emu-chroot-seccomp, program: arm64emu }
+          - { what: 'interpreter, 32-bit', suite: test-arm64emu-chroot32, program: arm64emu32, m32: true }
+          - { what: JIT, suite: test-arm64emu-chroot-jit, program: arm64emu }
+          # The i686 code generator is compiled in by host #ifdef, so this one
+          # is the only thing anywhere that EXECUTES backend_x86_32.c: the
+          # AArch64 runner's 32-bit build is armhf, whose CPU cannot run
+          # AArch32 at EL0.
+          - { what: 'JIT, 32-bit', suite: test-arm64emu-chroot32-jit, program: arm64emu32, m32: true }
     steps:
       - uses: actions/checkout@v7
+
+      # Before the update below, so that it fetches the i386 package index: the
+      # -m32 build needs the i386 kernel headers (see "Install 32-bit").
+      - name: Enable i386 packages
+        if: ${{ matrix.m32 }}
+        run: sudo dpkg --add-architecture i386
 
       # gcc-aarch64-linux-gnu   -> aarch64-linux-gnu-gcc (the suite's $AGCC)
       # libc6-dev-arm64-cross   -> /usr/aarch64-linux-gnu glibc: static+dynamic
@@ -110,17 +142,13 @@ jobs:
       # expect                  -> interactive job-control (PTY) test
       - name: Install cross toolchain, qemu oracle and rootfs bootstrap tools
         run: |
-          # Enable i386 before the update so the i386 package index is fetched;
-          # the -m32 test-arm64emu-chroot32 build needs the i386 kernel headers
-          # (see next step).
-          sudo dpkg --add-architecture i386
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
             qemu-user qemu-user-binfmt proot expect
 
-      # 32-bit (-m32) multilib bits for the ILP32-host build exercised by
-      # `make test-arm64emu-chroot32`. The gcc-multilib metapackage can't be
+      # 32-bit (-m32) multilib bits for the ILP32-host build, arm64emu32, which
+      # the two 32-bit suites run. The gcc-multilib metapackage can't be
       # used here: it Conflicts with every versioned cross gcc (incl.
       # gcc-*-aarch64-linux-gnu installed above), so apt reports "held broken
       # packages". Install the underlying 32-bit dev packages directly instead
@@ -135,35 +163,21 @@ jobs:
       #   lib32gcc-<v>-dev   -> 32-bit crtbegin/crtend + libgcc.a for the host
       #                         gcc; version-matched to the runner's default gcc
       #                         so a future ubuntu-latest gcc bump keeps working
-      - name: Install 32-bit multilib libraries (for make test-arm64emu-chroot32)
+      - name: Install 32-bit multilib libraries
+        if: ${{ matrix.m32 }}
         run: |
           gccv=$(gcc -dumpversion | cut -d. -f1)
           sudo apt-get install -y --no-install-recommends \
             libc6-dev-i386 linux-libc-dev:i386 "lib32gcc-${gccv}-dev"
 
       - name: Build
-        run: make arm64emu
+        run: make -j"$(nproc)" ${{ matrix.program }}
 
       # run_tests.sh auto-provisions the Alpine + glibc test rootfs from scratch
       # into build/cache/arm64emu/chroot (one-time Alpine fetch from the CDN); no
       # hand-staged $HOME rootfs is required.
-      - name: Interpreter (64-bit host)
-        run: make test-arm64emu-chroot
-
-      - name: Interpreter (64-bit, Android seccomp)
-        run: make test-arm64emu-chroot-seccomp
-
-      - name: Interpreter (32-bit host)
-        run: make test-arm64emu-chroot32
-
-      - name: JIT (64-bit host)
-        run: make test-arm64emu-chroot-jit
-
-      # The i686 code generator is compiled in by host #ifdef, so this job is
-      # the only thing anywhere that EXECUTES backend_x86_32.c: the AArch64
-      # runner's 32-bit build is armhf, whose CPU cannot run AArch32 at EL0.
-      - name: JIT (32-bit host)
-        run: make test-arm64emu-chroot32-jit
+      - name: ${{ matrix.suite }}
+        run: make ${{ matrix.suite }}
 
   # Both modes on a real AArch64 machine, which is a different test in two
   # ways that the x86 jobs cannot cover however long they run:
@@ -178,10 +192,46 @@ jobs:
   #     runner's CPU lacks announce it and skip — see the REQUIRES: markers.)
   # No cross toolchain either: on this host the plain system cc already
   # targets the guest.
-  arm64:
-    name: both modes (aarch64 host)
+  arm64-boot:
+    name: boot mode (aarch64 host)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        id: build
+        run: make -j"$(nproc)" arm64emu
+
+      - name: Interpreter
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: make test-arm64emu-boot
+
+      - name: Predecoded tier
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: make test-arm64emu-boot-pd
+
+      - name: JIT
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: make test-arm64emu-boot-jit
+
+      # Reports SKIP: AArch32 at EL0 does not exist on server-class ARM cores,
+      # so the 32-bit-host build cannot be run here however it is built.
+      - name: Chroot mode, interpreter (32-bit host)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: make test-arm64emu-chroot32
+
+  arm64-chroot:
+    name: chroot mode, ${{ matrix.what }} (aarch64 host)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: 'interpreter, native oracle', suite: test-arm64emu-chroot }
+          - { what: 'interpreter, Android seccomp', suite: test-arm64emu-chroot-seccomp }
+          - { what: JIT, suite: test-arm64emu-chroot-jit }
     steps:
       - uses: actions/checkout@v7
 
@@ -194,30 +244,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends proot expect
 
       - name: Build
-        run: make arm64emu
+        run: make -j"$(nproc)" arm64emu
 
-      - name: Boot mode, interpreter
-        run: make test-arm64emu-boot
-
-      - name: Boot mode, predecoded tier
-        run: make test-arm64emu-boot-pd
-
-      - name: Boot mode, JIT (aarch64 host)
-        run: make test-arm64emu-boot-jit
-
-      - name: Chroot mode, interpreter (native oracle)
-        run: make test-arm64emu-chroot
-
-      - name: Chroot mode, interpreter (Android seccomp)
-        run: make test-arm64emu-chroot-seccomp
-
-      # Reports SKIP: AArch32 at EL0 does not exist on server-class ARM cores,
-      # so the 32-bit-host build cannot be run here however it is built.
-      - name: Chroot mode, interpreter (32-bit host)
-        run: make test-arm64emu-chroot32
-
-      - name: Chroot mode, JIT (aarch64 host)
-        run: make test-arm64emu-chroot-jit
+      - name: ${{ matrix.suite }}
+        run: make ${{ matrix.suite }}
 
   # Chroot mode's native tier (--native) on a real AArch64 machine: the guest
   # on the CPU, under the host kernel's own seccomp filter, the kernel a device
@@ -268,12 +298,19 @@ jobs:
   # decision C does not constrain: clang speculates FP ops out of their guards
   # and compares NaNs quietly where gcc does neither. Every Termux build is a
   # clang build, so "gcc is green" was never the same statement as "Android is
-  # green" — and for three FPSR bugs it wasn't. Cheap to keep honest: one job,
-  # which runs boot mode's asm suite on the same build too.
+  # green" — and for three FPSR bugs it wasn't. Cheap to keep honest, with boot
+  # mode's asm suite on the same build too.
   clang:
-    name: both modes (clang)
+    name: ${{ matrix.what }} (clang build)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: 'boot mode, interpreter', suite: test-arm64emu-boot }
+          - { what: 'chroot mode, interpreter', suite: test-arm64emu-chroot }
+          - { what: 'chroot mode, JIT', suite: test-arm64emu-chroot-jit }
     steps:
       - uses: actions/checkout@v7
 
@@ -285,13 +322,7 @@ jobs:
             qemu-user qemu-user-binfmt proot expect
 
       - name: Build with clang
-        run: make CC=clang arm64emu
+        run: make -j"$(nproc)" CC=clang arm64emu
 
-      - name: Boot mode, interpreter (clang build)
-        run: make CC=clang test-arm64emu-boot
-
-      - name: Chroot mode, interpreter (clang build)
-        run: make CC=clang test-arm64emu-chroot
-
-      - name: Chroot mode, JIT (clang build)
-        run: make CC=clang test-arm64emu-chroot-jit
+      - name: ${{ matrix.suite }}
+        run: make CC=clang ${{ matrix.suite }}

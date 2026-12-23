@@ -158,8 +158,9 @@ bumping a pin replaces it on the next run. A tree that carries no stamp was
 staged by hand, and is used as it is and never touched. Runs that share
 `$ARM64EMU_NATIVE_ROOTFS_DIR` take turns provisioning. On a host without network access,
 copy the tarball into `downloads/` yourself; with `ARM64EMU_NATIVE_ROOTFS_FETCH=0`, the
-legs skip instead of trying the network. CI (`.github/workflows/arm64emu.yml`'s AArch64
-job, a hosted Linux AArch64 runner) caches `downloads/` between runs.
+legs skip instead of trying the network. CI (the `native` job of
+`.github/workflows/arm64emu.yml`, on a hosted Linux AArch64 runner) caches
+`downloads/` between runs.
 
 ## Adding a milestone script
 

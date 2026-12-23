@@ -384,7 +384,7 @@ flushed with `__builtin___clear_cache` (both views when dual-mapped).
   and leaves the default path untouched.
 - AArch64-host coverage means running `make test-arm64emu-chroot-jit` on an AArch64 machine —
   that is the only configuration in which `backend_a64.c` is compiled in and
-  therefore the only one that executes it (CI job `build + test (aarch64
+  therefore the only one that executes it (CI job `chroot mode, JIT (aarch64
   host)`). There, guest programs are built by the system `cc` and the
   differential oracle is the CPU rather than qemu, so the emitted code is
   checked against the hardware it was written for. A cross build run under
