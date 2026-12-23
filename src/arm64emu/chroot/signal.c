@@ -4264,6 +4264,125 @@ static int sig_chld_emulating(void) {
     return sig_chld_reaps(&g_machine) && sig_chld_reap_emulated();
 }
 
+/* The kernel's sig_kernel_ignore: ignored where their disposition is the
+ * default. */
+static int sig_default_ignores(int sig) {
+    return sig == SIGCHLD || sig == SIGCONT || sig == SIGURG || sig == SIGWINCH;
+}
+
+/* A host disposition that ignores a signal costs the process what it has
+ * pending of it, in every thread (do_sigaction): what a kernel does of the
+ * guest's own rt_sigaction, and of nothing else. The emulator looks at the
+ * host's again for reasons of its own as well -- the last clone child is gone,
+ * a tracer came or went, an execve or SA_RESETHAND dropped the handler, which a
+ * kernel does without a look at what is pending -- and a signal the guest
+ * blocks was lost each time: an ordinary child's SIGCHLD to a sigtimedwait as
+ * its parent's last clone child was reaped, anything ignored by default to the
+ * image an execve started or to a tracee its tracer left
+ * (tests/arm64emu/chroot/fixtures/pendkeep.c). So for a reason of its own
+ * (`own` 0) the host is told to ignore a signal only where none can be waiting:
+ * by the process's one thread, which has it unblocked. Anywhere else the
+ * capture stays, or is installed, with the flags wanted: a signal the guest
+ * ignores is dropped where it would be delivered, having interrupted nothing
+ * (sig_deliver_pending, sig_taken_quietly), as it is while a clone child or a
+ * tracer is about. An execve looks at those again (sig_kept).
+ *
+ * Not a SIGCHLD the guest has set to be ignored: a child's death sends such a
+ * parent none, and the capture would have one pending where it is blocked. What
+ * is pending is taken instead, and one that is the guest's -- somebody sent it
+ * -- queued again behind the change, which a kernel does of an ignored signal
+ * that is blocked (sig_chld_ignore). While the SIGCHLD watcher runs it takes
+ * each notice and drops it, and this is done as it goes dormant. */
+static u64 sig_kept;   /* captured for this alone; under sigact_lock */
+static int sig_may_wait(struct Machine *m, int sig) {
+    u64 bit = 1ULL << (sig - 1);
+    return !(g_tls.tid && !(g_tls.sigmask & bit) &&
+             __atomic_load_n(&m->as.nthreads, __ATOMIC_ACQUIRE) <= 1);
+}
+static void sig_chld_ignore(const struct sigaction *sa) {
+    siginfo_t si;
+    PendSig p, sent;
+    int have = 0;
+    u64 prev = host_block_all();
+    int watcher = cw_self();
+    while (host_take_pending(1ULL << (SIGCHLD - 1), &si) == SIGCHLD) {
+        if (watcher && si.si_code == SI_TKILL) continue;   /* a call-out of its
+                                                            * own (cw_poke) */
+        pendsig_from_host(&p, SIGCHLD, &si);
+        if (!sig_chld_notice(&p, &si)) continue;
+        if (p.signo != SIGCHLD) rq_put(&p);   /* a clone child's own signal */
+        else if (!have++) sent = p;
+    }
+    sigaction(SIGCHLD, sa, NULL);
+    if (have) rq_put(&sent);
+    host_set_mask(prev);
+}
+static void sig_host_set(struct Machine *m, int sig, struct sigaction *sa, int own) {
+    int ign = !(sa->sa_flags & SA_SIGINFO) &&
+              (sa->sa_handler == SIG_IGN ||
+               (sa->sa_handler == SIG_DFL && sig_default_ignores(sig)));
+    sig_kept &= ~(1ULL << (sig - 1));
+    if (ign && !own) {
+        struct sigaction old;
+        if (sigaction(sig, NULL, &old) == 0 && !(old.sa_flags & SA_SIGINFO) &&
+            old.sa_handler == sa->sa_handler &&
+            !((old.sa_flags ^ sa->sa_flags) & (SA_NOCLDSTOP | SA_NOCLDWAIT)))
+            return;   /* as it is: setting it again would discard, too */
+        if (sig_may_wait(m, sig)) {
+            if (sig == SIGCHLD && sa->sa_handler == SIG_IGN && !sig_chld_watched()) {
+                sig_chld_ignore(sa);
+                return;
+            }
+            sa->sa_sigaction = host_catcher;
+            sa->sa_flags |= SA_SIGINFO;           /* deliberately no SA_RESTART */
+            sigfillset(&sa->sa_mask);
+            sig_kept |= 1ULL << (sig - 1);
+        }
+    }
+    sigaction(sig, sa, NULL);
+}
+
+/* ...and the other half: the guest's own rt_sigaction is about to have `sig`
+ * ignored, and the host is not told, or not in time -- the signal is caught
+ * for a tracer or a clone child's death, or waits in the ring, or with the
+ * SIGCHLD watcher, which sends again what the host discarded (cw_check). What
+ * is pending is taken, then, and dropped: the process's and this thread's. (A
+ * sibling's own, sent to it by number, stays until it unblocks it, and is
+ * dropped there.) A SIGCHLD is judged as any taker's is: a clone child's own
+ * signal goes on. */
+static void sig_discard_pending(int sig) {
+    u64 bit = 1ULL << (sig - 1);
+    int watched = sig == SIGCHLD && (sig_chld_watched() || sig_chld_reap_emulated());
+    if (!watched && !ptrace_traced() && !sigq_pend(sig)) return;
+    if (watched && (g_tls.sigmask & bit)) sig_chld_sync();   /* what it has in hand */
+    u64 prev = host_block_all();   /* the ring's producer */
+    if (g_tls.sigmask & bit)
+        for (int t = sigq_tail; t != sigq_head; t = sigq_next(t))
+            if (sigq[t].signo == sig) sigq_take(t);   /* older ones move up: t
+                                                       * is next to visit */
+    u64 hset = watched || ptrace_traced() ? sig_set_to_host(bit) : 0;
+    siginfo_t si;
+    int hs;
+    while (hset && (hs = host_take_pending(hset, &si)) > 0) {
+        if (hs == SIGCONT && si.si_code == SI_QUEUE &&
+            (si.si_value.sival_int == PT_STOPWAKE_MAGIC ||
+             si.si_value.sival_int == PT_FOREIGN_MAGIC)) {
+            host_catcher(hs, &si, NULL);   /* the emulator's, none of the guest's */
+            continue;
+        }
+        PendSig p;
+        if (hs == SIGCHLD) {
+            pendsig_from_host(&p, hs, &si);
+            if (sig_chld_notice(&p, &si) && p.signo != SIGCHLD) rq_put(&p);
+        } else if (!rq_claim(hs, &si, &p)) {   /* what it holds of ours, given
+                                                * up -- and no more: a SIGCONT
+                                                * is not sent now (jc_stamp) */
+            sig_carry_claim(hs, &si, -1, &p);
+        }
+    }
+    host_set_mask(prev);
+}
+
 /* SIGCHLD's host disposition. The kernel acts on the parent's as it sends:
  * do_notify_parent_cldstop sends no stop or continue notice to a parent that
  * ignores SIGCHLD or set SA_NOCLDSTOP, and do_notify_parent reaps a child at
@@ -4272,15 +4391,17 @@ static int sig_chld_emulating(void) {
  * guest's SIG_IGN or SIG_DFL with both flags, and does the same -- or, where
  * the emulator has to see the notices (a handler; a clone child's death to
  * turn into its own signal, clonekids_signalling; a tracer to report a sent
- * SIGCHLD to, sig_host_update_locked), the capture handler with both flags. Only the reaping cannot always go to the host: the kernel reaps
- * a child whose death signal is SIGCHLD and never a clone child, while to the
- * host every child is the former. With a clone child about (clonekids_any),
- * a guest that has its children reaped has SIGCHLD caught instead, and the
- * capture reaps the ordinary ones (host_catcher) -- a wait that gets to one
- * first passes it by (sys_proc.c, chld_autoreaped). The flags used to be
- * dropped altogether: an SA_NOCLDWAIT parent's children stayed to be waited
- * for, and an SA_NOCLDSTOP one's handler ran for every stop and continue. */
-static void sig_chld_host(struct Machine *m) {
+ * SIGCHLD to, sig_host_update_locked; one that may be pending, sig_host_set),
+ * the capture handler with both flags. Only the reaping cannot always go to the
+ * host: the kernel reaps a child whose death signal is SIGCHLD and never a
+ * clone child, while to the host every child is the former. With a clone child
+ * about (clonekids_any), a guest that has its children reaped has SIGCHLD
+ * caught instead, and the capture reaps the ordinary ones (host_catcher) -- a
+ * wait that gets to one first passes it by (sys_proc.c, chld_autoreaped). The
+ * flags used to be dropped altogether: an SA_NOCLDWAIT parent's children stayed
+ * to be waited for, and an SA_NOCLDSTOP one's handler ran for every stop and
+ * continue. */
+static void sig_chld_host(struct Machine *m, int own) {
     u64 h = m->sigact[SIGCHLD].handler;
     u64 f = m->sigact[SIGCHLD].flags;
     int reap = h == GSIG_IGN || (f & G_SA_NOCLDWAIT);
@@ -4297,12 +4418,13 @@ static void sig_chld_host(struct Machine *m) {
     }
     if (h == GSIG_IGN || (f & G_SA_NOCLDSTOP)) sa.sa_flags |= SA_NOCLDSTOP;
     if (reap && !any) sa.sa_flags |= SA_NOCLDWAIT;
-    sigaction(SIGCHLD, &sa, NULL);
+    sig_host_set(m, SIGCHLD, &sa, own);
     proctab_chldact_set(sig_chldact_bits());   /* for the notices we are sent */
 }
 
-/* sig_host_update's body, for callers that already hold sigact_lock. */
-static void sig_host_update_locked(struct Machine *m, int sig) {
+/* sig_host_update's body, for callers that already hold sigact_lock. `own`:
+ * the guest's own rt_sigaction asks (sig_host_set). */
+static void sig_host_update_locked(struct Machine *m, int sig, int own) {
     if (sig < 1 || sig > 64 || sig == SIGKILL || sig == SIGSTOP) return;
     if (sig == 32 || sig == 33) return;          /* host-libc internal rt sigs */
     if (sig == SIGSYS) return;                   /* owned by the SIGSYS net; guest
@@ -4327,7 +4449,7 @@ static void sig_host_update_locked(struct Machine *m, int sig) {
          __atomic_load_n(&g_sig_remap_armed[1], __ATOMIC_ACQUIRE)))
         return;                                  /* armed 32/33 carrier: keep the
                                                     capture handler installed */
-    if (sig == SIGCHLD) { sig_chld_host(m); return; }
+    if (sig == SIGCHLD) { sig_chld_host(m, own); return; }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     u64 h = m->sigact[sig].handler;
@@ -4372,12 +4494,12 @@ static void sig_host_update_locked(struct Machine *m, int sig) {
         sa.sa_flags = SA_SIGINFO;                 /* deliberately no SA_RESTART */
         sigfillset(&sa.sa_mask);
     }
-    sigaction(sig, &sa, NULL);
+    sig_host_set(m, sig, &sa, own);
 }
 
 void sig_host_update(struct Machine *m, int sig) {
     EMU_LOCK(&sigact_lock, EMU_LK_SIGACT);
-    sig_host_update_locked(m, sig);
+    sig_host_update_locked(m, sig, 0);
     EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
 }
 
@@ -4400,6 +4522,9 @@ static void sig_action_snapshot(struct Machine *m, int sig, GSigAction *out) {
 void sig_action_swap(struct Machine *m, int sig, const GSigAction *act,
                      GSigAction *old) {
     int unowed = 0;
+    if (act && (act->handler == GSIG_IGN ||
+                (act->handler == GSIG_DFL && sig_default_ignores(sig))))
+        sig_discard_pending(sig);
     EMU_LOCK(&sigact_lock, EMU_LK_SIGACT);
     if (old) *old = m->sigact[sig];
     if (act) {
@@ -4414,7 +4539,7 @@ void sig_action_swap(struct Machine *m, int sig, const GSigAction *act,
          * answer instead of the bits the caller happened to pass in. */
         m->sigact[sig].mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
         m->sigact[sig].flags &= G_UAPI_SA_FLAGS;
-        sig_host_update_locked(m, sig);
+        sig_host_update_locked(m, sig, 1);
     }
     EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
     /* A SIGCHLD that is discarded -- as it was sent, so far, or now, with what
@@ -4486,7 +4611,8 @@ void sig_reset_for_exec(struct Machine *m) {
         a->flags = 0;
         a->mask = 0;
         a->restorer = 0;
-        if (was_handler || had_flags) sig_host_update_locked(m, s);
+        if (was_handler || had_flags || (sig_kept & (1ULL << (s - 1))))
+            sig_host_update_locked(m, s, 0);
     }
     EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
     sigq_exec();
@@ -4818,7 +4944,7 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
         if (m->sigact[sig].handler == snap.handler &&
             m->sigact[sig].flags == snap.flags) {
             m->sigact[sig].handler = GSIG_DFL;
-            sig_host_update_locked(m, sig);
+            sig_host_update_locked(m, sig, 0);
         }
         EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
     }
@@ -4933,7 +5059,7 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
         if (sig == SIGSEGV) {
             EMU_LOCK(&sigact_lock, EMU_LK_SIGACT);
             m->sigact[SIGSEGV].handler = GSIG_DFL;
-            sig_host_update_locked(m, SIGSEGV);
+            sig_host_update_locked(m, SIGSEGV, 0);
             EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
             guest_sigmask_set(g_tls.sigmask & ~(1ULL << (SIGSEGV - 1)));
             sig_sync_host_mask(m);
@@ -5714,11 +5840,12 @@ void sig_deliver_pending(CPU *c) {
              * has pending of that number and what is sent meanwhile -- of
              * SIGCHLD the notice of another child's death, and with a clone
              * child's the signal of its own that it stands for. */
-            if (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH) {
+            if (sig_default_ignores(sig)) {   /* a SIGCONT continued as it
+                                               * was sent */
                 sig_taken_quietly(c, g_ptrace_active);
                 continue;
             }
-            /* Stop and continue: let the host default apply. */
+            /* A stop: let the host default apply. */
             struct sigaction sa;
             memset(&sa, 0, sizeof sa);
             sa.sa_handler = SIG_DFL;

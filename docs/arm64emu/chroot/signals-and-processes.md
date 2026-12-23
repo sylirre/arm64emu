@@ -1712,7 +1712,8 @@ any signal but `SIGCHLD` with such a code: `_sigpoll`'s, the band over the pid
 and the fd over the status. The watcher is a foreign task (`proc_foreign_add`),
 shown to the guest nowhere, and goes dormant once no such child is left and
 nothing it handed back is waiting, giving `SIGCHLD` back the host disposition
-the guest's alone makes it, until it is woken for the next one: like the tracer
+the guest's alone makes it (but see *What is pending stays pending*, below),
+until it is woken for the next one: like the tracer
 watchdog, it never ends (*ptrace(2)*, *Death of a tracer*, below).
 
 A notice caught only to be dropped — an ordinary child's, to a parent that
@@ -1738,8 +1739,31 @@ to show for it, or ahead of the handler the watcher's hand-back was still to
 run, some two times in a hundred on a loaded machine where a child died as its
 parent forked another. A call that comes back `EINTR` with no handler of ours
 having said why is resumed the same way when the watcher took a `SIGCHLD` while
-it ran and the thread had it unblocked (`sig_chld_stolen`).
+it it ran and the thread had it unblocked (`sig_chld_stolen`).
 `tests/arm64emu/chroot/fixtures/chldwake.c`.
+
+**What is pending stays pending.** A kernel discards a pending signal where the
+process's own `rt_sigaction` has it ignored — `SIG_IGN`, or the default of
+`SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH` (`do_sigaction`) — and nowhere
+else. The host does the same for each disposition it is given, whatever the
+emulator's reason: the last clone child reaped, a tracer gone, a handler dropped
+by an `execve` or by `SA_RESETHAND`, none of which a kernel looks at the pending
+set for. What the guest had blocked was lost each time — a `sigtimedwait` never
+had an ordinary child's `SIGCHLD` when the child died as its parent's last
+clone child was reaped, about once in ten thousand on a loaded machine. So for a
+reason of its own the emulator has the host ignore a signal only where none can
+be waiting, in a process of one thread that has it unblocked, and leaves an
+ignoring disposition that is there already alone; otherwise the signal stays
+caught, dropped where it would be delivered as above, until an `execve` looks
+again (`sig_host_set`, `sig_kept`). Not a `SIGCHLD` the guest has set to
+`SIG_IGN`: a child's death sends such a parent none, where the capture would
+have one pending, so what is pending is taken, the host told, and one somebody
+sent queued again behind that (`sig_chld_ignore`) — by the watcher as it goes
+dormant, while it runs. The other way round, a signal caught for a
+clone child or a tracer was not discarded by the guest's `rt_sigaction` at all;
+it is taken from the host and dropped there now (`sig_discard_pending`: the
+process's and the calling thread's; one sent to a sibling thread by number stays
+until that thread unblocks it). `tests/arm64emu/chroot/fixtures/pendkeep.c`.
 
 That was mostly theory until pidfds: Go's probe for them is exactly a clone
 child — a `CLONE_PIDFD` vfork child with exit signal 0, waited for through its

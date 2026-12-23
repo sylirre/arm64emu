@@ -4255,6 +4255,12 @@ check_fixture clonebirth $'killed at birth: clone child wrong 0, ordinary child 
 # through by the wait's own mask (sys_file.c, pwait_mask_leave).
 # Self-checking: as above.
 check_fixture chldwake $'default: EINTR for nothing 0\nignored: EINTR for nothing 0\nhandled: EINTR for nothing 0\nhandled, by the wait\'s mask: EINTR for nothing 0\nppoll, child dead meanwhile: timeout, SIGCHLD pending 0\npselect, child dead meanwhile: timeout, SIGCHLD pending 0\nepoll_pwait, child dead meanwhile: timeout, SIGCHLD pending 0\nppoll, child dead before: timeout, SIGCHLD pending 0\npselect, child dead before: timeout, SIGCHLD pending 0\ndone'
+# What a process has blocked and pending stays pending until its own
+# rt_sigaction has it ignored: past its last clone child, an execve that drops a
+# handler, a tracer that lets go; and that rt_sigaction discards it while a
+# clone child or a tracer has it caught (signal.c, sig_host_set and
+# sig_discard_pending). Self-checking: as above.
+check_fixture pendkeep $'dead a moment before the last clone child goes: lost 0, taken 10 of 10\ndead 20 ms before the last clone child goes: lost 0, taken 10 of 10\nignored: one sent lost 0, one pending past it 0 of 40\nset to be ignored, no clone child: pending before 4, after 0, later 0\nset to be ignored, a clone child about: pending before 4, after 0, later 0\nafter an execve, at their default: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\nafter an execve, with flags: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\nafter an execve, handled: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\nafter an execve, ignored: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\ntraced: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\n...and URG and CONT ignored: CHLD 1 URG 0 WINCH 1 CONT 0 USR2 1\nURG sent again, and the tracer gone: CHLD 1 URG 1 WINCH 1 CONT 0 USR2 1\na wait ended for nothing: epoll_wait 0, nanosleep 0; pending 0\ndone'
 # A signal sent to a child as soon as it has a pid, or into an execve, is not
 # lost (signal.c, sig_fork_child and sigq_exec). Self-checking: the block is
 # the kernel's.
