@@ -167,6 +167,11 @@ One more came from a compiler warning (GCC 14, `-Warray-bounds`, 2026-12-23):
   and DAIF are: the compare read them and the old value was written to them,
   so in boot mode an EL0 program could mask the guest kernel's interrupts.
   `m16_laxdecode.S` checks 48-54, chroot mode's `undef_enc.c`.
+- **CAS and CASP with bits 14:10 not all ones** (merely lax), found checking
+  that one. LDXP and STXP have Rt2 there; the compare-and-swaps are allocated
+  with ones only, and any other word ran as if it had them. The JIT frontend
+  inlines CAS, for one CPU and for concurrent threads, and asks it in both.
+  `m16_laxdecode.S` checks 55-62, `undef_enc.c`.
 
 Every probe was cross-checked against qemu-aarch64 with a valid neighbour to
 catch over-tightening.

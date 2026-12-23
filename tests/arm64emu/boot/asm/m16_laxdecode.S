@@ -9,8 +9,8 @@
  * 32-bit imm6>=32, AdvSIMD copy reserved imm5/imm4/Q (imm5==0, SMOV/UMOV bad
  * size/Q), PMUL with size!=0, the vector LDR Q-form with size!=0,
  * add/sub-with-carry with bits[15:10]!=0 (the RMIF/SETF neighbourhood),
- * the sizes the AdvSIMD three-different group does not allocate, and CASP
- * with an odd register.
+ * the sizes the AdvSIMD three-different group does not allocate, CASP with an
+ * odd register, and CAS and CASP with bits[14:10] not all ones.
  *
  * Each unallocated .inst is preceded by a sentinel in x21 (0xffff); the sync
  * handler overwrites x21 with the ESR EC, so after the trap x21 must read 0
@@ -336,6 +336,47 @@ _start:
     movz    x11, #54
     cbnz    x21, fail
 
+    movz    x21, #0xffff
+    .inst   0xc8a600a2                  /* CAS x, bits[14:10]=0 */
+    movz    x11, #55
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0xc8a678a2                  /* CAS x, bits[14:10]=30 */
+    movz    x11, #56
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0xc8e680a2                  /* CASAL x, bits[14:10]=0 */
+    movz    x11, #57
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x88a600a2                  /* CAS w, bits[14:10]=0 */
+    movz    x11, #58
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x08a600a2                  /* CASB, bits[14:10]=0 */
+    movz    x11, #59
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x482600a2                  /* CASP x, bits[14:10]=0 */
+    movz    x11, #60
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    .inst   0x082678a2                  /* CASP w, bits[14:10]=30 */
+    movz    x11, #61
+    cbnz    x21, fail
+
+    movz    x21, #0xffff
+    add     x0, x5, #4
+    .inst   0xc8a60002                  /* CAS, bits[14:10]=0, misaligned: UNDEFINED first */
+    movz    x11, #62
+    cbnz    x21, fail
+
     /* ================= valid neighbours: must NOT trap (x21 stays 0xffff) === */
 
     movz    x21, #0xffff
@@ -390,6 +431,10 @@ _start:
     .inst   0x48267ca2                  /* casp x6,x7,x2,x3,[x5]: valid (even) */
     .inst   0x48267cbe                  /* casp x6,x7,x30,xzr,[x5]: valid */
     .inst   0x08267ca2                  /* casp w6,w7,w2,w3,[x5]: valid */
+    .inst   0xc8a67ca2                  /* cas x6,x2,[x5]: valid (bits[14:10]=31) */
+    .inst   0xc8e6fca2                  /* casal x6,x2,[x5]: valid */
+    .inst   0x88a67ca2                  /* cas w6,w2,[x5]: valid */
+    .inst   0x08a67ca2                  /* casb w6,w2,[x5]: valid */
     movz    x11, #100
     movz    x10, #0xffff
     cmp     x21, x10                    /* none of the above may have trapped */

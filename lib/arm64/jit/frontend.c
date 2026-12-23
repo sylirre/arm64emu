@@ -816,7 +816,10 @@ static int fe_atomic_up(IRBlock *ir, u32 insn, u64 pc) {
      * was translated here as an LSE atomic and *wrote guest memory*. */
     if ((insn & 0x3F200C00u) == 0x38200000u)     /* LSE atomic memops */
         return fe_lse_memop(ir, insn, pc);
-    if ((insn & 0x3FA00000u) == 0x08A00000u)     /* CAS/CASA/CASL/CASAL (o2=1,o1=1) */
+    /* CAS/CASA/CASL/CASAL (o2=1, o1=1). Bits 14:10 are ones in every one of
+     * them and MUST be in the mask: any other word is unallocated, which the
+     * helper answers (decode.c ldst_exclusive). */
+    if ((insn & 0x3FA07C00u) == 0x08A07C00u)
         return fe_lse_cas(ir, insn, pc);
     if ((insn & 0x3F800000u) != 0x08000000u) return 0;   /* o2=0 exclusives */
     if (((insn >> 21) & 1) && !(insn >> 31)) return 0;   /* CASP (o1=1, bit31=0):
@@ -887,6 +890,7 @@ static int fe_atomic_smp(IRBlock *ir, u32 insn, u64 pc) {
         int o2 = (insn >> 23) & 1, L = (insn >> 22) & 1, o1 = (insn >> 21) & 1;
         int o0 = (insn >> 15) & 1;
         if (o2 && o1) {                          /* CAS/CASA/CASL/CASAL */
+            if (((insn >> 10) & 31) != 31) return 0;   /* unallocated: helper */
             o = ir_put(ir, IRO_ATOMIC, 1, rx(rs), rsp(rn), rx(rt),
                        rx(rs), (u64)insn,
                        AT_MAKE(AT_CAS, szl, (insn >> 22) & 1, o0));
@@ -1835,8 +1839,9 @@ static int fe_insn(IRBlock *ir, const PDEnt *e, u64 pc) {
                  * plain mem_read/mem_write — no monitor effect, no fence —
                  * so plain accesses match it exactly, once IRO_ALIGN has
                  * checked the alignment an ordered access must have. The
-                 * o2=1, o1=1 CAS space never gets here: fe_atomic took it
-                 * (fe_lse_cas). */
+                 * o2=1, o1=1 CAS space is not in the mask: fe_atomic took it
+                 * (fe_lse_cas), or left what is unallocated there to the
+                 * helper. */
                 unsigned szl = insn >> 30, rt = insn & 31, rn = (insn >> 5) & 31;
                 put_align(ir, rn, 1u << szl, insn, pc);
                 if ((insn >> 22) & 1)

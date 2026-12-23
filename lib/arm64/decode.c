@@ -1580,13 +1580,19 @@ static void ldst_exclusive(CPU *c, u32 insn) {
     bool o2 = BIT(23), L = BIT(22), o1 = BIT(21);
     unsigned Rn = BITS(9, 5);
     u64 va = reg_xsp(c, Rn);
+    bool cas = o2 && o1;                       /* CAS/CASA/CASL/CASAL (LSE) */
     bool casp = !o2 && o1 && !BIT(31);         /* CASP/CASPA/CASPL/CASPAL (LSE) */
-    /* A CASP names each of its pairs by the even register; an odd Rs or Rt is
-     * UNDEFINED, which comes ahead of any alignment. */
-    if (casp && (BIT(16) || BIT(0))) { undefined(c, insn); return; }
+    /* What is UNDEFINED among them, which comes ahead of any alignment: bits
+     * 14:10, an LDXP/STXP's Rt2, other than all ones (the JIT's frontend asks
+     * this of the CAS it inlines, too), and an odd Rs or Rt of a CASP, which
+     * names each of its pairs by the even register. */
+    if (((cas || casp) && BITS(14, 10) != 31) || (casp && (BIT(16) || BIT(0)))) {
+        undefined(c, insn);
+        return;
+    }
     if (!sp_align_ok(c, Rn)) return;
 
-    if (o2 && o1) {                            /* CAS/CASA/CASL/CASAL (LSE) */
+    if (cas) {
         ldst_cas(c, insn);
         return;
     }
