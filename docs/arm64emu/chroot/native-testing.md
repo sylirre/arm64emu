@@ -165,6 +165,9 @@ job, a hosted Linux AArch64 runner) caches `downloads/` between runs.
 
 Source-level contract for a new `tests/arm64emu/chroot/native/mNN_*.sh`:
 
+- `run.sh` sources it behind `want native/mNN_name`, like the others: that is
+  the name `ARM64EMU_TEST_ONLY` chooses it by, and the unit `make test-all`
+  shares the suite out in. So it leans on nothing another milestone set up.
 - `run` / `run_t SECS` — invoke `arm64emu chroot --native`; `emu` / `emu_t SECS`
   — invoke any other AArch64 program. Never spell `$ARM64EMU_NATIVE_EMU` or
   `$ARM64EMU_NATIVE_BIN` directly.

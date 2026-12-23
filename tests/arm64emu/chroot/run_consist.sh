@@ -8,8 +8,10 @@ EMU=${1:-build/arm64emu}
 
 cd "$(dirname "$0")/../../.."
 mkdir -p build/tests/arm64emu/chroot
+. tests/arm64emu/select.sh
+want fpconsist || want_done 0
 . tests/arm64emu/chroot/hostenv.sh
-[ -n "$AGCC" ] || { echo "SKIP fpconsist: no aarch64 C compiler"; exit 0; }
+[ -n "$AGCC" ] || { echo "SKIP fpconsist: no aarch64 C compiler"; want_done 0; }
 
 cflags=$(grep -m1 -o 'BUILDFLAGS:[^*]*' tests/arm64emu/chroot/fpconsist.c | sed 's/^BUILDFLAGS: *//')
 "$AGCC" -O2 -static $cflags -o build/tests/arm64emu/chroot/fpconsist.bin tests/arm64emu/chroot/fpconsist.c || {
@@ -20,16 +22,17 @@ cflags=$(grep -m1 -o 'BUILDFLAGS:[^*]*' tests/arm64emu/chroot/fpconsist.c | sed 
     # still a failure.
     if [ "${ARM64EMU_ORACLE:-auto}" = recorded ]; then
         echo "SKIP fpconsist: not in this test pack (re-record with make test-arm64emu-chroot-pack)"
-        exit 0
+        want_done 0
     fi
-    echo "FAIL build fpconsist"; exit 1; }
-a=$("$EMU" chroot / build/tests/arm64emu/chroot/fpconsist.bin) || { echo "FAIL fpconsist (interp rc=$?)"; exit 1; }
-b=$("$EMU" chroot --jit / build/tests/arm64emu/chroot/fpconsist.bin) || { echo "FAIL fpconsist (jit rc=$?)"; exit 1; }
+    echo "FAIL build fpconsist"; want_done 1; }
+a=$("$EMU" chroot / build/tests/arm64emu/chroot/fpconsist.bin) || { echo "FAIL fpconsist (interp rc=$?)"; want_done 1; }
+b=$("$EMU" chroot --jit / build/tests/arm64emu/chroot/fpconsist.bin) || { echo "FAIL fpconsist (jit rc=$?)"; want_done 1; }
 if [ "$a" = "$b" ]; then
     echo "PASS fpconsist (jit == interpreter: $a)"
 else
     echo "FAIL fpconsist"
     echo "  interp: $a"
     echo "  jit:    $b"
-    exit 1
+    want_done 1
 fi
+want_done 0

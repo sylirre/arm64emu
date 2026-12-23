@@ -18,6 +18,8 @@ set -u
 # fuzzed block reads CNTPCT/CNTVCT. Overridable for debugging.
 export ARM64EMU_RTCLOCK="${ARM64EMU_RTCLOCK:-0}"
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+. "$ROOT/tests/arm64emu/select.sh"
+want boot/fuzz || want_done 0
 EMU="${ARM64EMU_EMU:-$ROOT/build/arm64emu}"
 SEEDS=${ARM64EMU_SEEDS:-200}
 NINSNS=${ARM64EMU_NINSNS:-0}
@@ -100,4 +102,4 @@ for seed in $(seq 1 "$SEEDS"); do
 done
 echo "----"
 echo "passed=$pass failed=$fail genbugs=$genbug (seeds=$SEEDS)"
-[ "$fail" -eq 0 ] && [ "$genbug" -eq 0 ]
+want_done $((fail + genbug > 0))

@@ -368,7 +368,8 @@ arm64emu-a64: $(BUILD)/arm64emu-a64
 # Two suites never run at once: they share fixed scratch names (/tmp/t.bin)
 # and timing-sensitive rows. `make test` runs one after another; naming several
 # suites on one command line chains them the same way, even under -j, and each
-# builds what it needs only once its turn comes.
+# builds what it needs only once its turn comes. `make test-all` is what may
+# run them side by side, each in a sandbox that has those names to itself.
 # ============================================================================
 
 SUITES := $(filter test-% fuzz-%,$(MAKECMDGOALS))
@@ -384,6 +385,33 @@ test:
 	$(MAKE) --no-print-directory test-arm64emu-chroot-native || rc=1; \
 	exit $$rc
 
+# Every suite: a round, some 17 minutes where one after another they take 98
+# (tests/arm64emu/run_parallel.sh says how, and what it needs). It leaves out
+# a suite nothing has changed for since it was last green. The variables of
+# this command line are for its builds and suites as well.
+.PHONY: test-all arm64emu32-runnable arm64emu-a64-buildable
+test-all:
+	@bash tests/arm64emu/run_parallel.sh $(MAKEOVERRIDES)
+
+# $(call suite_needs,PROGRAMS): what a suite's recipe makes first. A round has
+# made it, for all of them at once, and runs their recipes on copies without
+# sources (ARM64EMU_PREBUILT=1): there the programs only have to be there.
+ifeq ($(ARM64EMU_PREBUILT),1)
+suite_needs = $(addprefix prebuilt-,$(1))
+prebuilt-%:
+	@[ -x $(BUILD)/$* ] || { echo "$(BUILD)/$* is not built"; exit 1; }
+else
+suite_needs = $(addprefix $(BUILD)/,$(1))
+endif
+
+# Whether this host makes and runs the ILP32 build, and whether it makes the
+# AArch64 one: the suites of these ask, and so does a round, by these targets.
+arm64emu32-runnable:
+	@$(arm64emu_m32_runnable)
+arm64emu-a64-buildable:
+	@$(arm64emu_a64_buildable)
+arm64emu_a64_buildable = command -v clang >/dev/null 2>&1 && [ -e $(ARM64EMU_A64_SYSROOT)/lib/libc.a ]
+
 # ---- arm64emu, boot mode ----
 
 .PHONY: test-arm64emu-boot test-arm64emu-boot-pd test-arm64emu-boot-jit \
@@ -394,20 +422,20 @@ ifeq ($(ARM64EMU_HOST64),8)
 # Asm self-tests on the plain interpreter — the reference engine
 # (--no-predecode opts out of the default predecoded tier).
 test-arm64emu-boot:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	@ARM64EMU_EMU_FLAGS=--no-predecode tests/arm64emu/boot/run_tests.sh
 
 # The predecoded tier, the default engine (so no ARM64EMU_EMU_FLAGS), then its
 # consistency against the plain interpreter.
 test-arm64emu-boot-pd:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	@tests/arm64emu/boot/run_tests.sh
 	@tests/arm64emu/boot/run_pd_consist.sh
 
 # The asm tests under --jit, then interpreter-vs-jit consistency on a
 # deterministic firmware+Linux boot (byte-identical state checkpoints).
 test-arm64emu-boot-jit:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	@ARM64EMU_EMU_FLAGS=--jit tests/arm64emu/boot/run_tests.sh
 	@tests/arm64emu/boot/run_jit_consist.sh
 
@@ -422,7 +450,7 @@ test-arm64emu-boot-pd-full: test-arm64emu-boot-pd
 # Nothing else builds that configuration, which is exactly why it rots
 # unnoticed.
 test-arm64emu-embed:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu-embed
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu-embed)
 	@ARM64EMU_EMU=$(BUILD)/arm64emu-embed tests/arm64emu/boot/run_tests.sh
 
 # Cross-engine differential fuzzing: random blocks over the JIT's inlined
@@ -430,7 +458,7 @@ test-arm64emu-embed:
 # variants), byte-identical HLT line and full register dump required per seed.
 # ARM64EMU_SEEDS overrides the seed count (default 200); see docs/arm64emu/parity.md.
 fuzz-arm64emu:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	@tests/arm64emu/boot/run_fuzz_engines.sh
 else
 test-arm64emu-boot test-arm64emu-boot-pd test-arm64emu-boot-jit test-arm64emu-boot-jit-full \
@@ -441,10 +469,9 @@ endif
 # The --jit suite plus one consistency checkpoint, for the AArch64 backend,
 # under qemu-user. Skips politely when the cross pieces are absent.
 test-arm64emu-boot-jit-a64:
-	@command -v qemu-aarch64 >/dev/null 2>&1 && command -v clang >/dev/null 2>&1 \
-	    && [ -e $(ARM64EMU_A64_SYSROOT)/lib/libc.a ] \
+	@command -v qemu-aarch64 >/dev/null 2>&1 && $(arm64emu_a64_buildable) \
 	    || { echo "SKIP: qemu-aarch64 / clang / aarch64 cross libc missing"; exit 0; }; \
-	$(MAKE) --no-print-directory $(BUILD)/arm64emu-a64 && \
+	$(MAKE) --no-print-directory $(call suite_needs,arm64emu-a64) && \
 	ARM64EMU_RUNNER=qemu-aarch64 ARM64EMU_EMU=$(CURDIR)/$(BUILD)/arm64emu-a64 ARM64EMU_EMU_FLAGS=--jit \
 	    tests/arm64emu/boot/run_tests.sh && \
 	ARM64EMU_RUNNER=qemu-aarch64 ARM64EMU_EMU=$(CURDIR)/$(BUILD)/arm64emu-a64 ARM64EMU_POINTS=4000000 \
@@ -476,7 +503,7 @@ test-arm64emu-chroot-env:
 
 # The full differential suite vs the oracle, interpreter mode.
 test-arm64emu-chroot:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	bash tests/arm64emu/chroot/run_tests.sh $(BUILD)/arm64emu
 
 # $(call arm64emu_jit_wrapper,EMU,SCRIPT): SCRIPT runs EMU with --jit.
@@ -491,7 +518,7 @@ arm64emu_jit_wrapper = mkdir -p $(ARM64EMU_CHROOT_TESTS); \
 # FP corner semantics are host-C by design and have no external oracle. On an
 # AArch64 host this is also the only thing that ever executes backend_a64.c.
 test-arm64emu-chroot-jit:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	sh tests/arm64emu/chroot/run_consist.sh $(BUILD)/arm64emu
 	$(call arm64emu_jit_wrapper,$(BUILD)/arm64emu,$(ARM64EMU_CHROOT_TESTS)/jit_emu.sh)
 	bash tests/arm64emu/chroot/run_tests.sh $(ARM64EMU_CHROOT_TESTS)/jit_emu.sh
@@ -512,7 +539,7 @@ arm64emu_m32_runnable = t=$$(mktemp -d) || exit 1; \
 
 test-arm64emu-chroot32:
 	@if $(arm64emu_m32_runnable); then \
-	    $(MAKE) --no-print-directory $(BUILD)/arm64emu32 && \
+	    $(MAKE) --no-print-directory $(call suite_needs,arm64emu32) && \
 	    ARM64EMU_EMU_CC="$(ARM64EMU_M32CC)" ARM64EMU_EMU_CFLAGS="$(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS)" \
 	      bash tests/arm64emu/chroot/run_tests.sh $(BUILD)/arm64emu32; \
 	else \
@@ -527,7 +554,7 @@ test-arm64emu-chroot32:
 test-arm64emu-chroot32-jit:
 	@if $(arm64emu_m32_runnable); then \
 	    set -e; \
-	    $(MAKE) --no-print-directory $(BUILD)/arm64emu32; \
+	    $(MAKE) --no-print-directory $(call suite_needs,arm64emu32); \
 	    sh tests/arm64emu/chroot/run_consist.sh $(BUILD)/arm64emu32; \
 	    $(call arm64emu_jit_wrapper,$(BUILD)/arm64emu32,$(ARM64EMU_CHROOT_TESTS)/jit32_emu.sh); \
 	    ARM64EMU_EMU_CC="$(ARM64EMU_M32CC)" ARM64EMU_EMU_CFLAGS="$(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS)" \
@@ -540,7 +567,7 @@ test-arm64emu-chroot32-jit:
 # Bionic keyring gate and the emulated-hardlink scheme, under the full
 # differential suite (ARM64EMU_L2S_BUILD=1 tells it the scheme is compiled in).
 test-arm64emu-chroot-android-sim:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu_asim
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu_asim)
 	ARM64EMU_L2S_BUILD=1 bash tests/arm64emu/chroot/run_tests.sh $(BUILD)/arm64emu_asim
 
 # Android-seccomp regression gate: the ENTIRE differential suite with the
@@ -549,7 +576,7 @@ test-arm64emu-chroot-android-sim:
 # syscall and the SIGSYS net covers the rest. Needs host seccomp (any normal
 # Linux).
 test-arm64emu-chroot-seccomp:
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	@mkdir -p $(ARM64EMU_CHROOT_TESTS)
 	$(CC) $(ARM64EMU_FLAGS) -o $(ARM64EMU_CHROOT_TESTS)/seccomp_wrap.bin tests/arm64emu/chroot/seccomp_wrap.c
 	printf '#!%s\nexec %s %s "$$@"\n' "$$(command -v sh)" "$(CURDIR)/$(ARM64EMU_CHROOT_TESTS)/seccomp_wrap.bin" \
@@ -603,11 +630,11 @@ test-arm64emu-chroot-pack:
 # oracle too, so build/arm64emu is built either way.
 test-arm64emu-chroot-native:
 ifneq ($(ARM64EMU_HOSTA64),)
-	@$(MAKE) --no-print-directory $(BUILD)/arm64emu
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	@sh tests/arm64emu/chroot/native/run.sh
 else
-	@if command -v clang >/dev/null 2>&1 && [ -e $(ARM64EMU_A64_SYSROOT)/lib/libc.a ]; then \
-	    $(MAKE) --no-print-directory $(BUILD)/arm64emu $(BUILD)/arm64emu-a64 && \
+	@if $(arm64emu_a64_buildable); then \
+	    $(MAKE) --no-print-directory $(call suite_needs,arm64emu arm64emu-a64) && \
 	    ARM64EMU_NATIVE_BIN=$${ARM64EMU_NATIVE_BIN:-$(CURDIR)/$(BUILD)/arm64emu-a64} \
 	      sh tests/arm64emu/chroot/native/run.sh; \
 	else \
@@ -637,7 +664,8 @@ help:
 	@echo '  arm64emu_asim            its Android-behavior build'
 	@echo '  arm64emu-embed           its embedded (-DANDROID_JNI) configuration'
 	@echo '  arm64emu-a64             its static-PIE AArch64 cross build (clang + lld)'
-	@echo 'Tests (one suite at a time):'
+	@echo 'Tests (never two of these at a time):'
+	@echo '  test-all                 every suite, side by side in sandboxes (bubblewrap)'
 	@echo '  test                     the main suites: boot, chroot, chroot-native'
 	@echo '  test-arm64emu-boot       boot mode: asm suite, plain interpreter'
 	@echo '  test-arm64emu-boot-pd    predecoded tier + consistency'
@@ -654,6 +682,12 @@ help:
 	@echo '  test-arm64emu-chroot-pack  record a replayable test pack'
 	@echo '  test-arm64emu-chroot-env  provision the test rootfs'
 	@echo '  test-arm64emu-chroot-native  the native tier, chroot --native'
+	@echo 'Which tests (environment):'
+	@echo "  ARM64EMU_TEST_ONLY='c/pidfd* ptrace/mtexec'  these alone, of any suite or of test-all"
+	@echo '  ARM64EMU_TEST_LIST=1     none: a suite prints the names of its tests'
+	@echo "  ARM64EMU_TEST_SUITES='chroot chroot-jit'  test-all: these suites"
+	@echo '  ARM64EMU_TEST_FORCE=1    test-all: also those unchanged since they were green'
+	@echo '  ARM64EMU_TEST_JOBS=N     test-all: runs at a time (3/4 of the CPUs)'
 	@echo 'Housekeeping:'
 	@echo '  clean                    remove build/ but the test cache'
 	@echo '  clean-testenv            remove the test cache (rootfs images, recordings)'

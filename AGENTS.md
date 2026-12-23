@@ -30,7 +30,9 @@ lib/link2symlink/      hardlink emulation (--link2symlink) shared by both of chr
                        mode's tiers
 src/arm64emu/          the program's sources, and its AGENTS.md: what both modes
                        share, and boot/, chroot/ (chroot/native/: the native tier)
-tests/arm64emu/        its test suites: boot/, chroot/ (chroot/native/)
+tests/arm64emu/        its test suites: boot/, chroot/ (chroot/native/); which of a
+                       suite's tests a run makes (select.sh), and all suites side
+                       by side (run_parallel.sh)
 docs/arm64emu/         its documentation; README.md is its user guide
 .github/workflows/     arm64emu.yml, plus version.yml (release tags)
 build/                 everything the build makes (gitignored, see below)
@@ -103,8 +105,8 @@ only, chroot mode's native tier where the compiler targets AArch64 only.
 Everything produced goes under `build/`: the program and its variant builds as
 `build/<name>`, objects in `build/obj/<flavour>/`, the programs the suites build
 in `build/tests/arm64emu/`, the provisioned test rootfs images and recordings in
-`build/cache/arm64emu/`. `make clean` keeps `build/cache/`;
-`make clean-testenv` removes it.
+`build/cache/arm64emu/`, the logs of `make test-all` in `build/round/`.
+`make clean` keeps `build/cache/`; `make clean-testenv` removes it.
 
 `CC`, `CFLAGS` and `LDFLAGS` are arm64emu's host compiler and extra flags, of
 its own sources and of the `lib/arm64` it links alike (`make CFLAGS="-O3
@@ -119,9 +121,21 @@ among the latter; see the program's guide). `make test` runs the three main
 suites one after another: `test-arm64emu-boot`, `test-arm64emu-chroot`,
 `test-arm64emu-chroot-native`.
 
+`make test-all` is the full run, the one to make before a commit: every suite,
+all of its tests, side by side, each run in a sandbox of its own
+(`tests/arm64emu/run_parallel.sh`; needs bubblewrap). It leaves out a suite
+whose program, tests and host are what they were when it was last green
+(`ARM64EMU_TEST_FORCE=1` runs it too), and never tries a failed test again.
+
+`ARM64EMU_TEST_ONLY='c/pidfd* ptrace/mtexec' make test-arm64emu-chroot` runs
+the tests it names and no other, for while a change is being made; `make
+test-all` takes it as well, for every configuration.
+
 **Important**: never run two suites at the same time. They share fixed scratch
 names and have timing-sensitive rows. The Makefile chains several suites named
 on one command line, but it cannot see a suite started from another shell.
+The one exception is what `make test-all` does, whose sandboxes have those
+names to themselves; do not start a suite beside it either.
 
 A change to `lib/arm64/`, or to what both of arm64emu's modes share, is tested
 by both modes' suites, interpreter and JIT; a change to `lib/link2symlink/` by
@@ -134,7 +148,8 @@ its prefix: `ARM64EMU_` (`ARM64EMU_JIT_` for JIT knobs, `ARM64EMU_NATIVE_` for
 the native tier's own and its suite's), whichever the mode or the tier; a knob
 both tiers have is one name. Shared code takes the prefix from the program
 (`lib/arm64`'s `g_env_prefix`). New variables must also be added to the
-program's built-in help.
+program's built-in help, those of the test harness (`ARM64EMU_TEST_`) to
+`make help`.
 
 ## Versioning
 

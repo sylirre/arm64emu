@@ -27,6 +27,9 @@ set -u
 # Overridable for debugging.
 export ARM64EMU_RTCLOCK="${ARM64EMU_RTCLOCK:-0}"
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+WANT_HOST=" boot/pd-consist "    # its kernel and initrd may be in $HOME
+. "$ROOT/tests/arm64emu/select.sh"
+want boot/pd-consist || want_done 0
 # ARM64EMU_EMU / ARM64EMU_RUNNER: alternate binary and launcher prefix (qemu-aarch64).
 EMU="${ARM64EMU_EMU:-$ROOT/build/arm64emu}"
 BIOS=${ARM64EMU_BIOS:-/usr/share/qemu-efi-aarch64/QEMU_EFI.fd}
@@ -41,8 +44,8 @@ POINTS=${ARM64EMU_POINTS:-"1000000 4000000 16000000 64000000 300000000"}
 ARM64EMU_TIMEOUT="${ARM64EMU_TIMEOUT:-900}"
 
 [ -x "$EMU" ] || { echo "build arm64emu first"; exit 1; }
-[ -r "$BIOS" ] || { echo "SKIP: no firmware at $BIOS"; exit 0; }
-[ -r "$KERNEL" ] && [ -r "$INITRD" ] || { echo "SKIP: no kernel/initrd"; exit 0; }
+[ -r "$BIOS" ] || { echo "SKIP: no firmware at $BIOS"; want_done 0; }
+[ -r "$KERNEL" ] && [ -r "$INITRD" ] || { echo "SKIP: no kernel/initrd"; want_done 0; }
 
 OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT
 pass=0; fail=0
@@ -72,4 +75,4 @@ for N in $POINTS; do
 done
 echo "----"
 echo "passed=$pass failed=$fail"
-[ "$fail" -eq 0 ]
+want_done $((fail > 0))

@@ -8,6 +8,8 @@ set -u
 # CNTVCT advances 1 tick/insn). Overridable for debugging.
 export ARM64EMU_RTCLOCK="${ARM64EMU_RTCLOCK:-0}"
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+. "$ROOT/tests/arm64emu/select.sh"    # want: which of the tests this run makes
+want_elsewhere boot/pd-consist boot/jit-consist
 # ARM64EMU_EMU: alternate emulator binary; ARM64EMU_RUNNER: launcher prefix (e.g.
 # qemu-aarch64 for the cross-built AArch64-backend binary).
 EMU="${ARM64EMU_EMU:-$ROOT/build/arm64emu}"
@@ -39,13 +41,14 @@ fi
 OBJCOPY="$(command -v llvm-objcopy || command -v aarch64-linux-gnu-objcopy || command -v objcopy)"
 
 if [ -z "$CC_AS" ] || [ -z "$OBJCOPY" ]; then
-    echo "SKIP: no aarch64 assembler/objcopy available"; exit 0
+    echo "SKIP: no aarch64 assembler/objcopy available"; want_done 0
 fi
 
 LOAD=0x40000000
 pass=0; fail=0
 for src in "$ASM"/*.S; do
     name="$(basename "$src" .S)"
+    want "boot/$name" || continue
     elf="$OUT/$name.elf"; bin="$OUT/$name.bin"
     if ! $CC_AS -nostdlib -Wl,-Ttext=$LOAD -Wl,-e,_start "$src" -o "$elf" 2>"$OUT/err"; then
         echo "FAIL $name (assemble)"; cat "$OUT/err"; fail=$((fail+1)); continue
@@ -80,4 +83,4 @@ for src in "$ASM"/*.S; do
 done
 echo "----"
 echo "passed=$pass failed=$fail"
-[ "$fail" -eq 0 ]
+want_done $((fail > 0))

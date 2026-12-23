@@ -566,6 +566,7 @@ byte-for-byte identical.
 ### Testing
 
 ```sh
+make test-all                       # every suite of both modes, side by side
 make test-arm64emu-chroot           # differential test suite
 make test-arm64emu-chroot-seccomp   # same suite with the emulator under an
                                     # Android-Oreo seccomp mimic (no device needed)
@@ -622,6 +623,16 @@ translator does *between* instructions — register allocation and spills, the
 lazy-flag window from a producer to its consumer, fused memory runs, the
 block-local vector-register cache — none of which a single-instruction stub
 can exercise.
+
+`ARM64EMU_TEST_ONLY='c/pidfd* fixture/odirect'` runs the tests it names (shell
+patterns) and no other, and `ARM64EMU_TEST_LIST=1` prints their names.
+
+`make test-all` runs the suites of both modes and of the native tier, in every
+configuration, several at a time: each run in a sandbox made with bubblewrap,
+since two of them may not share a host. It leaves out a suite whose program,
+tests and host are the same as when it was last green (`ARM64EMU_TEST_FORCE=1`
+runs those too), and keeps its logs in `build/round/logs`. Do not start another
+suite beside it.
 
 Override the location of test environment with variable `ARM64EMU_TEST_ROOT`.
 Wipe test environment with `make clean-testenv` (`make clean` keeps it).
@@ -1001,6 +1012,8 @@ src/arm64emu/chroot/  chroot mode:
   thread.h        per-thread state (CPU is per-thread; Machine is shared)
   guest_abi.h     arm64 syscall numbers + explicit guest struct layouts
   main.c          its CLI, rootfs setup, initial exec
+tests/arm64emu/         select.sh (which of a suite's tests a run makes) and
+                        run_parallel.sh (all suites at once: make test-all)
 tests/arm64emu/boot/    self-checking assembly tests, the engines' consistency
                         and boot-log gates, the fuzzer, QEMU differential helpers
 tests/arm64emu/chroot/  asm + C differential tests, run_tests.sh; hostenv.sh picks

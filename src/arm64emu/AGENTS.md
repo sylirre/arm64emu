@@ -399,6 +399,10 @@ src/arm64emu/chroot/native/  chroot mode's native tier (`--native`; AArch64
                           check (unistd_check.c)
   include/cng/            its headers, the UAPI constants and its own syscall
                           table (unistd.h) re-declared from the AArch64 ABI
+tests/arm64emu/
+  select.sh               which of a suite's tests a run makes: every suite's
+                          script sources it and asks `want ITEM` before each
+  run_parallel.sh         every suite side by side in sandboxes (make test-all)
 tests/arm64emu/boot/
   run_tests.sh            builds and runs the asm suite (ARM64EMU_EMU_FLAGS picks the
                           engine; ARM64EMU_EMU/ARM64EMU_RUNNER pick an alternate binary)
@@ -492,6 +496,17 @@ In addition to the root `AGENTS.md`:
 
 ## Testing
 
+### All of it
+
+* `make test-all`: every suite below but the `-full` ones, side by side in sandboxes, less those nothing has changed for since they were last green (`ARM64EMU_TEST_FORCE=1`: those too). `ARM64EMU_TEST_SUITES='chroot chroot-jit'` picks suites, `ARM64EMU_TEST_JOBS=N` sets how many runs there are at a time; logs in `build/round/logs`. `tests/arm64emu/run_parallel.sh` says how it works and what it fails for.
+* `ARM64EMU_TEST_ONLY='c/pidfd* fixture/odirect'`, before any of the suites or `test-all`: the tests it names and no other. `ARM64EMU_TEST_LIST=1 make test-arm64emu-chroot` prints the names.
+
+What this asks of a test (`tests/arm64emu/select.sh`):
+
+* It is an item: its rows are printed between its own `want ITEM` and the next. A file in `asm/`, `c/` or `ptrace/` is one by being there, and so is a `check_fixture` line. A section of its own in run_tests.sh goes into `if want fixture/NAME; then` ... `fi`, and a new milestone script gets its line in the native tier's run.sh.
+* It leans on no other item, and leaves nothing another could trip over. A row that runs the program of a C or ptrace test once more says `again c/NAME` first.
+* A sandbox is a user, process, network and IPC namespace of its own, with `no_new_privs` and an empty capability bounding set. A test whose answers that changes, or that would ask less there (the host's interfaces, its other users), is named in its script's `WANT_HOST`; one that fails on a busy machine by its own doing, in `WANT_ALONE` (where the program is why, that is a bug to fix).
+
 ### Boot mode
 
 Basic testing which enough for most cases to ensure no regressions:
@@ -563,7 +578,8 @@ No `-E PATH=...` is needed for these: the guest gets PATH=/usr/local/sbin:/usr/l
 * No crashes.
 * No hangups.
 
-**Important**: do not run any of tests above in parallel with each other.
+**Important**: do not run any of tests above in parallel with each other, nor
+beside `make test-all`, which alone keeps those it runs apart.
 
 ## Diagnostics
 

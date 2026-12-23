@@ -12,6 +12,7 @@ C11 with no external dependencies:
 ```sh
 make                 # build/arm64emu
 make test            # the main test suites, one after another
+make test-all        # every test suite, side by side (needs bubblewrap)
 make help            # every target
 ```
 
