@@ -5017,6 +5017,23 @@ if [ "$wrap_ok" = 1 ]; then
     else
         skip_build "native/guests/setid"
     fi
+    # One of them while threads start: a refusal has to stay with the thread
+    # that asked, and killed the process when it did not (setidthreads.c).
+    if "$AGCC" -static -O2 -pthread -o build/tests/arm64emu/chroot/fixtures/setidthreads.bin \
+            tests/arm64emu/chroot/fixtures/setidthreads.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        for sid_w in "" "$WRAP"; do
+            lbl="setid: ${sid_w:+refused by the host, }while threads start"
+            out=$(timeout -k 5 60 $sid_w "$EMU" chroot / build/tests/arm64emu/chroot/fixtures/setidthreads.bin 2>/dev/null); rc=$?
+            if [ "$rc" = 0 ] && [ "$out" = "refused=0" ]; then
+                pass=$((pass+1)); echo "PASS $lbl"
+            else
+                fail=$((fail+1)); echo "FAIL $lbl (rc=$rc, out='$out')"
+            fi
+        done
+        fx_rm build/tests/arm64emu/chroot/fixtures/setidthreads.bin
+    else
+        skip_build "fixtures/setidthreads"
+    fi
     # A refusal that merely selects a fallback is no news: the one-call pin
     # walk's openat2, glibc's faccessat2 before faccessat, statx. A session
     # under the filter says it is filtered and nothing else -- an Android 8

@@ -5670,14 +5670,39 @@ static int host_cap_setid(int gid) {
     return (d[0].effective >> (gid ? 6 : 7)) & 1;   /* CAP_SETGID, CAP_SETUID */
 }
 
-static u64 host_setid(int gid, int fn, u32 r, u32 e, u32 s) {
-    int rc;
+/* The call itself, which is this thread's alone. */
+static long host_setid_self(int gid, int fn, u32 r, u32 e, u32 s) {
+#ifdef SYS_setuid32     /* as host_setfsid */
+#define SETID_NR(call) (gid ? SYS_##call##gid32 : SYS_##call##uid32)
+#else
+#define SETID_NR(call) (gid ? SYS_##call##gid : SYS_##call##uid)
+#endif
     switch (fn) {
-    case ID_SET:   rc = gid ? setgid(r) : setuid(r); break;
-    case ID_SETRE: rc = gid ? setregid(r, e) : setreuid(r, e); break;
-    default:       rc = gid ? setresgid(r, e, s) : setresuid(r, e, s); break;
+    case ID_SET:   return syscall(SETID_NR(set), r);
+    case ID_SETRE: return syscall(SETID_NR(setre), r, e);
+    default:       return syscall(SETID_NR(setres), r, e, s);
     }
-    if (rc == 0) return 0;
+#undef SETID_NR
+}
+
+static u64 host_setid(int gid, int fn, u32 r, u32 e, u32 s) {
+    /* This thread asks, by itself, and what the host refuses or fails is
+     * settled with that. The libc's functions have every thread of the process
+     * make the call (glibc's setxid broadcast, musl's __synccall), in a signal
+     * handler that runs even where a thread holds everything else blocked
+     * (sig_helper_mask), SIGSYS too. A call the filter refuses would raise that,
+     * and a SIGSYS that has to be delivered while blocked kills the process. */
+    if (host_setid_self(gid, fn, r, e, s) == 0) {
+        /* What was granted the other threads are to have as well, as the ids it
+         * came to and not as the call: made again it can do more. A setuid(0)
+         * that gives a program back its effective id gives it the privilege
+         * too, and the next one sets all three. */
+        uid_t ur, ue, us;
+        gid_t gr, ge, gs;
+        int rc = gid ? getresgid(&gr, &ge, &gs) || setresgid(gr, ge, gs)
+                     : getresuid(&ur, &ue, &us) || setresuid(ur, ue, us);
+        return rc == 0 ? 0 : host_err();
+    }
     if (errno != ENOSYS) return host_err();
     const Ids was = host_ids(gid);
     Ids now = was;

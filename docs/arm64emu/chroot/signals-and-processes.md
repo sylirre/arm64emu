@@ -118,6 +118,8 @@ with signals blocked — every host signal but the host libc's own (32 up to its
 thread to answer theirs), by the raw syscall with the kernel's 64-bit set
 (`host_block_all`). A `sigfillset`'d `sigset_t` is four bytes on 32-bit Bionic
 and blocked nothing above 32 there — none of the RT signals a flood is made of.
+What a broadcast has a thread do in there it does with `SIGSYS` blocked, so a
+call the host's filter refuses is never broadcast (`host_setid`).
 The same goes for the few places a thread queues a signal for itself (a traced
 self-stop, the signal a ptrace stop hands on, `sigq_push_local`): the handler
 is the only writer of the queue's head, and one that landed inside such a push
