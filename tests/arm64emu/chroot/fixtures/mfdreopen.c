@@ -328,6 +328,8 @@ int main(void) {
     if (k == 0) {
         int got[4], tr;
         int n = recv_fds(sv[1], got, 4, &tr);
+        char go;                /* our line comes after the sender's (below) */
+        (void)!read(sv[1], &go, 1);
         T("child");
         N("got", n);
         N("trunc", tr);
@@ -340,6 +342,9 @@ int main(void) {
     T("send");
     N("sent", send_fds(sv[0], pair, 2));
     NL();
+    /* Every piece of a line is a write of its own, and the child has its
+     * message before this line is out: it waits to be told that it is. */
+    (void)!write(sv[0], "g", 1);
     waitpid(k, NULL, 0);
     int before = next_fd();
     send_fds(sv[0], pair, 2);
