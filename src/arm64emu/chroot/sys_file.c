@@ -4144,7 +4144,7 @@ SYSDEF(mount) {
     if (!strcmp(fstype, "tmpfs") || !strcmp(fstype, "ramfs")) {
         char backing[PATH_MAX];
         if (!tisdir) return (u64)(s64)-ENOTDIR;
-        r = tmpfs_dir_new(m, backing);
+        r = tmpfs_dir_new(backing);
         if (r < 0) return (u64)(s64)r;
         /* mode= from the option string, like the kernel's tmpfs parser; the
          * default matches the kernel's (0755, not the /tmp 01777 an fstab sets). */

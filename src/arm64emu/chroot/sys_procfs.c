@@ -461,10 +461,13 @@ static void put_overflowid(int fd) {
  *
  * (deeper waiters carry more leading blanks before the arrow). The pid is
  * the fourth field after the number and the optional arrow, whatever the
- * type -- POSIX/FLOCK/OFDLCK/LEASE all print three words before it. Returns
- * 0 to leave the line out, 1 when it was written; *hidden carries "the lock
- * this waiter is queued on was left out" from one line to the next. */
-static int put_locks_line(int fd, const char *ln, size_t len, int *hidden) {
+ * type -- POSIX/FLOCK/OFDLCK/LEASE all print three words before it -- and the
+ * file follows it, device and inode: a lock on `own`, spelled as it is there,
+ * is the emulator's. Returns 0 to leave the line out, 1 when it was written;
+ * *hidden carries "the lock this waiter is queued on was left out" from one
+ * line to the next. */
+static int put_locks_line(int fd, const char *ln, size_t len, const char *own,
+                          int *hidden) {
     size_t i = 0;
     while (i < len && ln[i] != ' ') i++;                /* "N:" */
     while (i < len && ln[i] == ' ') i++;
@@ -492,7 +495,8 @@ static int put_locks_line(int fd, const char *ln, size_t len, int *hidden) {
     if (!waiter) {
         /* locks_show: a lock whose owner translates to nobody is skipped, and
          * with it everything queued behind it. An OFD lock's -1 is shown. */
-        *hidden = pid > 0 && view == 0;
+        *hidden = (pid > 0 && view == 0) ||
+                  (*own && len - pe > strlen(own) && !memcmp(ln + pe, own, strlen(own)));
         if (*hidden) return 0;
     } else if (*hidden) {
         return 0;
@@ -514,11 +518,13 @@ static int put_locks_line(int fd, const char *ln, size_t len, int *hidden) {
  * lock_get_status): a lock whose owner the caller cannot see is left out
  * together with the requests queued behind it, a queued request whose owner
  * the caller cannot see is shown with pid 0, and the numbering keeps its
- * gaps, since the iterator counts the hidden entries too. Each line keeps its
- * own bytes apart from the pid field, so the fixed-width layout that
- * lslocks(8) and its kind parse survives. Returns 0, or -1 when the host's
- * file cannot be opened (the caller lets the host answer that itself: nothing
- * is disclosed by an open the host refuses). */
+ * gaps, since the iterator counts the hidden entries too. The locks on
+ * /dev/zero are left out as well: they are what sessions of the emulator are
+ * known to be alive by, this one and any other (path.c, "how long a tmpfs
+ * lasts"). Each line keeps its own bytes apart from the pid field, so the
+ * fixed-width layout that lslocks(8) and its kind parse survives. Returns 0,
+ * or -1 when the host's file cannot be opened (the caller lets the host answer
+ * that itself: nothing is disclosed by an open the host refuses). */
 static int put_locks(int fd) {
     fdwin_enter();   /* the host file's fd is ours, briefly (machine.h) */
     int hfd = open("/proc/locks", O_RDONLY | O_CLOEXEC);
@@ -539,11 +545,16 @@ static int put_locks(int fd) {
     close(hfd);
     fdwin_leave();
     if (!buf) return 0;                    /* out of memory: an empty view */
+    char own[64] = "";
+    struct stat st;
+    if (stat("/dev/zero", &st) == 0)
+        snprintf(own, sizeof own, " %02x:%02x:%llu ", (unsigned)major(st.st_dev),
+                 (unsigned)minor(st.st_dev), (unsigned long long)st.st_ino);
     int hidden = 0;
     for (size_t i = 0; i < n; ) {
         size_t e = i;
         while (e < n && buf[e] != '\n') e++;
-        put_locks_line(fd, buf + i, e - i, &hidden);
+        put_locks_line(fd, buf + i, e - i, own, &hidden);
         i = e + 1;
     }
     free(buf);

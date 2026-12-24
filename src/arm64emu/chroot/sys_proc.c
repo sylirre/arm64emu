@@ -85,11 +85,12 @@ static __attribute__((noreturn)) void process_exit(CPU *c) {
                                  * killed under PTRACE_O_EXITKILL */
     shm_detach_all(m);          /* drop this process's shm attaches (nattch--) */
     sembroker_exit(m);          /* apply this process's SEM_UNDO adjustments */
-    tmpfs_session_cleanup(m);   /* session root only: drop emulated tmpfs trees */
     proctab_unregister((s32)getpid());
     ptrace_wake_waiters();      /* wake a parent polling in wait4 */
     diag_prof_flush(m);         /* ARM64EMU_PROF: the program's profile */
     jit_stats_flush();
+    tmpfs_session_leave();      /* the session's last process: its emulated
+                                 * tmpfs trees. Nothing may follow (path.c) */
     _exit(code);                /* terminates the whole process (all threads) */
 }
 

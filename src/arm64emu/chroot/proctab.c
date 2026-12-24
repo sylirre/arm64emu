@@ -2858,6 +2858,8 @@ static void proctab_spawn_broker(struct sockaddr_un *a, socklen_t al, size_t siz
         return;
     }
     /* middle child */
+    tmpfs_session_forget();   /* the daemon outlives the session, and must not
+                               * pass for a process of it (path.c) */
     setsid();
     p = fork();
     if (p != 0) _exit(0);   /* middle exits (or fork failed): grandchild detaches */

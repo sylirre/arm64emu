@@ -870,11 +870,15 @@ static int join_host(const char *host, const char *rem, char *out) {
 static struct BindTab {
     int n;
     unsigned nextseq;       /* stack position handed to the next mount */
+    int tmpfs;              /* a tmpfs was mounted: there is a directory to
+                             * remove at the session's end (below) */
     struct Bind e[BIND_MAX];
 } g_bindtab_fallback;
 static struct Bind *g_binds = g_bindtab_fallback.e;
 static int *g_nbinds = &g_bindtab_fallback.n;
 static unsigned *g_bindseq = &g_bindtab_fallback.nextseq;
+static int *g_tmpfs_made = &g_bindtab_fallback.tmpfs;   /* the session's, also
+                             * in a process with a table of its own */
 
 static int bind_snap(int i, const char *pfx, char *guest_out, char *host_out,
                      size_t *glen_out, unsigned *seq_out, unsigned *hroot_out);
@@ -887,6 +891,7 @@ void bindtab_init(void) {
     g_binds = t->e;
     g_nbinds = &t->n;
     g_bindseq = &t->nextseq;
+    g_tmpfs_made = &t->tmpfs;
 }
 
 /* A guest that asked for a mount namespace of its own (clone/unshare with
@@ -931,9 +936,10 @@ void bindtab_unshare(void) {
  * original reappearing on umount. bubblewrap builds its whole sandbox scaffold
  * in such a tmpfs, so this is what makes it (and flatpak-style helpers) run.
  *
- * The directories live under one per-invocation session directory, so a single
- * sweep at the end of the session removes them all; a session killed before it
- * could clean up is swept by the next invocation that finds its root pid gone.
+ * The directories live under one per-invocation session directory, which the
+ * session's last process removes, all of them at once; what a session killed
+ * before it could do that left behind is swept by the next invocation, which
+ * can tell that it is over ("how long a tmpfs lasts", below).
  * Backing store choice mirrors the IPC broker's fallback (proctab.c): real
  * tmpfs where the host has an ownerless one, app-writable dirs on Android. */
 static const char *tmpfs_base(void) {
@@ -1018,26 +1024,92 @@ int a64_mfdfile(int cloexec) {
     return fd;
 }
 
-/* "arm64emu-tmpfs.<uid>.<root pid>": the root pid (high half of the session
- * nonce, seeded in main and fork-inherited) both scopes the directory to this
- * invocation and lets a later run test whether it is still alive. The bare
- * name is kept separate from the base directory because both cleanup paths
- * work relative to an open fd on that base, never by path. */
-static int tmpfs_session_name(const struct Machine *m, char *out, size_t cap) {
-    int n = snprintf(out, cap, "arm64emu-tmpfs.%u.%u",
-                     (unsigned)getuid(), (unsigned)(m->shm_session >> 32));
-    return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
+/* How long a tmpfs lasts: as long as the mount table that shows it, which is
+ * until the last process of the session is gone. The first one's death says
+ * nothing -- a daemon outlives it and goes on using the mount -- and no process
+ * can keep count of the others, since a SIGKILL takes one away without a word.
+ * The kernel can: all the processes of a session hold one lock between them,
+ * which the first takes before it forks (tmpfs_session_lock).
+ *
+ * It is a lock on one byte of /dev/zero, at an offset of the session's own, and
+ * belongs to the open file rather than to a process (F_OFD_SETLK). What keeps
+ * the file open is a mapping of it, not a descriptor, which would sit in the
+ * guest's own table. A fork copies the mapping, a guest's execve leaves it
+ * alone, and the lock is gone when the last process is, however it went.
+ * Anybody can ask whether a session's byte is locked: a process on its way out,
+ * to learn whether it was the last (tmpfs_session_leave), and the start of
+ * another session, about every directory it finds (tmpfs_sweep_stale).
+ *
+ * The directory's name says what to ask:
+ *
+ *   arm64emu-tmpfs.<uid>.<root pid>.<offset>.<device /dev/zero is on>
+ *
+ * the last two in hex. The device is there for containers that share a /dev/shm
+ * and have device files of their own: neither can see the other's locks, so
+ * neither may take them for free. A session that gets no such lock -- a kernel
+ * before 3.15 has none -- is "arm64emu-tmpfs.<uid>.<root pid>" and is judged by
+ * its first process alone. None of its processes can tell that it is the last,
+ * so its directory is left for the next start. */
+#ifndef F_OFD_GETLK
+#define F_OFD_GETLK 36
+#define F_OFD_SETLK 37
+#endif
+
+static struct {
+    char name[80];        /* the session directory's */
+    void *lock;           /* the mapping that keeps the lock */
+    u64 at, dev;          /* the byte it is on, 0 if there is none; the device */
+} g_tmpfs;
+
+/* Is byte `at` of /dev/zero locked? 1 or 0, or -1 when that cannot be told:
+ * the /dev/zero here is not the one on `dev`, or its locks cannot be asked. */
+static int tmpfs_lock_held(u64 at, u64 dev) {
+    int fd = open("/dev/zero", O_RDONLY | O_CLOEXEC), r = -1;
+    if (fd < 0) return -1;
+    struct stat st;
+    struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
+                        .l_start = (off_t)at, .l_len = 1 };
+    if (fstat(fd, &st) == 0 && (u64)st.st_dev == dev &&
+        fcntl(fd, F_OFD_GETLK, &fl) == 0)
+        r = fl.l_type != F_UNLCK;
+    close(fd);
+    return r;
 }
 
-/* "<base>/<session name>", for the callers that still need the full path. */
-static int tmpfs_session_path(const struct Machine *m, char *out) {
-    const char *base = tmpfs_base();
-    if (!base) return -EACCES;
-    char name[64];
-    int r = tmpfs_session_name(m, name, sizeof name);
-    if (r < 0) return r;
-    int n = snprintf(out, PATH_MAX, "%s/%s", base, name);
-    return (n > 0 && n < PATH_MAX) ? 0 : -ENAMETOOLONG;
+/* Take the session's lock, in its first process and before there is a second
+ * (main): the others come by it by being forked. Only a session with fake ids
+ * can mount anything, so only one that has them takes it. */
+void tmpfs_session_lock(struct Machine *m) {
+    unsigned uid = (unsigned)getuid(), pid = (unsigned)getpid();
+    snprintf(g_tmpfs.name, sizeof g_tmpfs.name, "arm64emu-tmpfs.%u.%u", uid, pid);
+    if (!m->fake_id || getenv("ARM64EMU_TMPFS_FORCE_OLD")) return;
+    int fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    u64 at = m->shm_session & (~0ull >> 2);   /* the session's nonce, as an off_t */
+    struct stat st;
+    struct flock fl = { .l_type = F_RDLCK, .l_whence = SEEK_SET,
+                        .l_start = (off_t)at, .l_len = 1 };
+    void *p = MAP_FAILED;
+    if (at && fstat(fd, &st) == 0 && fcntl(fd, F_OFD_SETLK, &fl) == 0)
+        p = mmap(NULL, 1, PROT_NONE, MAP_PRIVATE, fd, 0);   /* a shared one is
+                                          * of a file made for it, not of this */
+    close(fd);
+    if (p == MAP_FAILED) return;
+    /* Asked, not assumed: a host that is an emulator itself may map a file and
+     * not keep it open for that. */
+    if (tmpfs_lock_held(at, (u64)st.st_dev) != 1) { munmap(p, 1); return; }
+    g_tmpfs.lock = p;
+    g_tmpfs.at = at;
+    g_tmpfs.dev = (u64)st.st_dev;
+    snprintf(g_tmpfs.name, sizeof g_tmpfs.name, "arm64emu-tmpfs.%u.%u.%llx.%llx",
+             uid, pid, (unsigned long long)at, (unsigned long long)st.st_dev);
+}
+
+/* A process of ours that is no guest and may outlive them all (proctab.c's
+ * broker) does not count. */
+void tmpfs_session_forget(void) {
+    if (g_tmpfs.lock) munmap(g_tmpfs.lock, 1);
+    g_tmpfs.lock = NULL;
 }
 
 /* Recursively delete the entry `name` inside the already-open directory
@@ -1083,10 +1155,13 @@ static void rm_rf_at(int dirfd, const char *name, int depth) {
 }
 
 /* Fresh empty directory to back one tmpfs mount. */
-int tmpfs_dir_new(struct Machine *m, char *host_out) {
+int tmpfs_dir_new(char *host_out) {
     char sess[PATH_MAX];
-    int r = tmpfs_session_path(m, sess);
-    if (r < 0) return r;
+    const char *base = tmpfs_base();
+    if (!base) return -EACCES;
+    int r = snprintf(sess, sizeof sess, "%s/%s", base, g_tmpfs.name);
+    if (r <= 0 || r >= PATH_MAX) return -ENAMETOOLONG;
+    __atomic_store_n(g_tmpfs_made, 1, __ATOMIC_SEQ_CST);
     if (mkdir(sess, 0700) != 0 && errno != EEXIST) return -errno;
     /* EEXIST is the ordinary case -- a sibling process of this session got
      * here first -- but the base is world-writable, so "it exists" is not
@@ -1124,28 +1199,48 @@ int tmpfs_dir_new(struct Machine *m, char *host_out) {
     return -ENOSPC;
 }
 
-/* Remove this invocation's tmpfs directories. Called from the exit paths of the
- * session's root process only -- the one whose pid names the directory -- so a
- * sandbox that outlives a child keeps its mounts. */
-void tmpfs_session_cleanup(struct Machine *m) {
-    if ((u32)getpid() != (u32)(m->shm_session >> 32)) return;
+/* The last thing a process does before it ends: let go of the session's lock
+ * and, if nobody else has it, remove the session's directory.
+ *
+ * No child may come of this process any more. A sibling thread's fork would
+ * make one that does not hold the lock, and it may do so after this has found
+ * that nobody does. So the window opened here (machine.h), which a fork waits
+ * for, is never closed; and since the thread that waits has every lock of the
+ * emulator's by then, nothing that takes one may come after this. */
+void tmpfs_session_leave(void) {
+    if (!g_tmpfs.at || !__atomic_load_n(g_tmpfs_made, __ATOMIC_SEQ_CST)) return;
+    fdwin_enter();
+    void *lock = __atomic_exchange_n(&g_tmpfs.lock, NULL, __ATOMIC_ACQ_REL);
+    while (!lock) pause();   /* a sibling is ending the process, and is at it */
+    munmap(lock, 1);
+    if (tmpfs_lock_held(g_tmpfs.at, g_tmpfs.dev) != 0) return;
     const char *base = tmpfs_base();
-    if (!base) return;
-    char name[64];
-    if (tmpfs_session_name(m, name, sizeof name) < 0) return;
-    fdwin_enter();   /* the walk's descriptors are ours, and it is short (machine.h) */
-    int bfd = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (bfd >= 0) {
-        rm_rf_at(bfd, name, 0);
-        close(bfd);
-    }
-    fdwin_leave();
+    int bfd = base ? open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+    if (bfd < 0) return;
+    rm_rf_at(bfd, g_tmpfs.name, 0);
+    close(bfd);
 }
 
-/* Sweep session directories left behind by invocations that died without
- * cleaning up (SIGKILL, emulator crash). A pid that has been reused by a live
- * process is left alone: the cost is one stale tree, the alternative is
- * deleting a running session's mounts. */
+/* Is the session over whose directory is named "arm64emu-tmpfs.<uid>." and
+ * then `s`? Only a yes that is certain is one: the cost of a wrong no is a
+ * stale tree, that of a wrong yes a running session's files. */
+static int tmpfs_session_over(const char *s) {
+    unsigned long long at, dev;
+    int end = 0;
+    if (sscanf(s, "%*u.%llx.%llx%n", &at, &dev, &end) == 2 && !s[end])
+        return tmpfs_lock_held(at, dev) == 0;
+    /* A pid and nothing more: a session without a lock. (Or one of an older
+     * version, whose number was meant for a pid and was none: no process has
+     * it.) A pid that a live process has by now is left alone. */
+    char *e;
+    unsigned long pid = strtoul(s, &e, 10);
+    if (e == s || *e || !pid || pid > INT_MAX || pid == (unsigned long)getpid())
+        return 0;
+    return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
+}
+
+/* Sweep the directories of sessions that ended without removing them: killed
+ * to the last process, crashed, or without a lock to tell which was the last. */
 void tmpfs_sweep_stale(void) {
     const char *base = tmpfs_base();
     if (!base) return;
@@ -1154,18 +1249,10 @@ void tmpfs_sweep_stale(void) {
     char pre[64];
     int pl = snprintf(pre, sizeof pre, "arm64emu-tmpfs.%u.", (unsigned)getuid());
     struct dirent *de;
-    while ((de = readdir(d))) {
-        if (pl <= 0 || strncmp(de->d_name, pre, (size_t)pl)) continue;
-        const char *ps = de->d_name + pl;
-        long pid = 0;
-        for (const char *p = ps; *p; p++) {
-            if (*p < '0' || *p > '9') { pid = 0; break; }
-            pid = pid * 10 + (*p - '0');
-        }
-        if (pid <= 0 || pid == (long)getpid()) continue;
-        if (kill((pid_t)pid, 0) == 0 || errno != ESRCH) continue;   /* still alive */
-        rm_rf_at(dirfd(d), de->d_name, 0);
-    }
+    while ((de = readdir(d)))
+        if (pl > 0 && !strncmp(de->d_name, pre, (size_t)pl) &&
+            tmpfs_session_over(de->d_name + pl))
+            rm_rf_at(dirfd(d), de->d_name, 0);
     closedir(d);
 }
 

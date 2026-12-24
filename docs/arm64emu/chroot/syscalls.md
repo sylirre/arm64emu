@@ -1190,8 +1190,24 @@ same table, because no sandbox helper gets off the ground without them:
   `umount` — without any privilege. A `mode=` option is honored. The backing
   directories live under one per-invocation session directory (first writable of
   `/dev/shm`, `$XDG_RUNTIME_DIR`, `$TMPDIR`, `/data/local/tmp`, `/tmp`) which the
-  session's root process removes when it exits; a session killed before it could
-  clean up is swept by the next invocation that finds its root pid gone.
+  last process of the session removes as it ends; what a session killed before
+  that left is swept by the next invocation.
+
+  Which process is the last, and whether a session is over, is known by a lock
+  that all its processes hold together (`path.c`, "how long a tmpfs lasts"): one
+  byte of `/dev/zero`, taken before the first fork as an open-file-description
+  lock and kept by a mapping of the file instead of a descriptor, so that a
+  `fork` passes it on and the kernel drops it with the last process, a `SIGKILL`
+  included. The first process alone would not do: a daemon it leaves behind goes
+  on using the mount. The directory's name,
+  `arm64emu-tmpfs.<uid>.<root pid>.<offset>.<device>`, tells other sessions which
+  byte to ask about, and on which `/dev/zero`: one made under another `/dev` (a
+  container's that shares `/dev/shm`) is left alone. A host without such locks
+  (before 3.15) goes by the first process after all, and leaves the directory for
+  the next start; `ARM64EMU_TMPFS_FORCE_OLD=1` selects that tier. The name used to
+  hold a number that was meant for the first process's pid and was none: every
+  start deleted the files of every other session's tmpfs, in use or not, and no
+  session removed its own (`tests/arm64emu/chroot/fixtures/tmpfslife.c`).
 - **`proc`** and **`devpts`** bind the corresponding passthrough zone at the
   requested point, since the guest's `/proc` and `/dev/pts` already exist — the
   synthesized `/proc` files and magic links keep working under the new name
@@ -2320,7 +2336,9 @@ then make the consequences the caller depends on true:
   lock whose owner the guest cannot see is left out together with the
   requests queued behind it, a queued request whose owner it cannot see is
   shown with pid 0, an OFD lock's `-1` stands, and the numbering keeps the
-  gaps the kernel's iterator leaves. A host process holding a lock on a
+  gaps the kernel's iterator leaves. The emulator's own locks, those on
+  `/dev/zero` by which its sessions are known to be alive (see **`tmpfs`**
+  above), are left out too. A host process holding a lock on a
   shared file used to be named by both faces, with nothing else about it
   visible (`tests/arm64emu/chroot/fixtures/lockspid.c`, with `tests/arm64emu/chroot/hostlock.c` as the holder
   on the host side). Limits: beyond the registry cap extra guest processes

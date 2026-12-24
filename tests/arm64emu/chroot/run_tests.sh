@@ -5513,6 +5513,89 @@ else
 fi
 fi
 
+# ---- how long an emulated tmpfs lasts ----
+# Its files are in a directory of the host's (path.c, "how long a tmpfs lasts")
+# which is the session's until the last of its processes has gone, and goes with
+# it. Both used to hang on a number in the directory's name that was meant for
+# the first process's pid and was none: every start of a session took every
+# other one for over and deleted the files its guest was using, and no session
+# ever removed its own. The right pid would not do either, since a daemon that
+# outlives the first process still has the mount. So: a session with others
+# started beside it; one that two daemons live on in, begun before the mount
+# and after it; one that is killed, whose files the next start removes; and two
+# directories made by hand, the one with a lock nobody holds and the other, to
+# be left alone, with one that cannot be asked about here, being on a /dev that
+# is not ours (a container's that shares /dev/shm). Then the tier of a host
+# that has no such lock, where the first process stands for the session and the
+# directory waits for the next start. Self-checking.
+if want fixture/tmpfslife; then
+if [ -n "$AGCC" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/tmpfslife.bin \
+            tests/arm64emu/chroot/fixtures/tmpfslife.c 2>/dev/null; then
+        tl=$(mktemp -d) tl_base=
+        for cand in /dev/shm "${XDG_RUNTIME_DIR:-}" "${TMPDIR:-}" /data/local/tmp /tmp; do
+            [ -n "$cand" ] && [ -w "$cand" ] && { tl_base=$cand/arm64emu-tmpfs.$(id -u); break; }
+        done
+        tl_start() {   # tl_start MODE [VAR=VAL]: a session, up; its pids in $tl_pids
+            rm -rf "$tl/mnt" "$tl"/go*; mkdir "$tl/mnt"
+            env ${2:+"$2"} "$EMU" chroot --fake-id / \
+                "$PWD/build/tests/arm64emu/chroot/fixtures/tmpfslife.bin" "$tl" $1 > "$tl/out" 2>/dev/null &
+            tl_job=$!
+            for _ in $(seq 1500); do
+                grep -q '^up ' "$tl/out" && break
+                kill -0 "$tl_job" 2>/dev/null || break
+                sleep 0.02
+            done
+            tl_pids=$(sed -n 's/^up //p' "$tl/out")
+        }
+        # Another session: the sweep is made at its start, whatever it runs.
+        tl_other() { timeout -k 5 30 "$EMU" chroot / /nonexistent-sweep-probe >/dev/null 2>&1; }
+        tl_gone() {    # tl_gone PID: wait until it has ended
+            for _ in $(seq 1500); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.02; done
+        }
+        tl_said() { grep -v '^up ' "$tl/out" | paste -sd ';'; }
+        tl_left() {    # tl_left PID...: the directory of the session the first began
+            for d in "$tl_base.$1" "$tl_base.$1".*; do [ -e "$d" ] && { echo left; return; }; done
+            echo removed
+        }
+        tl_life() {    # tl_life [VAR=VAL]: beside another session, and at its end
+            tl_start "" ${1:+"$1"}
+            tl_other; : > "$tl/go"; wait "$tl_job"
+            echo "beside another: $(tl_said)"
+            echo "at its end: $(tl_left $tl_pids)"
+        }
+        got=$(tl_life
+            tl_start daemons; wait "$tl_job"; set -- $tl_pids
+            tl_other; : > "$tl/go.late"; tl_gone "${3:-0}"
+            tl_other; : > "$tl/go.early"; tl_gone "${2:-0}"
+            echo "its first process gone: $(tl_said)"
+            echo "at its end: $(tl_left $tl_pids)"
+            tl_start ""; kill -9 $tl_pids; wait "$tl_job"
+            echo "killed: $(tl_left $tl_pids)"
+            tl_other
+            echo "after the next start: $(tl_left $tl_pids)"
+            dev=$(stat -c %D /dev/zero)
+            mkdir "$tl_base.1.7e57.$dev" "$tl_base.1.7e57.${dev}0"
+            : > "$tl_base.1.7e57.$dev/f"; : > "$tl_base.1.7e57.${dev}0/f"
+            tl_other
+            for d in "$dev" "${dev}0"; do [ -e "$tl_base.1.7e57.$d/f" ] && echo left || echo removed; done |
+                paste -sd ' ' | sed 's/^/found: /'
+            rm -rf "$tl_base.1.7e57.$dev" "$tl_base.1.7e57.${dev}0" 2>/dev/null)
+        fixture_verdict tmpfslife \
+            $'beside another: kept\nat its end: removed\nits first process gone: late kept;early kept\nat its end: removed\nkilled: left\nafter the next start: removed\nfound: removed left' "$got"
+        got=$(tl_life ARM64EMU_TMPFS_FORCE_OLD=1
+            tl_other
+            echo "after the next start: $(tl_left $tl_pids)")
+        fixture_verdict "tmpfslife (old-kernel tier)" \
+            $'beside another: kept\nat its end: left\nafter the next start: removed' "$got"
+        rm -rf "$tl"
+        fx_rm build/tests/arm64emu/chroot/fixtures/tmpfslife.bin
+    else
+        skip_build "fixtures/tmpfslife"
+    fi
+fi
+fi
+
 # ---- AT_RANDOM: the guest libc's stack-canary seed ----
 # Self-checking: the value is random by construction, so there is nothing to
 # diff against an oracle -- what has to hold is that it VARIES. It used to fall

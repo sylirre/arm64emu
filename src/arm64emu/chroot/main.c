@@ -200,6 +200,13 @@ static void help(void) {
                         "no descriptor to spare is served by). Same answers; "
                         "every lookup walks the rootfs's own host path again. "
                         "Both tiers."},
+        {"ARM64EMU_TMPFS_FORCE_OLD", "Take the first process of a session for "
+                        "the whole of it where an emulated tmpfs is concerned "
+                        "(the tier a host kernel older than 3.15, which has no "
+                        "lock that all of a session's processes can hold, is "
+                        "served by): the backing directory is left at the end "
+                        "for the next session's start, which removes it once "
+                        "that process is gone."},
         {"ARM64EMU_PROCSYNTH_FORCE_FAIL", "Make the synthesized /proc views find no "
                         "anonymous backing (the tier a host with neither "
                         "memfd_create nor a writable directory is served by): "
@@ -1186,8 +1193,11 @@ int chroot_main(int argc, char **argv)
     proctab_init(m->shared_proc ? m->rootfs : NULL);
 
     /* Backing directories of emulated tmpfs mounts (path.c) are removed when
-     * this invocation ends; sweep what invocations killed before they could do
-     * that left behind, so they cannot pile up. */
+     * this invocation ends, by the last of its processes: the lock they hold
+     * while they live is taken here, before there is a second one. Then sweep
+     * what invocations killed before they could do that left behind, so they
+     * cannot pile up. */
+    tmpfs_session_lock(m);
     tmpfs_sweep_stale();
 
     /* ptrace(2) tracer<->tracee link registry: same discipline — created before

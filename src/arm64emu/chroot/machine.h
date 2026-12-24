@@ -1717,12 +1717,18 @@ void bindtab_unshare(void);
 
 /* tmpfs emulation (path.c): a mount(2) of type tmpfs is backed by a fresh
  * empty host directory bound at the mountpoint. tmpfs_dir_new creates one
- * (host_out >= PATH_MAX) and returns 0 or -errno; tmpfs_session_cleanup drops
- * this invocation's directories and is a no-op anywhere but the session's root
- * process; tmpfs_sweep_stale (main, at startup) removes what invocations that
- * died without cleaning up left behind. */
-int  tmpfs_dir_new(struct Machine *m, char *host_out);
-void tmpfs_session_cleanup(struct Machine *m);
+ * (host_out >= PATH_MAX) and returns 0 or -errno. They all last until the last
+ * process of the session is gone, which is known by a lock that all of them
+ * hold (path.c, "how long a tmpfs lasts"): tmpfs_session_lock (main, before
+ * the first fork) takes it; tmpfs_session_leave, the very last thing a process
+ * does, gives it up and removes the directories if it was the last to have it;
+ * tmpfs_session_forget is for a child that is no guest; tmpfs_sweep_stale
+ * (main, at startup) removes what sessions killed before they could do that
+ * left behind. */
+int  tmpfs_dir_new(char *host_out);
+void tmpfs_session_lock(struct Machine *m);
+void tmpfs_session_leave(void);
+void tmpfs_session_forget(void);
 void tmpfs_sweep_stale(void);
 
 /* Entropy for the emulator's own use (sys_misc.c), as opposed to the guest's

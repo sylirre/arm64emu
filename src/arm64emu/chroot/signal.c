@@ -5664,8 +5664,10 @@ void guest_terminate_by_signal(CPU *c, int sig) {
     proctab_unregister((s32)getpid());   /* drop the guest-PID registry slot */
     sembroker_exit(c->m);                /* apply SEM_UNDO now, not at the
                                           * broker's reclaim tick */
-    tmpfs_session_cleanup(c->m);         /* session root only: emulated tmpfs */
     ptrace_wake_waiters();               /* wake a parent polling in wait4 */
+    tmpfs_session_leave();               /* the session's last process: its
+                                          * emulated tmpfs. Only the end itself
+                                          * may follow (path.c) */
     /* Restore the host default and re-raise so the real parent also sees the same
      * WIFSIGNALED status (the guest default action really is terminate). */
     struct sigaction sa;
