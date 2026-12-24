@@ -1166,10 +1166,32 @@ void tmpfs_session_forget(void) {
  * into a recursive delete of whatever it pointed at. A non-directory -- that
  * symlink included -- is unlinked as a link and never entered, and a directory
  * this uid does not own is not one this emulator created, so it is left
- * alone. */
-static void rm_rf_at(int dirfd, const char *name, int depth) {
-    if (depth > 32) return;
-    int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+ * alone.
+ *
+ * The rest goes whatever a guest made of it, as a kernel's tmpfs does. A
+ * directory its owner may not read, or not change, is given those permissions
+ * first: it used to be left, the session's directory with it, and found and
+ * left again by every later start. And one RM_DEPTH down, each level being a
+ * descriptor held here, is moved to the top, which is gone through again. */
+#define RM_DEPTH 32
+static int rm_dir_open(int dirfd, const char *name) {
+    const int fl = O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int fd = openat(dirfd, name, O_RDONLY | fl);
+    if (fd >= 0 || errno != EACCES) return fd;
+    int p = openat(dirfd, name, O_PATH | fl);
+    if (p < 0) return -1;
+    struct stat st;
+    char link[40];
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), p);
+    if (host_fstat(p, &st) == 0 && st.st_uid == getuid() && chmod(link, 0700) == 0)
+        fd = openat(dirfd, name, O_RDONLY | fl);
+    close(p);
+    return fd;
+}
+
+static void rm_rf_at(int dirfd, const char *name, int depth, int top) {
+    static unsigned moved;   /* to the top: by the one thread that is at this */
+    int fd = rm_dir_open(dirfd, name);
     if (fd < 0) {
         /* Not a directory (or a symlink to one): drop the name itself. A real
          * directory cannot be lost this way -- unlinkat without AT_REMOVEDIR
@@ -1180,18 +1202,32 @@ static void rm_rf_at(int dirfd, const char *name, int depth) {
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_uid != getuid()) { close(fd); return; }
+    if ((st.st_mode & S_IRWXU) != S_IRWXU) fchmod(fd, 0700);
+    if (depth == RM_DEPTH) {
+        char up[40];
+        close(fd);
+        snprintf(up, sizeof up, "deep.%d.%u", (int)getpid(), moved);
+        if (renameat(dirfd, name, top, up) == 0) moved++;
+        return;
+    }
     DIR *d = fdopendir(fd);
     if (!d) { close(fd); return; }
-    struct dirent *de;
-    while ((de = readdir(d))) {
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        struct stat sst;
-        if (fstatat(fd, de->d_name, &sst, AT_SYMLINK_NOFOLLOW) == 0 &&
-            S_ISDIR(sst.st_mode))
-            rm_rf_at(fd, de->d_name, depth + 1);
-        else
-            unlinkat(fd, de->d_name, 0);
-    }
+    if (!depth) top = fd;
+    unsigned before;
+    do {
+        before = moved;
+        rewinddir(d);
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            struct stat sst;
+            if (fstatat(fd, de->d_name, &sst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISDIR(sst.st_mode))
+                rm_rf_at(fd, de->d_name, depth + 1, top);
+            else
+                unlinkat(fd, de->d_name, 0);
+        }
+    } while (!depth && moved != before);
     closedir(d);                       /* closes fd */
     unlinkat(dirfd, name, AT_REMOVEDIR);
 }
@@ -1259,7 +1295,7 @@ void tmpfs_session_leave(void) {
     const char *base = tmpfs_base();
     int bfd = base ? open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
     if (bfd < 0) return;
-    rm_rf_at(bfd, g_tmpfs.name, 0);
+    rm_rf_at(bfd, g_tmpfs.name, 0, -1);
     close(bfd);
 }
 
@@ -1294,7 +1330,7 @@ void tmpfs_sweep_stale(void) {
     while ((de = readdir(d)))
         if (pl > 0 && !strncmp(de->d_name, pre, (size_t)pl) &&
             tmpfs_session_over(de->d_name + pl))
-            rm_rf_at(dirfd(d), de->d_name, 0);
+            rm_rf_at(dirfd(d), de->d_name, 0, -1);
     closedir(d);
 }
 

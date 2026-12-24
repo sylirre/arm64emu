@@ -1,4 +1,4 @@
-/* tmpfslife DIR [daemons] -- a session with an emulated tmpfs, for the suite to
+/* tmpfslife DIR [daemons|trees] -- a session with an emulated tmpfs, for the suite to
  * start other sessions beside, to outlive and to kill.
  *
  * The files of such a tmpfs are in a directory of the host's, which has to be
@@ -12,6 +12,10 @@
  * shared mount table shows it all the same, and `late`, begun after it. Each
  * has a go of its own, DIR/go.early and DIR/go.late, and the pids of both come
  * after the first one's.
+ *
+ * With `trees` it leaves what is hard to remove: directories that their owner
+ * may not read, or not write to, one inside the other and with a file in each,
+ * a tree 100 deep, and a second tmpfs whose own mode is 0.
  *
  * Self-checking: qemu-user makes a real mount, which it needs root for. */
 #define _GNU_SOURCE
@@ -59,9 +63,32 @@ static int wait_and_look(const char *dir, const char *who) {
     return write(1, said, (size_t)n) == n && ok ? 0 : 1;
 }
 
+static int trees(void) {
+    static const mode_t mode[] = { 0, 0300, 0500, 0007 };
+    char d[8][32];
+    int at = open(mnt, O_RDONLY | O_DIRECTORY), n = 0;
+    if (at < 0 || fchdir(at) != 0) return -1;
+    for (int i = 0; i < 100; i++)
+        if (mkdir("deep", 0755) != 0 || chdir("deep") != 0) return -1;
+    if (fchdir(at) != 0 || mkdir("own", 0755) != 0) return -1;
+    if (mount("none", "own", "tmpfs", 0, "mode=0") != 0) return -1;
+    for (int i = 0; i < 4; i++) {
+        snprintf(d[i], sizeof d[i], "m%d", i);
+        if (mkdir(d[i], 0755) != 0 || chdir(d[i]) != 0) return -1;
+        int fd = open("f", O_WRONLY | O_CREAT, 0600);
+        if (fd < 0) return -1;
+        close(fd);
+        n++;
+    }
+    while (n--)   /* from the inside out */
+        if (chdir("..") != 0 || chmod(d[n], mode[n]) != 0) return -1;
+    close(at);
+    return chdir("/");
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
-    int daemons = argc > 2;
+    int daemons = argc > 2 && !strcmp(argv[2], "daemons");
     pid_t early = 0, late = 0;
     snprintf(mnt, sizeof mnt, "%s/mnt", argv[1]);
     snprintf(file, sizeof file, "%s/f", mnt);
@@ -71,6 +98,7 @@ int main(int argc, char **argv) {
     int fd = open(file, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0 || write(fd, "kept", 4) != 4) { perror(file); return 2; }
     close(fd);
+    if (argc > 2 && !strcmp(argv[2], "trees") && trees() != 0) { perror("trees"); return 2; }
     /* The System V IPC broker, a process the emulator starts at the first use
      * and that lingers when the session has ended: it is not one of it. */
     int sem = semget(IPC_PRIVATE, 1, 0600);

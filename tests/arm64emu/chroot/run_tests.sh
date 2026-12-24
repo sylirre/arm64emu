@@ -5619,6 +5619,12 @@ if [ -n "$AGCC" ]; then
             rm -rf "$tl_base.1.7e57.$dev" "$tl_base.1.7e57.${dev}0" 2>/dev/null)
         fixture_verdict tmpfslife \
             $'beside another: kept\nat its end: removed\nits first process gone: late kept;early kept\nat its end: removed\nkilled: left\nafter the next start: removed\nfound: removed left' "$got"
+        # What the guest leaves in it is no reason to leave it: directories
+        # their owner may not read, and a tree deeper than the removal goes.
+        got=$(tl_start trees; : > "$tl/go"; wait "$tl_job"
+            tl_other
+            echo "$(tl_said), then $(tl_left $tl_pids)")
+        fixture_verdict "tmpfslife (locked and deep trees)" 'kept, then removed' "$got"
         got=$(tl_life ARM64EMU_TMPFS_FORCE_OLD=1
             tl_other
             echo "after the next start: $(tl_left $tl_pids)")

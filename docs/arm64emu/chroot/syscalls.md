@@ -1191,7 +1191,8 @@ same table, because no sandbox helper gets off the ground without them:
   directories live under one per-invocation session directory (first writable of
   `/dev/shm`, `$XDG_RUNTIME_DIR`, `$TMPDIR`, `/data/local/tmp`, `/tmp`) which the
   last process of the session removes as it ends; what a session killed before
-  that left is swept by the next invocation.
+  that left is swept by the next invocation. It goes whatever the guest made of
+  it, a directory its owner may not read or a very deep tree included.
 
   Which process is the last, and whether a session is over, is known by a lock
   that all its processes hold together (`path.c`, "how long a tmpfs lasts"): one
