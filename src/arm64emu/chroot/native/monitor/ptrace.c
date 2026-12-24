@@ -3624,7 +3624,8 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
         if (pid <= 0)
             return -ESRCH;
         s32 tgid = (s32)pid;
-        if (!cng_procreg_has((int)pid)) {
+        int zombie = cng_procreg_hidden_zombie((int)pid);
+        if (!zombie && !cng_procreg_has((int)pid)) {
             /* Not a guest pid: it may be a secondary thread's tid, whose thread
              * group must itself be a live guest process. */
             tgid = (s32)cng_proc_tgid((int)pid);
@@ -3640,8 +3641,7 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
         }
         if (tgid == me)
             return -EPERM; /* our own thread group: the kernel's rule */
-        int zombie = 0;
-        if (cng_proc_starttime((int)pid, &zombie) && zombie)
+        if (zombie || (cng_proc_starttime((int)pid, &zombie) && zombie))
             return -EPERM; /* exited, and waiting to be reaped */
         struct pt_link *e = pt_claim((s32)pid, tgid);
         if (!e)

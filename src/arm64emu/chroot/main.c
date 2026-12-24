@@ -224,7 +224,9 @@ static void help(void) {
                         "the directories, the /proc listing entry and the "
                         "status, stat and statm the emulator serves for one in "
                         "their place are used (the tier such a host is served "
-                        "by)."},
+                        "by). Under --native, which gives a guest the host's "
+                        "own /proc: a signal and an attach find the zombie "
+                        "all the same."},
         {"ARM64EMU_NETLINK_FORCE_BLOCK", "Force the netlink fallback path."},
         {"ARM64EMU_PROCTAB_FORCE_FILE", "Skip the diskless guest-PID registry "
                         "broker for the named-file tier (the tier a host with "

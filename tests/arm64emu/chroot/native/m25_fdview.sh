@@ -269,4 +269,16 @@ if guest_xlate_ready "signals to hidden processes" &&
     check_contains "no registry: ...and its own process groups" \
         "counts us=1 c1=1 c2=1 c3=1" "$_got"
 fi
+# A zombie of the guest's own is a guest process, whether the host's /proc shows
+# it or not (a hidepid /proc before kernel 4.10 does not).
+if guest_xlate_ready "hidden zombie" &&
+    guest_cc_report "$SVD/zombiekill" tests/arm64emu/chroot/native/guests/zombiekill.c; then
+    for _h in "" ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE=1; do
+        # shellcheck disable=SC2086,SC2163
+        check "a guest's zombie is found by its pid${_h:+, hidden zombie}" \
+            "kill=0 group=0 attach=1 reaped=1 kill=3" \
+            "$([ -n "$_h" ] && export "$_h"
+                run $ARM64EMU_NATIVE_GUEST_BINDS "$SVD" /zombiekill 2>/dev/null)"
+    done
+fi
 rm -rf "$SVD"

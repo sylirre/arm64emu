@@ -197,11 +197,22 @@ int cng_procreg_cred(int pid, struct cng_procids *ids, u32 *groups,
  * other-pid handlers in procfs.c. Our own pid always counts. */
 int cng_procreg_has(int pid);
 
+/* Is `pid` a guest process that has exited, not been reaped, and is not shown
+ * by the host's /proc? A hidepid /proc (every Android since 7) shows a task
+ * only to who may ptrace it, and before 4.10 that was nobody for one without
+ * its memory. cng_procreg_has, which goes by /proc, says no of it -- there is
+ * no /proc/<pid> to give a guest -- but it is there for whatever finds a task
+ * by its pid: a signal reaches it, and an attach is refused as a zombie's is.
+ * The kernel is asked, by a signal 0: another user's process that had the
+ * number since would answer EPERM. */
+int cng_procreg_hidden_zombie(int pid);
+
 /* Is `tid` a task of a guest process — the process itself, or one of its
  * threads? The kernel finds a task by any tid it has (kill, ptrace, capget all
  * do), so the questions those answer about "a guest" have to as well; the
  * registry itself is keyed by thread-group leader. A secondary thread costs a
- * probe when it is one of ours, and a read of its status file otherwise. */
+ * probe when it is one of ours, and a read of its status file otherwise. A
+ * zombie the host's /proc hides is one too. */
 int cng_procreg_has_task(int tid);
 
 /* The guest process `id` names a task of: `id` itself, or the leader of the
@@ -216,7 +227,8 @@ int cng_procreg_owner(int id);
  * pid of the process in slot `i` — 0 for a free slot, one whose process is gone
  * or whose pid the host has reused (cng_procreg_has's guard), and for the later
  * of two slots that hold one pid, so a walk visits exactly the processes the
- * view shows, each once. Our own pid counts like any other. For the calls that
+ * view shows, and the zombies the host's /proc hides, each once. Our own pid
+ * counts like any other. For the calls that
  * name every process at once: kill(2)'s group and broadcast forms. */
 int cng_procreg_slots(void);
 int cng_procreg_pid_at(int i);

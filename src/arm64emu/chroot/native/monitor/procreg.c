@@ -165,6 +165,8 @@ static int slot_of(int pid) {
  * fork inherits, so a child's self-sample would disagree with every other
  * process's read of the same pid and the registry's starttime checks would
  * misjudge the child as stale. The relative form is never intercepted. */
+static int g_hide_zombies; /* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE */
+
 u64 cng_proc_starttime(int pid, int *zombie_out) {
     if (zombie_out)
         *zombie_out = 0;
@@ -231,6 +233,11 @@ u64 cng_proc_starttime(int pid, int *zombie_out) {
                 t = t * 10 + (u64)(*p - '0');
             if (zombie_out)
                 *zombie_out = is_z && nthr <= 1;
+            if (g_hide_zombies && is_z && nthr <= 1) {
+                if (zombie_out)
+                    *zombie_out = 0;
+                return 0;
+            }
             return t ? t : 1; /* 0 means "gone"; never report it for a live pid */
         }
         while (*p && *p != ' ')
@@ -279,8 +286,15 @@ int cng_proc_tgid(int tid) {
     return -1;
 }
 
+int cng_procreg_hidden_zombie(int pid) {
+    int i = pid > 0 ? slot_of(pid) : -1;
+    return i >= 0 && __atomic_load_n(&g_tab->ent[i].start, __ATOMIC_ACQUIRE) &&
+           !cng_proc_starttime(pid, 0) &&
+           CNG_SYS(__NR_kill, pid, 0, 0, 0, 0, 0) == 0;
+}
+
 int cng_procreg_has_task(int tid) {
-    if (cng_procreg_has(tid))
+    if (cng_procreg_has(tid) || cng_procreg_hidden_zombie(tid))
         return 1;
     /* A thread of our own costs one probe rather than a status read: raise(3)
      * and pthread_kill(3) under musl name one with every tkill. */
@@ -504,6 +518,11 @@ static int open_shared_file(const char *key, unsigned long size) {
 void cng_procreg_init(const char *shared_key) {
     if (g_tab)
         return;
+    /* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE=1: a zombie's /proc entry is not to
+     * be read, as under a hidepid /proc before 4.10
+     * (cng_procreg_hidden_zombie). */
+    if (cng_broker_env("ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE"))
+        g_hide_zombies = 1;
     /* ARM64EMU_PROCTAB_FORCE_NONE=1: behave as if the table could not be mapped at all.
      * That degraded tier is what every /proc answer has to survive — a host
      * without memfd, a full table — and a working host never reaches it on its
@@ -1120,7 +1139,7 @@ int cng_procreg_pid_at(int i) {
      * visit a process once: at the first of them. */
     if (pid <= 0 || scan_for(pid) != i)
         return 0;
-    return cng_procreg_has(pid) ? pid : 0;
+    return cng_procreg_has(pid) || cng_procreg_hidden_zombie(pid) ? pid : 0;
 }
 
 int cng_procreg_get(int pid, struct cng_procsnap *out) {
