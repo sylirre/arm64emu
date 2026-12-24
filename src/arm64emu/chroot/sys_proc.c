@@ -553,12 +553,17 @@ static void pers_host_sticky(u32 pers) {
  * process's own, as a kernel's execve keeps its caller's -- except for the
  * one type an AArch64 system without AArch32 at EL0 can never hold (its
  * personality() refuses PER_LINUX32), which a `linux32` wrapper around the
- * emulator would otherwise hand the guest. What the exec itself clears it
- * then clears (do_execve). */
+ * emulator would otherwise hand the guest, and for ADDR_LIMIT_32BIT on an
+ * ARM32 host, whose kernel gives it to every program it starts: that one says
+ * what the emulator is, not what its caller asked for. What the exec itself
+ * clears it then clears (do_execve). */
 u32 pers_initial(void) {
     long hp = syscall(SYS_personality, 0xffffffffUL);
     u32 pers = hp == -1 ? 0 : (u32)hp;
     if ((pers & G_PER_MASK) == G_PER_LINUX32) pers &= ~G_PER_MASK;
+#ifdef __arm__
+    pers &= ~G_ADDR_LIMIT_32BIT;
+#endif
     return pers;
 }
 
@@ -2164,7 +2169,7 @@ int pidfd_target(int fd, s32 *pid, int procdir_ok) {
     for (const char *q = d; *q; q++)
         if (*q < '0' || *q > '9') return -EBADF;
     struct statfs sf;
-    if (fstatfs(fd, &sf) != 0 || sf.f_type != 0x9fa0 /* PROC_SUPER_MAGIC */)
+    if (host_fstatfs(fd, &sf) != 0 || sf.f_type != 0x9fa0 /* PROC_SUPER_MAGIC */)
         return -EBADF;
     *pid = (s32)strtol(d, NULL, 10);
     return 0;
@@ -4629,7 +4634,7 @@ SYSDEF(execveat) {
             snprintf(exec_path, sizeof exec_path, ".");
         } else {
             struct stat st;
-            if (fstat((int)(s32)a0, &st) < 0) return (u64)(s64)-EBADF;
+            if (host_fstat((int)(s32)a0, &st) < 0) return (u64)(s64)-EBADF;
             if (S_ISLNK(st.st_mode)) return (u64)(s64)-ELOOP;
             snprintf(exec_path, sizeof exec_path, "%s/%d", self_fd_dir(), (int)(s32)a0);
         }
@@ -6031,6 +6036,9 @@ SYSDEF(sched_getaffinity) {
     u8 mask[SCHED_MASK_MAX];
     long r = syscall(SYS_sched_getaffinity, (pid_t)(s32)a0, len, mask);
     if (r < 0) return host_err();
+    /* The size of the kernel's cpumask, whole longs of its own: four bytes on
+     * a 32-bit host of up to 32 CPUs, and eight are the least of the guest's. */
+    while ((r & 7) && (size_t)r < len) mask[r++] = 0;
     if (r > 0 && copy_to_guest(c, a2, mask, (size_t)r) < 0) return (u64)(s64)-EFAULT;
     return (u64)r;
 }

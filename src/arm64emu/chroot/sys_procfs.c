@@ -415,10 +415,16 @@ static int stat_blocked(void) {
  * and status has no RssAnon/RssFile/RssShmem (4.5). Real on an Android 7
  * device (3.1) and nowhere else, so ARM64EMU_PROCFS_FORCE_OLD stands in for one --
  * it hides exactly those from the host's own files, which is what makes the
- * emulator's two append paths reachable on an ordinary machine. */
+ * emulator's two append paths reachable on an ordinary machine. Hidden
+ * with them is /proc/thread-self (3.17), which the path walk then follows by
+ * itself (path.c). */
 static int procfs_old_host(void) {
     static int on = -1;
     return PROBE_ONCE(on, getenv("ARM64EMU_PROCFS_FORCE_OLD") != NULL);
+}
+int procfs_no_thread_self(void) {
+    static int none = -1;
+    return PROBE_ONCE(none, procfs_old_host() || access("/proc/thread-self", F_OK) != 0);
 }
 
 /* Same try-host-first gate for /proc/sys/kernel/overflow{u,g}id, which Android

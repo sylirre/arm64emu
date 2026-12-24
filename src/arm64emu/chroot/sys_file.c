@@ -1225,6 +1225,13 @@ SYSDEF(openat) {
      * exactly the race O_EXCL exists to prevent -- and a dangling link made the
      * open succeed where the kernel refuses it. */
     if ((gflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) rf |= PATH_NOFOLLOW_LAST;
+    /* build_open_flags's on O_TMPFILE, which carries O_DIRECTORY and needs a
+     * writable mode. Judged here because a kernel before 3.11 does not know the
+     * bit: it opened the directory for O_RDONLY, and says EISDIR for the rest
+     * -- "this file system has none", as far as the guest goes (below). */
+    if ((gflags & G___O_TMPFILE) &&
+        (!(gflags & G_O_DIRECTORY) || (gflags & O_CREAT) || (gflags & O_ACCMODE) == O_RDONLY))
+        return (u64)(s64)-EINVAL;
     int hflags = oflags_g2h(gflags);
     int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
     if (r < 0) return open_refusal(hflags, r);
@@ -1300,6 +1307,16 @@ SYSDEF(openat) {
             fd = openat(pin.dfd, pin.name, hflags | O_NOFOLLOW, (mode_t)a3);
         else
             errno = ELOOP;   /* not a group: the lookup's own misses are not the answer */
+    }
+    if (fd < 0 && errno == EISDIR && (gflags & G___O_TMPFILE)) errno = EOPNOTSUPP;
+    /* A descriptor's link in /proc: an old kernel (3.1) opens what it leads to
+     * without looking whether that is the directory asked for. */
+    struct stat dst;
+    if (fd >= 0 && pcanon && (gflags & G_O_DIRECTORY) && host_fstat(fd, &dst) == 0 &&
+        !S_ISDIR(dst.st_mode)) {
+        close(fd);
+        fd = -1;
+        errno = ENOTDIR;
     }
     if (ro > 0) fd = ro_opened(fd);
     /* The name went missing between ro_open's look and the open: still the
@@ -1777,7 +1794,7 @@ SYSDEF(lseek) {
 
 SYSDEF(fstat) {
     struct stat st;
-    if (fstat((int)a0, &st) < 0) return host_err();
+    if (host_fstat((int)a0, &st) < 0) return host_err();
 #ifdef L2S_ENABLED
     if (c->m->link2symlink) l2s_fix_fd((int)a0, &st);
 #endif
@@ -2751,6 +2768,18 @@ static int pts_policy_allows(u32 cmd) {
     return 0;
 }
 
+/* The ones of this table a pty slave has no answer to, whatever the policy:
+ * the modem lines, the pty master's, a virtual console's. */
+static int pts_has_not(u32 cmd) {
+    switch (cmd) {
+    case 0x5415: case 0x5416: case 0x5417: case 0x5418:   /* TIOCM{GET,BIS,BIC,SET} */
+    case 0x5420: case 0x80045430: case 0x40045431:        /* TIOCPKT, TIOCGPTN, TIOCSPTLCK */
+    case 0x5603: case 0x4b33:                             /* VT_GETSTATE, KDGKBTYPE */
+        return 1;
+    }
+    return 0;
+}
+
 /* The host's ioctl, for a command of `kind` -- or, with ARM64EMU_TTYIOCTL_FORCE_DENY,
  * the policy's EACCES. Only for a descriptor the command could reach at all:
  * one that is not open, or open O_PATH, is the host's EBADF either way. */
@@ -2780,6 +2809,13 @@ static int tc_setsf_refused(int fd, unsigned long arg, u64 *ret);
  * host was handed -- is to the guest: see above. */
 static u64 ioctl_refused(int fd, u32 cmd, int kind, unsigned long arg) {
     int e = errno;
+    /* "No such command" was EINVAL before it was ENOTTY: a pipe's (3.10), and a
+     * pty slave's for the modem lines and the master's own (3.8). */
+    if (e == EINVAL && kind != IOK_FILE && kind != IOK_FD) {
+        int k = fd_kind(fd);
+        if (!fd_answers(k, kind) || (k == FDK_PTS && pts_has_not(cmd)))
+            return (u64)(s64)-ENOTTY;
+    }
     if (e != EACCES || kind == IOK_FILE) return (u64)(s64)-e;
     if (kind == IOK_FD) {
         if (fcntl(fd, F_SETFD, cmd == TC_FIOCLEX ? FD_CLOEXEC : 0) < 0) return host_err();
@@ -2915,7 +2951,9 @@ static u64 tty_termios2(CPU *c, int fd, u32 cmd, u64 gp) {
     memset(buf, 0, sizeof buf);
     if (set && copy_from_guest(c, buf, gp, sizeof buf) < 0) return (u64)(s64)-EFAULT;
     if (tc2_host(fd, cmd, buf) < 0) {
-        if (errno != EACCES && errno != ENOTTY) return host_err();
+        /* (EINVAL: an old kernel's for a command it does not have -- and a
+         * terminal's own for what it is set to, which the classic says too.) */
+        if (errno != EACCES && errno != ENOTTY && errno != EINVAL) return host_err();
         /* Not served by the host: the classic command answers for it (and
          * says ENOTTY itself where the descriptor is no terminal). */
         u32 cflag, ispeed = 0, ospeed = 0;
@@ -2981,7 +3019,7 @@ static u64 tty_tiocgsid(CPU *c, int fd, u64 gp) {
     int ok = 0;
     if (!PROBE_ONCE(tsid_host_lacks, getenv("ARM64EMU_TIOCGSID_FORCE_DENY") != NULL)) {
         if (ioctl_host(fd, TC_GSID, (unsigned long)&sid, IOK_TTY) == 0) ok = 1;
-        else if (errno != EACCES) return host_err();
+        else if (errno != EACCES) return ioctl_refused(fd, TC_GSID, IOK_TTY, (unsigned long)&sid);
     }
     if (!ok) {
         u8 probe[IOC_TERMIOS_SZ];
@@ -3138,12 +3176,8 @@ static int pts_xchar(int fd, int start) {
  * supply). 1 and *ret when the refusal is answered, 0 to keep it. */
 static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret) {
     int r;
+    if (pts_has_not(cmd)) { *ret = (u64)(s64)-ENOTTY; return 1; }
     switch (cmd) {
-    case 0x5415: case 0x5416: case 0x5417: case 0x5418:   /* TIOCM{GET,BIS,BIC,SET} */
-    case 0x5420: case 0x80045430: case 0x40045431:        /* TIOCPKT, TIOCGPTN, TIOCSPTLCK */
-    case 0x5603: case 0x4b33:                             /* VT_GETSTATE, KDGKBTYPE */
-        r = -ENOTTY;
-        break;
     case 0x5419: {                                        /* TIOCGSOFTCAR */
         u8 t[IOC_TERMIOS_SZ];
         u32 cflag;
@@ -3257,9 +3291,9 @@ static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
      * the view's superblock (a passthrough /proc file), anywhere else not. */
     int dp = dsyn, sp = ssyn;
     struct statfs fs;
-    if (dp && !sp && !sm && fstatfs(src, &fs) == 0 && fs.f_type == 0x9fa0 /*PROC_SUPER_MAGIC*/)
+    if (dp && !sp && !sm && host_fstatfs(src, &fs) == 0 && fs.f_type == 0x9fa0 /*PROC_SUPER_MAGIC*/)
         sp = 1;
-    if (sp && !dp && !dm && fstatfs(dst, &fs) == 0 && fs.f_type == 0x9fa0)
+    if (sp && !dp && !dm && host_fstatfs(dst, &fs) == 0 && fs.f_type == 0x9fa0)
         dp = 1;
     if (dp != sp || (dm || dk) != (sm || sk)) { *ret = (u64)(s64)-EXDEV; return 1; }
     int dfl = dsyn ? dacc : fd_getfl(dst);
@@ -3903,7 +3937,7 @@ SYSDEF(chdir) {
     int dfd = openat(pin.dfd, pin.name,
                      O_PATH | O_DIRECTORY | O_CLOEXEC | (pin.pinned ? O_NOFOLLOW : 0));
     int e = errno;
-    if (dfd >= 0 && fchdir(dfd) < 0) { e = errno; close(dfd); dfd = -1; }
+    if (dfd >= 0 && host_fchdir(dfd) < 0) { e = errno; close(dfd); dfd = -1; }
     else if (dfd >= 0) close(dfd);
     fdwin_leave();
     if (dfd >= 0) cwd_publish_locked(c->m, canon);   /* keep /proc/<pid>/cwd live */
@@ -3932,7 +3966,7 @@ SYSDEF(fchdir) {
         if (procfs_fd_dirname(c->m, (int)a0, zname)) return (u64)(s64)-ENOENT;
     }
     task_lock();   /* the move and the published copy, one step (chdir) */
-    if (fchdir((int)(s32)a0) < 0) {
+    if (host_fchdir((int)(s32)a0) < 0) {
         u64 e = host_err();
         task_unlock();
         return e;
@@ -4429,7 +4463,7 @@ static int proc_pid_dir_eperm(int dfd, const char *name) {
         return 0;
     }
     struct statfs fs;
-    if (fstatfs(pd, &fs) == 0 && fs.f_type == 0x9fa0 /* PROC_SUPER_MAGIC */) {
+    if (host_fstatfs(pd, &fs) == 0 && fs.f_type == 0x9fa0 /* PROC_SUPER_MAGIC */) {
         char link[64], t[PATH_MAX];
         snprintf(link, sizeof link, "%s/%d", self_fd_dir(), pd);
         ssize_t k = readlink(link, t, sizeof t - 1);
@@ -4672,7 +4706,7 @@ SYSDEF(renameat2) {
         return lret;
     }
 #endif
-    long rr = syscall(SYS_renameat2, p1.dfd, n1, p2.dfd, n2, (unsigned)a4);
+    int rr = host_renameat2(p1.dfd, n1, p2.dfd, n2, (unsigned)a4);
     u64 ret = rr < 0 ? host_err() : 0;
     path_unpin(&p1); path_unpin(&p2);
 #ifdef L2S_ENABLED
@@ -4882,7 +4916,7 @@ SYSDEF(truncate) {
     u64 e = tr < 0 ? host_err() : 0;
     if (tr == 0) {
         struct stat st;
-        if (fstat(ffd, &st) == 0)
+        if (host_fstat(ffd, &st) == 0)
             as_file_resized(&c->m->as, (u64)st.st_dev, (u64)st.st_ino, (u64)(s64)a1);
     }
     path_unpin_final(ffd);
@@ -4989,6 +5023,21 @@ static int utime_nsec_valid(s64 n) {
     return n == G_UTIME_NOW || n == G_UTIME_OMIT || (n >= 0 && n <= 999999999);
 }
 
+/* Stamp the file `dfd` is open on, whatever it was opened for: an O_PATH
+ * descriptor takes utimensat's AT_EMPTY_PATH form alone, and a kernel before
+ * 5.8 does not know that flag (EINVAL). There a descriptor open for I/O has
+ * its times set by futimens, and an O_PATH one, EBADF to that, through its
+ * link in /proc, which leads to the very file, a symlink included. */
+static int host_utime_fd(int dfd, const struct timespec *tsp) {
+    if (utimensat(dfd, "", tsp, AT_EMPTY_PATH) == 0) return 0;
+    if (errno != EINVAL) return -1;
+    if (futimens(dfd, tsp) == 0) return 0;
+    if (errno != EBADF || fcntl(dfd, F_GETFD) < 0) return -1;
+    char link[40];
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), dfd);
+    return utimensat(AT_FDCWD, link, tsp, 0);
+}
+
 /* utimensat(dfd, path, times, flags), in the kernel's own order (fs/utimes.c):
  * the times are read first (EFAULT), a pair of UTIME_OMITs is a success that
  * looks at nothing else, then the flags are judged (EINVAL), and only then is
@@ -5014,8 +5063,8 @@ SYSDEF(utimensat) {
         GTimespec g[2];
         if (copy_from_guest(c, g, a2, sizeof g) < 0) return (u64)(s64)-EFAULT;
         if (g[0].tv_nsec == G_UTIME_OMIT && g[1].tv_nsec == G_UTIME_OMIT) return 0;
-        ts[0].tv_sec = (time_t)g[0].tv_sec; ts[0].tv_nsec = (long)g[0].tv_nsec;
-        ts[1].tv_sec = (time_t)g[1].tv_sec; ts[1].tv_nsec = (long)g[1].tv_nsec;
+        ts[0].tv_sec = host_sec(g[0].tv_sec); ts[0].tv_nsec = (long)g[0].tv_nsec;
+        ts[1].tv_sec = host_sec(g[1].tv_sec); ts[1].tv_nsec = (long)g[1].tv_nsec;
         bad = !utime_nsec_valid(g[0].tv_nsec) || !utime_nsec_valid(g[1].tv_nsec);
         if (bad) ro_err = (u64)(s64)-EINVAL;
         tsp = ts;
@@ -5041,7 +5090,7 @@ SYSDEF(utimensat) {
          * AT_EMPTY_PATH form does the same; there is no path for host_ro). */
         if (fd_ro(c->m, dfd)) return ro_err;
         if (bad) return (u64)(s64)(fcntl(dfd, F_GETFD) < 0 ? -EBADF : -EINVAL);
-        return utimensat(dfd, "", tsp, AT_EMPTY_PATH) < 0 ? host_err() : 0;
+        return host_utime_fd(dfd, tsp) < 0 ? host_err() : 0;
     }
     PathPin pin;
     unsigned rf = (gf & G_AT_SYMLINK_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
@@ -5193,6 +5242,27 @@ static int sealed_out(CPU *c, int in, int out, int app) {
     return EPERM;
 }
 
+/* The host's sendfile. An old kernel (3.1, a Nexus 7's) says EINVAL to every
+ * one into a pipe, which a later one makes a splice of (splice_file_to_pipe),
+ * waiting for room unless the pipe is O_NONBLOCK. So it is made as one here;
+ * what sendfile does not take there splice refuses as well. */
+static ssize_t host_sendfile(int out, int in, off_t *offp, size_t n) {
+    ssize_t r = sendfile(out, in, offp, n);
+    struct stat st;
+    if (r >= 0 || errno != EINVAL) return r;
+    if (fstat(out, &st) != 0 || !S_ISFIFO(st.st_mode) ||
+        fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fl = fcntl(out, F_GETFL);
+    loff_t off = offp ? (loff_t)*offp : 0;
+    r = splice(in, offp ? &off : NULL, out, NULL, n,
+               fl >= 0 && (fl & O_NONBLOCK) ? SPLICE_F_NONBLOCK : 0);
+    if (r >= 0 && offp) *offp = (off_t)off;
+    return r;
+}
+
 /* sendfile into a description of ours, by hand: the host's own writes at
  * the destination's position, which is the original's (sys_ofd.c). From
  * `in` at *ioff, or at its own position when that is NULL (a descriptor
@@ -5237,7 +5307,7 @@ static u64 ofd_sendfile(CPU *c, int out, int in, off_t *offp, u64 offva, u64 cou
     ssize_t n;
     if (oa < 0) {
         off_t o = ioff;
-        n = sendfile(out, in, &o, len);
+        n = host_sendfile(out, in, &o, len);
         if (n > 0) ioff = o;
     } else {
         s64 op = 0;
@@ -5285,7 +5355,7 @@ SYSDEF(sendfile) {
      * the wrong number of bytes while reporting success. The clamp costs
      * nothing observable: a short transfer is what sendfile(2) returns for a
      * count the kernel clamped, and callers loop on it. */
-    ssize_t n = sendfile((int)a0, (int)a1, offp, rw_count(a3));
+    ssize_t n = host_sendfile((int)a0, (int)a1, offp, rw_count(a3));
     if (n < 0) return host_err();
     if (offp) {
         s64 g = off;
@@ -5369,7 +5439,7 @@ SYSDEF(statfs) {
         errno = -ffd;
         sr = -1;
     } else {
-        sr = fstatfs(ffd, &h);
+        sr = host_fstatfs(ffd, &h);
         if (sr < 0 && (errno == EBADF || errno == EINVAL)) {
             char spell[PATH_MAX];
             path_fd_spell(ffd, spell);
@@ -5389,7 +5459,7 @@ SYSDEF(statfs) {
 
 SYSDEF(fstatfs) {
     struct statfs h;
-    if (fstatfs((int)a0, &h) < 0) return host_err();
+    if (host_fstatfs((int)a0, &h) < 0) return host_err();
     return statfs_out(c, a1, &h);
 }
 
@@ -5476,7 +5546,7 @@ SYSDEF(statx) {
         r = host_statx((int)(s32)a0, "", AT_EMPTY_PATH, (unsigned)a3, buf);
         if (r < 0 && errno == ENOSYS) {
             struct stat st;
-            r = fstat((int)(s32)a0, &st);
+            r = host_fstat((int)(s32)a0, &st);
             if (r == 0) statx_from_stat(buf, &st);
         }
         if (r == 0) mfd_statx_fixup(c->m, (int)(s32)a0, buf);
@@ -5696,7 +5766,7 @@ static int pwait_tmo_read(CPU *c, u64 va, struct timespec *ts) {
     GTimespec g;
     if (copy_from_guest(c, &g, va, sizeof g) < 0) return -EFAULT;
     if (g.tv_sec < 0 || g.tv_nsec < 0 || g.tv_nsec >= 1000000000) return -EINVAL;
-    ts->tv_sec = (time_t)g.tv_sec; ts->tv_nsec = (long)g.tv_nsec;
+    ts->tv_sec = host_sec(g.tv_sec); ts->tv_nsec = (long)g.tv_nsec;
     return 0;
 }
 

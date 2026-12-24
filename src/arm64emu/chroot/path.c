@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 
 #include "machine.h"
 #include "guest_abi.h"
@@ -496,6 +497,40 @@ static const char *volatile fd_dir = "/proc/self/fd";
 const char *self_fd_dir(void) { return fd_dir; }
 void self_fd_split(void) {
     if (access("/proc/thread-self/fd", F_OK) == 0) fd_dir = "/proc/thread-self/fd";
+}
+int host_fchdir(int fd) {
+    if (fchdir(fd) == 0) return 0;
+    if (errno != EBADF || fcntl(fd, F_GETFD) < 0) return -1;
+    char link[40];
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), fd);
+    return chdir(link);
+}
+int host_fstat(int fd, struct stat *st) {
+    if (fstat(fd, st) == 0) return 0;
+    return errno == EBADF ? fstatat(fd, "", st, AT_EMPTY_PATH) : -1;
+}
+int host_fstatfs(int fd, struct statfs *st) {
+    if (fstatfs(fd, st) == 0) return 0;
+    if (errno != EBADF || fcntl(fd, F_GETFD) < 0) return -1;
+    char link[40];
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), fd);
+    return statfs(link, st);
+}
+int host_renameat2(int d1, const char *n1, int d2, const char *n2, unsigned flags) {
+    if (!flags) return renameat(d1, n1, d2, n2);
+#ifdef SYS_renameat2
+    long r = syscall(SYS_renameat2, d1, n1, d2, n2, flags);
+    if (r == 0 || errno != ENOSYS) return r < 0 ? -1 : 0;
+#endif
+    struct stat st;
+    if (fstatat(d1, n1, &st, AT_SYMLINK_NOFOLLOW) < 0) return -1;
+    int there = fstatat(d2, n2, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    if (flags != 1 /* RENAME_NOREPLACE */) {
+        if (there || errno == ENOENT) errno = there || !(flags & 2) ? EINVAL : ENOENT;
+        return -1;
+    }
+    if (there) { errno = EEXIST; return -1; }
+    return errno == ENOENT ? renameat(d1, n1, d2, n2) : -1;
 }
 
 /* The fd number when `host` names one of THIS process's own open fds --
@@ -2807,6 +2842,9 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         }
         if (magic > 0) {
             tn = (ssize_t)strlen(tgt);
+        } else if (!strcmp(hostbuf, "/proc/thread-self") && procfs_no_thread_self()) {
+            /* A host kernel before 3.17: the link a later one has there. */
+            tn = snprintf(tgt, sizeof tgt, "%d/task/%d", (int)getpid(), (int)g_tls.tid);
         } else {
             tn = host_readlink(m, hostbuf, tgt, sizeof tgt - 1);
             if (tn < 0) continue;         /* not a symlink (or missing) */

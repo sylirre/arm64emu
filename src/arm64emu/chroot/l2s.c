@@ -126,14 +126,7 @@ static long h_rename(const char *from, const char *to, unsigned flags) {
     if (r < 0) { path_unpin(&p1); return r; }
     r = l2s_host_pin(to, &p2);
     if (r == 0) {
-#ifdef SYS_renameat2
-        long k = flags ? syscall(SYS_renameat2, p1.dfd, p1.name, p2.dfd, p2.name, flags)
-                       : renameat(p1.dfd, p1.name, p2.dfd, p2.name);
-        r = k < 0 ? -errno : 0;
-#else
-        r = flags ? -ENOSYS
-                  : renameat(p1.dfd, p1.name, p2.dfd, p2.name) < 0 ? -errno : 0;
-#endif
+        r = host_renameat2(p1.dfd, p1.name, p2.dfd, p2.name, flags) < 0 ? -errno : 0;
     }
     path_unpin(&p1); path_unpin(&p2);
     return r;

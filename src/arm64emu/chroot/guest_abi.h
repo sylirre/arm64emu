@@ -629,6 +629,7 @@ typedef struct {
 #define G_MMAP_PAGE_ZERO       0x0100000u
 #define G_ADDR_COMPAT_LAYOUT   0x0200000u
 #define G_READ_IMPLIES_EXEC    0x0400000u
+#define G_ADDR_LIMIT_32BIT     0x0800000u
 #define G_STICKY_TIMEOUTS      0x4000000u
 /* What a setuid/setgid exec takes away (bprm->per_clear). */
 #define G_PER_CLEAR_ON_SETID   (G_READ_IMPLIES_EXEC | G_ADDR_NO_RANDOMIZE | \

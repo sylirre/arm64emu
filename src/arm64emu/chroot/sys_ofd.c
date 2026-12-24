@@ -668,7 +668,8 @@ int ofd_append_flag(int fd) {
 
 /* ---- SCM_RIGHTS ------------------------------------------------------------
  *
- * The token is a memfd of the emulator's, named OFD_SCM_NAME, holding an
+ * The token is a memfd of the emulator's, or an unlinked file on a host that
+ * has none (a64_anonfd), named OFD_SCM_NAME, holding an
  * OfdScmHdr and one OfdScmRec per described descriptor, by its index among
  * the guest's descriptors in the message. The kernel joins every SCM_RIGHTS
  * element of a message into one list, in order, so the token -- an element
@@ -720,7 +721,7 @@ ssize_t ofd_scm_attach(int sock, u8 *hb, size_t hlen, size_t hcap, int *tok) {
         !proctab_has((s32)uc.pid))
         return (ssize_t)hlen;
     fdwin_enter();   /* ours until the send is made (machine.h) */
-    int t = ofd_memfd(OFD_SCM_NAME, MFD_CLOEXEC);
+    int t = a64_anonfd(OFD_SCM_NAME);
     if (t >= 0) fdheld_add(t);
     fdwin_leave();
     if (t < 0) return (ssize_t)hlen;
@@ -757,12 +758,14 @@ size_t ofd_scm_strip(u8 *fdp, size_t nfd, OfdScm *out) {
         hd.magic != OFD_SCM_MAGIC || hd.nfds < nfd - 1 || !hd.n || hd.n > hd.nfds ||
         (size_t)st.st_size != sizeof hd + hd.n * sizeof(OfdScmRec))
         return nfd;
-    char link[64], tgt[64];
+    char link[64], tgt[PATH_MAX];
     snprintf(link, sizeof link, "%s/%d", self_fd_dir(), t);
     ssize_t ln = readlink(link, tgt, sizeof tgt - 1);
     if (ln <= 0) return nfd;
     tgt[ln] = 0;
-    if (strcmp(tgt, "/memfd:" OFD_SCM_NAME " (deleted)")) return nfd;
+    if (strcmp(tgt, "/memfd:" OFD_SCM_NAME " (deleted)") &&
+        !strstr(tgt, "/a64-" OFD_SCM_NAME "."))
+        return nfd;
     OfdScmRec *rec = malloc(hd.n * sizeof *rec);
     if (rec && pread(t, rec, hd.n * sizeof *rec, sizeof hd) == (ssize_t)(hd.n * sizeof *rec)) {
         out->rec = rec;

@@ -672,6 +672,14 @@ void syscall_restart_unview(CPU *c);
 static inline u64 syscall_restart_x0(void) {
     return g_tls.sc_shown ? g_tls.sc_restart_x0 : g_tls.sc_orig_x0;
 }
+/* The guest's 64-bit seconds as the host's time_t, which has 32 bits in a
+ * 32-bit Bionic: held at its ends, never cut. 2^32 seconds cut are none, and a
+ * sleep of them was over at once. */
+static inline time_t host_sec(s64 s) {
+    if (sizeof(time_t) >= 8 || (s >= INT32_MIN && s <= INT32_MAX)) return (time_t)s;
+    return (time_t)(s < 0 ? INT32_MIN : INT32_MAX);
+}
+
 /* For a blocking handler, called with the host-form *relative* timeout in hand
  * just before it sleeps: shrinks it by what earlier attempts at this same call
  * already waited, so restarting the call does not restart its timeout. NULL /
@@ -679,6 +687,7 @@ static inline u64 syscall_restart_x0(void) {
  * timeout a host timespec cannot hold. Absolute deadlines are already exact
  * under a restart and need neither. */
 void syscall_wait_begin(struct timespec *ts);
+void syscall_wait_begin_g(GTimespec *ts);   /* ...of the guest's own seconds */
 void syscall_wait_begin_ms(int *ms);
 s64 syscall_wait_begin_ns(s64 ns);
 
@@ -1618,6 +1627,8 @@ const char *proc_other_tail(const char *canon, s32 *pid);
  * (sys_procfs.c, "a zombie the host hides"): its backing has no name, so an
  * *at call relative to it goes by this one. 1 when fd is one. */
 int procfs_fd_dirname(struct Machine *m, int fd, char *out);
+/* Has the host's /proc no thread-self (a kernel before 3.17)? */
+int procfs_no_thread_self(void);
 /* The fd number when `host` names one of this process's own open fds
  * (/proc/self/fd/N and its own-pid / thread-self spellings), -1 otherwise.
  * Lets exec and open serve the request from the fd itself where the host
@@ -1633,6 +1644,18 @@ int proc_own_fd_path(const char *host);
  * the first. */
 const char *self_fd_dir(void);
 void self_fd_split(void);
+/* fchdir and fstat of any descriptor, an O_PATH one too: a kernel before 3.5
+ * (fstat: 3.6) answers EBADF to that, and the directory is entered through its
+ * link in self_fd_dir, the file asked about by an empty name. */
+int host_fchdir(int fd);
+int host_fstat(int fd, struct stat *st);
+/* fstatfs of one, likewise by its link (O_PATH: EBADF before 3.12). */
+struct statfs;
+int host_fstatfs(int fd, struct statfs *st);
+/* renameat2. A kernel before 3.15 has no such call: RENAME_NOREPLACE is a look
+ * at the new name and a renameat there, not atomic; an exchange, which cannot
+ * be made of renameat, is the EINVAL of a file system that has none. */
+int host_renameat2(int d1, const char *n1, int d2, const char *n2, unsigned flags);
 int proc_fd_link_path(const char *host);   /* any process's /proc/.../fd/N */
 /* A mount-family operand that is a /proc fd link: the object the descriptor
  * holds, as a namespace-absolute guest path (canon_out) and a host path

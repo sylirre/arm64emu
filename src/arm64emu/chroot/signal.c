@@ -5443,7 +5443,7 @@ static long host_sigtimedwait(u64 set, siginfo_t *si, s64 ns) {
                                             (s32)(ns % 1000000000) };
     return syscall(SYS_rt_sigtimedwait, &set, si, ns < 0 ? NULL : (void *)&t32, (size_t)8);
 #else
-    struct timespec ts = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) };
+    struct timespec ts = { host_sec(ns / 1000000000), (long)(ns % 1000000000) };
     return syscall(SYS_rt_sigtimedwait, &set, si, ns < 0 ? NULL : &ts, (size_t)8);
 #endif
 }
@@ -5561,7 +5561,7 @@ s64 sig_timedwait(CPU *c, u64 set, u64 info_va, s64 timeout_ns) {
     int synced = 0;
     if (timeout_ns > 0) {
         clock_gettime(CLOCK_MONOTONIC, &dl);
-        dl.tv_sec += (time_t)(timeout_ns / 1000000000);
+        dl.tv_sec = host_sec((s64)dl.tv_sec + timeout_ns / 1000000000);
         dl.tv_nsec += (long)(timeout_ns % 1000000000);
         if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
     }

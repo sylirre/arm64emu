@@ -172,9 +172,10 @@ static void help(void) {
         {"ARM64EMU_PROCSTAT_FORCE_SYNTH", "Force the synthetic /proc/stat fallback."},
         {"ARM64EMU_PROCFS_FORCE_OLD", "Hide from the host's /proc what a kernel "
                         "older than the advertised one does not have -- stat "
-                        "past field 44 (3.3) and status's Rss* component "
-                        "lines (4.5) -- so the synthesized views must supply "
-                        "them (exercises the Android 7 tier)."},
+                        "past field 44 (3.3), status's Rss* component lines "
+                        "(4.5) and /proc/thread-self (3.17) -- so the "
+                        "synthesized views must supply them (exercises the "
+                        "Android 7 tier)."},
         {"ARM64EMU_PROCSTAT_HOTPLUG_SIM", "Walk the online-CPU count down on every "
                         "/proc/stat sample (simulates a host that hotplugs "
                         "cores, as Android does)."},

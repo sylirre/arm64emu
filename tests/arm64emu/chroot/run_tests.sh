@@ -4388,6 +4388,9 @@ check_fixture persthread $'begins with 00000000\nthread: personality 00040000\nt
 # parent gets to write its entry of the registry (proctab.c, kid_has).
 # Self-checking.
 check_fixture ppidgone 'early=0' ARM64EMU_FORK_PUBLISH_DELAY=5 "late entry"
+# 2^32 seconds are a long wait and a long timer, not none: a 32-bit time_t cut
+# them to their low half. Self-checking.
+check_fixture longwait $'nanosleep: waits\nclock_nanosleep: waits\nclock_nanosleep, a deadline: waits\nfutex: waits\nfutex, a deadline: waits\nppoll: waits\npselect6: waits\nrt_sigtimedwait: waits\nrecvmmsg: waits\nsetitimer: armed\ntimer_settime: armed\ntimerfd_settime: armed\ndone'
 # Threads that end while a real-time signal they block is pending, or coming:
 # the ending thread's host libc opened it (32-bit Android), so the signal was
 # lost, or found the thread's host stack unmapped and killed the process.

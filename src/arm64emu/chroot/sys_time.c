@@ -13,7 +13,7 @@
 static int ts_in(CPU *c, u64 va, struct timespec *ts) {
     GTimespec g;
     if (copy_from_guest(c, &g, va, sizeof g) < 0) return -EFAULT;
-    ts->tv_sec = (time_t)g.tv_sec;
+    ts->tv_sec = host_sec(g.tv_sec);
     ts->tv_nsec = (long)g.tv_nsec;
     return 0;
 }
@@ -124,15 +124,23 @@ SYSDEF(gettimeofday) {
     return 0;
 }
 
+/* setitimer is the one call here a 32-bit kernel has no 64-bit form of, 5.1's
+ * included: a libc with a time_t of 64 bits refuses what does not fit
+ * (EOVERFLOW), and the guest's timer was not set at all. */
+static time_t itimer_sec(s64 s) {
+    if (sizeof(long) >= 8) return host_sec(s);
+    return (time_t)(s > INT32_MAX ? INT32_MAX : s < INT32_MIN ? INT32_MIN : s);
+}
+
 /* guest struct itimerval: 2 x GTimeval pairs */
 SYSDEF(setitimer) {
     struct itimerval nv, ov;
     if (a1) {
         GTimeval g[2];
         if (copy_from_guest(c, g, a1, sizeof g) < 0) return (u64)(s64)-EFAULT;
-        nv.it_interval.tv_sec = (time_t)g[0].tv_sec;
+        nv.it_interval.tv_sec = itimer_sec(g[0].tv_sec);
         nv.it_interval.tv_usec = (suseconds_t)g[0].tv_usec;
-        nv.it_value.tv_sec = (time_t)g[1].tv_sec;
+        nv.it_value.tv_sec = itimer_sec(g[1].tv_sec);
         nv.it_value.tv_usec = (suseconds_t)g[1].tv_usec;
     }
     if (setitimer((int)a0, a1 ? &nv : NULL, a2 ? &ov : NULL) < 0) return host_err();
@@ -171,9 +179,9 @@ SYSDEF(timerfd_settime) {
     GTimespec g[2];
     if (copy_from_guest(c, g, a2, sizeof g) < 0) return (u64)(s64)-EFAULT;
     struct itimerspec nv, ov;
-    nv.it_interval.tv_sec = (time_t)g[0].tv_sec;
+    nv.it_interval.tv_sec = host_sec(g[0].tv_sec);
     nv.it_interval.tv_nsec = (long)g[0].tv_nsec;
-    nv.it_value.tv_sec = (time_t)g[1].tv_sec;
+    nv.it_value.tv_sec = host_sec(g[1].tv_sec);
     nv.it_value.tv_nsec = (long)g[1].tv_nsec;
     if (timerfd_settime((int)a0, (int)(s32)a1, &nv, a3 ? &ov : NULL) < 0)
         return host_err();
@@ -422,9 +430,9 @@ SYSDEF(timer_settime) {
     GTimespec g[2];
     if (copy_from_guest(c, g, a2, sizeof g) < 0) return (u64)(s64)-EFAULT;
     struct itimerspec nv, ov;
-    nv.it_interval.tv_sec = (time_t)g[0].tv_sec;
+    nv.it_interval.tv_sec = host_sec(g[0].tv_sec);
     nv.it_interval.tv_nsec = (long)g[0].tv_nsec;
-    nv.it_value.tv_sec = (time_t)g[1].tv_sec;
+    nv.it_value.tv_sec = host_sec(g[1].tv_sec);
     nv.it_value.tv_nsec = (long)g[1].tv_nsec;
     /* TIMER_ABSTIME (1) is a shared constant: flags pass through. */
     if (timer_settime(ht, (int)(s32)a1, &nv, a3 ? &ov : NULL) < 0)

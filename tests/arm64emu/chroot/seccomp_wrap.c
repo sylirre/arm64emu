@@ -20,6 +20,10 @@
  *  - accept: glibc's accept() really issues SYS_accept, but Bionic's routes
  *    to the whitelisted accept4 — trapping it would kill a forward that is
  *    safe on every Android device.
+ * Two refusals are an old kernel's and not the policy's, for the kernels these
+ * phones run: utimensat with AT_EMPTY_PATH is EINVAL, as it is before 5.8, and
+ * fchdir is EBADF, as it is before 3.5 for an O_PATH descriptor (a filter sees
+ * no more than the number, so here for every one).
  * For the startup reason the harness only wraps LP64 emulator builds: 32-bit
  * glibc with _TIME_BITS=64 statx()es inside ld.so, before main() runs.
  *
@@ -223,8 +227,11 @@ int main(int argc, char **argv) {
      * [2] RET ALLOW (foreign arch, e.g. a 32-bit child under a 64-bit wrap)
      * [3] load nr
      * [4+i] nr == trapped[i]? -> shared TRAP at [4+NTRAP+1] : fall through
-     * [4+NTRAP] RET ALLOW    [4+NTRAP+1] RET TRAP */
-    struct sock_filter prog[NTRAP + 6];
+     * [4+NTRAP] goto [4+NTRAP+2]    [4+NTRAP+1] RET TRAP
+     * [4+NTRAP+2] fchdir? RET ERRNO(EBADF)
+     * [4+NTRAP+4] utimensat, and its flags (args[3]) have AT_EMPTY_PATH?
+     *             RET ERRNO(EINVAL) : RET ALLOW */
+    struct sock_filter prog[NTRAP + 13];
     unsigned n = 0;
     prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
                                       offsetof(struct seccomp_data, arch) };
@@ -238,10 +245,23 @@ int main(int argc, char **argv) {
         prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K,
                                           (unsigned char)(NTRAP - i), 0,
                                           trapped[i] };
-    prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
-                                      SECCOMP_RET_ALLOW };
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JA, 0, 0, 1 };
     prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
                                       SECCOMP_RET_TRAP };
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K, 0, 1,
+                                      __NR_fchdir };
+    prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
+                                      SECCOMP_RET_ERRNO | EBADF };
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K, 0, 3,
+                                      __NR_utimensat };
+    prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
+                                      offsetof(struct seccomp_data, args[3]) };
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JSET | BPF_K, 0, 1,
+                                      0x1000 /* AT_EMPTY_PATH */ };
+    prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
+                                      SECCOMP_RET_ERRNO | EINVAL };
+    prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
+                                      SECCOMP_RET_ALLOW };
     struct sock_fprog fprog = { .len = (unsigned short)n, .filter = prog };
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||

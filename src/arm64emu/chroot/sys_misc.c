@@ -379,32 +379,27 @@ SYSDEF(futex) {
         /* Only plain FUTEX_WAIT takes its timeout as a duration; every other op
          * that takes one (WAIT_BITSET, the PI family, WAIT_REQUEUE_PI) takes an
          * absolute deadline, which needs no adjusting when we restart the call.
-         * A duration does: it must not start over (syscall.c).
-         *
-         * Only when there is something to subtract, though -- the guest's
-         * timespec holds 64-bit seconds, and a 32-bit host's time_t would
-         * truncate them on the way out to a host struct timespec and back. */
-        if (op == 0) {
-            if (g_tls.sc_waited_ns) {
-                struct timespec rel = { (time_t)gts.tv_sec, (long)gts.tv_nsec };
-                syscall_wait_begin(&rel);
-                gts.tv_sec = (s64)rel.tv_sec;
-                gts.tv_nsec = (s64)rel.tv_nsec;
-            } else {
-                syscall_wait_begin(NULL);   /* nothing to shrink: only start the clock */
-            }
-        }
+         * A duration does: it must not start over (syscall.c). */
+        if (op == 0) syscall_wait_begin_g(&gts);
         /* GTimespec is exactly struct __kernel_timespec, so the guest's timeout
          * needs no conversion -- but on a 32-bit host it must not go to plain
          * SYS_futex, whose timespec is two 32-bit words there. It would read
          * tv_sec's low half as the seconds and its *high* half (always 0) as the
          * nanoseconds, so every sub-second wait returned ETIMEDOUT at once and
          * timed condvar/semaphore waits busy-spun. */
-#if defined(SYS_futex_time64) && __SIZEOF_LONG__ == 4
+#if __SIZEOF_LONG__ == 4
+        r = -1;
+        errno = ENOSYS;
+#ifdef SYS_futex_time64
         r = syscall(SYS_futex_time64, uaddr, (int)a1, (u32)a2, &gts, uaddr2, (u32)a5);
+#endif
         if (r < 0 && errno == ENOSYS) {   /* kernel older than 5.1 */
+            /* The seconds cut to 32 bits were none of 2^32 of them, and the
+             * wait timed out at once. */
             struct { s32 tv_sec, tv_nsec; } t32 =
-                { (s32)gts.tv_sec, (s32)gts.tv_nsec };
+                { gts.tv_sec > INT32_MAX ? INT32_MAX : gts.tv_sec < INT32_MIN ? INT32_MIN
+                                                                            : (s32)gts.tv_sec,
+                  (s32)gts.tv_nsec };
             r = syscall(SYS_futex, uaddr, (int)a1, (u32)a2, &t32, uaddr2, (u32)a5);
         }
 #else

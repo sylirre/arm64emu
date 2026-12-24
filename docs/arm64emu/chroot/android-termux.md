@@ -679,6 +679,59 @@ path on any host:
   host knows of one — its fault and switch counts, the CPU it last ran on —
   reads 0, and `cd` into it stays `ENOENT`.
 
+### What the emulator answers for a 3.1 kernel
+
+A Nexus 7 (Android 7.1, kernel 3.1, 32-bit ARM) failed some fifteen rows in
+the path and thread tests, for reasons of its kernel's and its libc's:
+
+* **`fchdir` and `fstat` refuse an `O_PATH` descriptor** (`EBADF`) before 3.5
+  and 3.6. The emulator changes directory through one, so every `chdir` of a
+  guest failed there. Both are asked again by the descriptor's own link and by
+  an empty path (`path.c`, `host_fchdir`, `host_fstat`).
+* **`utimensat` with `AT_EMPTY_PATH`** is `EINVAL` before 5.8 -- on every
+  phone here, not this one alone. The emulator makes the call as `futimens`,
+  and by the descriptor's link for an `O_PATH` one (`sys_file.c`,
+  `host_utime_fd`; `c/atflags`).
+* **`/proc/thread-self`** is 3.17's. The path walk follows it itself where the
+  host has none (`procfs_no_thread_self`; `ARM64EMU_PROCFS_FORCE_OLD` hides
+  the host's, and `fixtures/persthread` runs over it).
+* **A 32-bit kernel starts every program with `ADDR_LIMIT_32BIT`** in its
+  personality; a guest does not begin with it (`pers_initial`).
+* **32-bit Bionic opens the real-time signals as a detached thread ends**: its
+  `sigset_t` has 32 bits, and the mask it sets, before it unmaps the thread's
+  stack, says nothing of the rest. A signal a guest had blocked was taken by
+  the ending thread and lost, or came after the unmap and killed the process
+  with `SIGSEGV`. Guest threads are not detached there: each joins the one that
+  ended before it (`sys_proc.c`, `gthread_over`; `fixtures/threxitsig`).
+
+* **`sendfile` into a pipe** is `EINVAL`. It is made as the `splice` it is on
+  a later kernel (`sys_file.c`, `host_sendfile`); `fixtures/mfdreopen` hung on
+  the pipe that stayed empty.
+* **`renameat2`** is 3.15's. `RENAME_NOREPLACE` becomes a look at the new name
+  and a `renameat`; an exchange is `EINVAL`, which is what a file system that
+  has none answers (`path.c`, `host_renameat2`).
+* **`O_TMPFILE`** is 3.11's: a kernel that does not know the bit opens the
+  directory, or says `EISDIR`. The guest gets `EINVAL` for a mode that cannot
+  write, and `EOPNOTSUPP` otherwise.
+* **An ioctl nobody knows** was `EINVAL`, for a pipe and for the modem lines of
+  a pty, and is `ENOTTY` to the guest (`ioctl_refused`).
+* **`fstatfs` refuses an `O_PATH` descriptor** as well, before 3.12
+  (`host_fstatfs`).
+* **`sched_getaffinity` counts in the kernel's longs**, four bytes there and
+  eight for the guest.
+* **32-bit Bionic's `time_t` has 32 bits**, and so have a 32-bit kernel's calls
+  before 5.1. The guest's seconds are held at the ends of that range, not cut:
+  cut, 2^32 seconds were none, and such a wait was over at once (`host_sec`;
+  `fixtures/longwait`).
+
+`seccomp_wrap` answers `fchdir` and the empty-path `utimensat` as such a
+kernel does, so `test-arm64emu-chroot-seccomp` covers those two off the device.
+
+What such a kernel does not have, the guest does not get either: open file
+description locks (`F_OFD_SETLK`, 3.15) are `EINVAL`, and an epoll set does not
+say which descriptors it holds before 3.8, so a signalfd in one is reported
+readable for a clone child's death, which it is not (`sfdready`).
+
 ### Scratch files: `$TMPDIR` first, `/tmp` after it
 
 Seven rows of that run skipped rather than failed, for the same reason as the

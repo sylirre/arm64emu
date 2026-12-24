@@ -1972,8 +1972,10 @@ SYSDEF(recvmmsg) {
         if (copy_from_guest(c, &gt, a4, sizeof gt) < 0) return (u64)(s64)-EFAULT;
         if (gt.tv_sec < 0 || (u64)gt.tv_nsec >= 1000000000ULL)
             return (u64)(s64)-EINVAL;
-        struct timespec rel = { (time_t)gt.tv_sec, (long)gt.tv_nsec };
-        syscall_wait_begin(&rel);   /* a restart keeps the deadline (syscall.c) */
+        /* In the guest's 64-bit seconds throughout: a 32-bit Bionic's time_t
+         * cut 2^60 of them to 0, and the call came back empty at once. */
+        GTimespec rel = gt;
+        syscall_wait_begin_g(&rel);   /* a restart keeps the deadline (syscall.c) */
         /* The deadline as the kernel keeps it (poll_select_set_timeout ->
          * timespec64_add_safe): now plus the span, normalized, and the end of
          * time -- TIME64_MAX seconds -- where the sum does not fit. A span too

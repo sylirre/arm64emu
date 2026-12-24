@@ -680,7 +680,7 @@ void syscall_restart_unview(CPU *c) {
  * to start the stopwatch alone -- an untimed wait, or a caller doing its own
  * arithmetic on a timeout this cannot represent. Absolute deadlines need none of
  * this (re-reading the same deadline is already exact) and do not call it. */
-void syscall_wait_begin(struct timespec *ts) {
+void syscall_wait_begin_g(GTimespec *ts) {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
         g_tls.sc_wait_t0 = (u64)now.tv_sec * 1000000000ULL + (u64)now.tv_nsec;
@@ -692,8 +692,17 @@ void syscall_wait_begin(struct timespec *ts) {
     u64 want = span_ns_sat((u64)ts->tv_sec, (u64)ts->tv_nsec);
     if (want == UINT64_MAX) return;
     u64 left = want > g_tls.sc_waited_ns ? want - g_tls.sc_waited_ns : 0;
-    ts->tv_sec = (time_t)(left / 1000000000ULL);
-    ts->tv_nsec = (long)(left % 1000000000ULL);
+    ts->tv_sec = (s64)(left / 1000000000ULL);
+    ts->tv_nsec = (s64)(left % 1000000000ULL);
+}
+
+/* The same, for a span held as the host holds one. */
+void syscall_wait_begin(struct timespec *ts) {
+    if (!ts) { syscall_wait_begin_g(NULL); return; }
+    GTimespec g = { (s64)ts->tv_sec, (s64)ts->tv_nsec };
+    syscall_wait_begin_g(&g);
+    ts->tv_sec = (time_t)g.tv_sec;      /* no more than it was */
+    ts->tv_nsec = (long)g.tv_nsec;
 }
 
 /* The same, for the millisecond timeouts of poll/epoll_wait. A negative value
