@@ -4388,6 +4388,10 @@ check_fixture persthread $'begins with 00000000\nthread: personality 00040000\nt
 # parent gets to write its entry of the registry (proctab.c, kid_has).
 # Self-checking.
 check_fixture ppidgone 'early=0' ARM64EMU_FORK_PUBLISH_DELAY=5 "late entry"
+# A stop is told of by one SIGCHLD, however late it is collected: the native
+# tier sent another every half second (m30_parity.sh runs it there).
+# Self-checking.
+check_fixture stopnotice $'attach stop, collected late: 1\ncollected: 1\nsignal stop, collected late: 1\ncollected: 1\ndone'
 # 2^32 seconds are a long wait and a long timer, not none: a 32-bit time_t cut
 # them to their low half. Self-checking.
 check_fixture longwait $'nanosleep: waits\nclock_nanosleep: waits\nclock_nanosleep, a deadline: waits\nfutex: waits\nfutex, a deadline: waits\nppoll: waits\npselect6: waits\nrt_sigtimedwait: waits\nrecvmmsg: waits\nsetitimer: armed\ntimer_settime: armed\ntimerfd_settime: armed\ndone'

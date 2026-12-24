@@ -459,12 +459,18 @@ static void pt_bump_gen(void) {
  * one, which the kick's handler ends (cng_pt_kick_taken), and one from
  * before its first trapped wait, which the kernel
  * restarts once the handler returns, into the filter an arming kick has
- * stacked by then. A repeated wake for a stop still uncollected says so with
- * its own magic (cng_pt_kick_taken). */
+ * stacked by then.
+ *
+ * A stop still uncollected is told of again, for the third of them: a wake may
+ * have come before the wait it was to end. That one is the kick alone, with a
+ * magic of its own (cng_pt_kick_taken): a kernel sends one SIGCHLD for a stop,
+ * and a tracer that took half a second over its wait was told of the stop
+ * twice. */
 static void pt_kick_tracer(s32 tr, int magic) {
     if (tr <= 0)
         return;
-    CNG_SYS(__NR_kill, tr, 17 /*SIGCHLD*/, 0, 0, 0, 0);
+    if (magic != CNG_PT_KICK_REWAKE)
+        CNG_SYS(__NR_kill, tr, 17 /*SIGCHLD*/, 0, 0, 0, 0);
     cng_pt_kick(tr, tr, magic);
 }
 
