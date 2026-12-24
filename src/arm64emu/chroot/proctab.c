@@ -47,6 +47,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -3568,14 +3569,48 @@ static int slot_current(struct ProcEnt *e, s32 pid) {
     return 1;
 }
 
+/* A fork child runs guest code from the moment its slot names it (`kid`,
+ * proctab_slot_adopt), while its entry is its parent's to publish, once the
+ * parent is back from the fork: on a busy host the child has forked, and
+ * exited, by then. Whoever has its number meanwhile -- its own child has it
+ * from getppid -- was told that there is no such process: the parent read as
+ * 0, a parent gone, and a signal for it was ESRCH.
+ *
+ * So one that is looked up in that state is waited for, the entry being a few
+ * instructions from done, first by yielding, then in 1 ms naps up to about a
+ * tenth of a second: what the caller reads next is there then. A parent
+ * stopped just there, or killed, publishes nothing in that time, or ever; the
+ * child is a guest process all the same, one the registry can say nothing
+ * else about. */
+#define KID_WAIT_YIELDS 64
+#define KID_WAIT_NAPS   100
+
+static int slot_kid_is(int i, s32 pid) {
+    return __atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == PT_RESERVED &&
+           __atomic_load_n(&g_tab[i].kid, __ATOMIC_ACQUIRE) == pid;
+}
+
+static int kid_has(int i, s32 pid) {
+    for (int t = 0; slot_kid_is(i, pid); t++) {
+        if (t == KID_WAIT_YIELDS + KID_WAIT_NAPS || pid == (s32)getpid())
+            return kill((pid_t)pid, 0) == 0;
+        if (t < KID_WAIT_YIELDS) sched_yield();
+        else usleep(1000);
+    }
+    return __atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid &&
+           slot_current(&g_tab[i], pid);
+}
+
 /* Is `pid` a guest process? Drives the readdir/path gates, the /proc view and
  * every syscall that names another process, so the answer is the slot's AND
  * the starttime's (slot_current). */
 int proctab_has(s32 pid) {
     if (!g_tab || pid <= 0) return 0;
-    for (int i = 0, n = slots_used(); i < n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++) {
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid)
             return slot_current(&g_tab[i], pid);
+        if (slot_kid_is(i, pid)) return kid_has(i, pid);
+    }
     return 0;
 }
 
@@ -3584,12 +3619,17 @@ int proctab_has(s32 pid) {
  * would answer by walking its own task list. Slot by slot, so nobody needs a
  * PROCTAB_MAX-entry buffer on the stack, and only over the slots ever used
  * (slots_used): no pid is above them. A slot claimed for a not-yet-forked
- * child (PT_RESERVED) is negative, so the > 0 test skips it. */
+ * child (PT_RESERVED) is negative, so the > 0 test skips it; one whose child
+ * runs already is that child's (kid_has). */
 int proctab_slots(void) { return g_tab ? slots_used() : 0; }
 
 s32 proctab_pid_at(int slot) {
     if (!g_tab || slot < 0 || slot >= g_tab_n) return 0;
     s32 pid = __atomic_load_n(&g_tab[slot].pid, __ATOMIC_ACQUIRE);
+    if (pid == PT_RESERVED) {
+        pid = __atomic_load_n(&g_tab[slot].kid, __ATOMIC_ACQUIRE);
+        return pid > 0 && kill((pid_t)pid, 0) == 0 ? pid : 0;
+    }
     /* ...and the same staleness test the by-pid lookup makes: these callers
      * signal and renice what the walk hands them, so a slot a killed process
      * left behind would aim them at whoever inherited its number. */

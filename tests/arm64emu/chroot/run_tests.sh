@@ -4384,6 +4384,10 @@ check_fixture forkfds $'openers: bad=0/200\nfifo_open: bad=0/50\nsemop: bad=0/50
 # qemu-user hands the personality to its host and keeps no broker.
 check_fixture persthread $'begins with 00000000\nthread: personality 00040000\nthread-self/stat is its own: 1\n...and by its directory: 1\nmade at once: 1\nmain: thread-self/stat is its own: 1' \
               ARM64EMU_PROCFS_FORCE_OLD=1 "old-procfs tier"
+# getppid() names the parent until it is dead, however late the parent's own
+# parent gets to write its entry of the registry (proctab.c, kid_has).
+# Self-checking.
+check_fixture ppidgone 'early=0' ARM64EMU_FORK_PUBLISH_DELAY=5 "late entry"
 # Threads that end while a real-time signal they block is pending, or coming:
 # the ending thread's host libc opened it (32-bit Android), so the signal was
 # lost, or found the thread's host stack unmapped and killed the process.

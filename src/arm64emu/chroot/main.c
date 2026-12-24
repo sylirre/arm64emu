@@ -327,6 +327,11 @@ static void help(void) {
                         "none is inside the libc, so the child inherits no "
                         "lock one of them held) -- long enough to see that "
                         "they are."},
+        {"ARM64EMU_FORK_PUBLISH_DELAY=MS", "Hold a guest fork's parent MS "
+                        "milliseconds before it writes the child's entry of "
+                        "the guest-PID registry, as a busy host does now and "
+                        "then: the child, running by then, must be found by "
+                        "its own children all the same."},
         {"ARM64EMU_SICODE_FORCE_KNOWN","Send the emulator's own signals between "
                         "processes with si_codes of a layout the kernel knows "
                         "only (the tier a host that cannot carry a private "

@@ -49,6 +49,8 @@
 #define DT_PENDING 0
 #define DT_COMMIT  1
 
+static int fork_publish_delay_ms(void);
+
 /* futex(2) opcodes used directly here (the guest's own futex calls go through
  * sys_misc.c). Machine is per-process memory, so the private forms apply. */
 #define FUTEX_WAIT_PRIVATE 128
@@ -2924,7 +2926,9 @@ SYSDEF(clone) {
      * -- bubblewrap opens /proc/<pid>/ns right after cloning -- beat the child
      * to its own registration and got ENOENT. Everything registered here is
      * fork-inherited state, identical to what the child would have written, and
-     * the single writer keeps the slot's seqlock uncontended. */
+     * the single writer keeps the slot's seqlock uncontended. The child may
+     * be asked about before: proctab.c, kid_has. */
+    if (fork_publish_delay_ms()) usleep((useconds_t)fork_publish_delay_ms() * 1000);
     proctab_register_at(rsv, (s32)pid, m->cmdline, m->cmdline_len,
                         m->exec_path, cwd_at_fork, m->environ, m->environ_len,
                         m->auxv, m->auxv_len);
@@ -3863,18 +3867,29 @@ static void fork_gate_notice(s32 self, u32 g) {
                 FG_GIVEUP_MS);
 }
 
+static int delay_env_ms(int *ms, const char *name) {
+    int v = __atomic_load_n(ms, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *d = getenv(name);
+        v = d ? atoi(d) : 0;
+        v = v < 0 ? 0 : v > 10000 ? 10000 : v;
+        __atomic_store_n(ms, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
 /* ARM64EMU_FORK_DELAY: how long a fork keeps its siblings held before it is
  * made, for the suite to see that they are. */
 static int fork_delay_ms(void) {
     static int ms = -1;
-    int v = __atomic_load_n(&ms, __ATOMIC_RELAXED);
-    if (v < 0) {
-        const char *d = getenv("ARM64EMU_FORK_DELAY");
-        v = d ? atoi(d) : 0;
-        v = v < 0 ? 0 : v > 10000 ? 10000 : v;
-        __atomic_store_n(&ms, v, __ATOMIC_RELAXED);
-    }
-    return v;
+    return delay_env_ms(&ms, "ARM64EMU_FORK_DELAY");
+}
+
+/* ARM64EMU_FORK_PUBLISH_DELAY: how long after a fork the parent leaves its
+ * child without a registry entry, as a busy host does now and then. */
+static int fork_publish_delay_ms(void) {
+    static int ms = -1;
+    return delay_env_ms(&ms, "ARM64EMU_FORK_PUBLISH_DELAY");
 }
 
 static void fork_gate_open(struct Machine *m) {
