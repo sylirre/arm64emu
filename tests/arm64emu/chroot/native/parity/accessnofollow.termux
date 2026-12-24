@@ -1,0 +1,19 @@
+# faccessat2 is ENOSYS: Android's filter refuses it, and a libc falls back
+1,8c1,8
+< reg600 follow R=  0 W=  0 X=-13 | eaccess R=  0 W=  0 X=-13 | nofollow F=  0 R=  0 W=  0 X=-13
+< reg000 follow R=-13 W=-13 X=-13 | eaccess R=-13 W=-13 X=-13 | nofollow F=  0 R=-13 W=-13 X=-13
+< to600  follow R=  0 W=  0 X=-13 | eaccess R=  0 W=  0 X=-13 | nofollow F=  0 R=  0 W=  0 X=  0
+< to000  follow R=-13 W=-13 X=-13 | eaccess R=-13 W=-13 X=-13 | nofollow F=  0 R=  0 W=  0 X=  0
+< dangle follow R= -2 W= -2 X= -2 | eaccess R= -2 W= -2 X= -2 | nofollow F=  0 R=  0 W=  0 X=  0
+< todir  follow R=  0 W=  0 X=  0 | eaccess R=  0 W=  0 X=  0 | nofollow F=  0 R=  0 W=  0 X=  0
+< at-dirfd nofollow W=0
+< at-dirfd follow   W=-13
+---
+> reg600 follow R=  0 W=  0 X=-13 | eaccess R=-38 W=-38 X=-38 | nofollow F=-38 R=-38 W=-38 X=-38
+> reg000 follow R=-13 W=-13 X=-13 | eaccess R=-38 W=-38 X=-38 | nofollow F=-38 R=-38 W=-38 X=-38
+> to600  follow R=  0 W=  0 X=-13 | eaccess R=-38 W=-38 X=-38 | nofollow F=-38 R=-38 W=-38 X=-38
+> to000  follow R=-13 W=-13 X=-13 | eaccess R=-38 W=-38 X=-38 | nofollow F=-38 R=-38 W=-38 X=-38
+> dangle follow R= -2 W= -2 X= -2 | eaccess R=-38 W=-38 X=-38 | nofollow F=-38 R=-38 W=-38 X=-38
+> todir  follow R=  0 W=  0 X=  0 | eaccess R=-38 W=-38 X=-38 | nofollow F=-38 R=-38 W=-38 X=-38
+> at-dirfd nofollow W=-38
+> at-dirfd follow   W=-38

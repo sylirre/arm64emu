@@ -1,0 +1,6 @@
+# a tracee's death by SIGKILL is found by its tracer's wait, with no notice before it
+1,2c1
+< tracer notice: code=2 status=9 from the tracee
+< tracer wait: the tracee, killed by 9
+---
+> tracer notice: none

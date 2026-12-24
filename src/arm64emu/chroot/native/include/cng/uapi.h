@@ -13,10 +13,19 @@
 /* openat() dirfd / *at() flags */
 #define CNG_AT_FDCWD            (-100)
 #define CNG_AT_SYMLINK_NOFOLLOW 0x100
+#define CNG_AT_EACCESS          0x200 /* faccessat2 */
 #define CNG_AT_REMOVEDIR        0x200
 #define CNG_AT_SYMLINK_FOLLOW   0x400
 #define CNG_AT_NO_AUTOMOUNT     0x800
 #define CNG_AT_EMPTY_PATH       0x1000
+
+/* personality() flags; the last is what a set-id exec takes away */
+#define CNG_ADDR_NO_RANDOMIZE   0x0040000UL
+#define CNG_MMAP_PAGE_ZERO      0x0100000UL
+#define CNG_ADDR_COMPAT_LAYOUT  0x0200000UL
+#define CNG_READ_IMPLIES_EXEC   0x0400000UL
+#define CNG_PER_CLEAR_ON_SETID  (CNG_READ_IMPLIES_EXEC | CNG_ADDR_NO_RANDOMIZE | \
+                                 CNG_ADDR_COMPAT_LAYOUT | CNG_MMAP_PAGE_ZERO)
 
 /* open() flags */
 #define CNG_O_RDONLY    0
@@ -59,6 +68,8 @@
 #define CNG_PROT_READ   0x1
 #define CNG_PROT_WRITE  0x2
 #define CNG_PROT_EXEC   0x4
+#define CNG_PROT_GROWSDOWN 0x01000000 /* mprotect: from the stack's own start */
+#define CNG_PROT_GROWSUP   0x02000000
 
 /* mmap flags */
 #define CNG_MAP_SHARED          0x01
@@ -96,6 +107,7 @@ struct cng_open_how {
 #define CNG_CLONE_FS          0x00000200
 #define CNG_CLONE_FILES       0x00000400
 #define CNG_CLONE_SIGHAND     0x00000800
+#define CNG_CLONE_PIDFD       0x00001000
 #define CNG_CLONE_THREAD      0x00010000
 #define CNG_CLONE_SYSVSEM     0x00040000
 #define CNG_CLONE_PARENT_SETTID 0x00100000
@@ -106,6 +118,7 @@ struct cng_open_how {
 #define CNG_F_DUPFD          0
 #define CNG_F_GETFD          1
 #define CNG_F_SETFD          2
+#define CNG_FD_CLOEXEC       1
 #define CNG_F_GETFL          3
 #define CNG_F_DUPFD_CLOEXEC  1030
 

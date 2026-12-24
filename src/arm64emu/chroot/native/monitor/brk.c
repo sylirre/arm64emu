@@ -46,7 +46,6 @@
 
 #define BRK_HOST_ROOM   (256UL << 20)
 #define BRK_RANDOM_SPAN (1UL << 30) /* arch_randomize_brk, 64-bit task */
-#define ADDR_NO_RANDOMIZE 0x0040000
 
 static unsigned long g_start; /* start_brk; 0 until a program is placed */
 static unsigned long g_cur;   /* the break, as last set */
@@ -80,7 +79,7 @@ static void brk_unlock(void) { __atomic_store_n(&g_owner, 0, __ATOMIC_RELEASE); 
  * cannot be read the default is assumed, which is randomization. */
 static int brk_randomized(void) {
     long pers = CNG_SYS(__NR_personality, 0xffffffffUL, 0, 0, 0, 0, 0);
-    if (pers >= 0 && (pers & ADDR_NO_RANDOMIZE))
+    if (pers >= 0 && (pers & CNG_ADDR_NO_RANDOMIZE))
         return 0;
     long fd = sys_openat(CNG_AT_FDCWD, "/proc/sys/kernel/randomize_va_space",
                          CNG_O_RDONLY | CNG_O_CLOEXEC, 0);

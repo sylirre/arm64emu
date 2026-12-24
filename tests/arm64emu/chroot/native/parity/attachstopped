@@ -1,0 +1,19 @@
+# a tracer's notices carry no CLD_TRAPPED (the kernel lets no other process queue one), and a tracee stopped by the host is attached to in a SIGSTOP
+1,8c1,8
+< SIGTSTP, attach: wait the tracee sig=20 event=0, notice [5 20]
+< SIGTSTP, attach, the parent took it: wait the tracee sig=20 event=0, notice [5 0]
+< SIGTSTP, seize: wait the tracee sig=20 event=128, notice [5 20]
+< SIGTSTP, seize, the parent took it: wait the tracee sig=20 event=128, notice [5 0]
+< SIGSTOP, attach: wait the tracee sig=19 event=0, notice [5 19]
+< SIGSTOP, attach, the parent took it: wait the tracee sig=19 event=0, notice [5 0]
+< SIGSTOP, seize: wait the tracee sig=19 event=128, notice [5 19]
+< SIGSTOP, seize, the parent took it: wait the tracee sig=19 event=128, notice [5 0]
+---
+> SIGTSTP, attach: wait the tracee sig=19 event=0, notice [0 0]
+> SIGTSTP, attach, the parent took it: wait the tracee sig=19 event=0, notice [0 0]
+> SIGTSTP, seize: wait the tracee sig=19 event=128, notice [0 0]
+> SIGTSTP, seize, the parent took it: wait the tracee sig=19 event=128, notice [0 0]
+> SIGSTOP, attach: wait the tracee sig=19 event=0, notice [0 0]
+> SIGSTOP, attach, the parent took it: wait the tracee sig=19 event=0, notice [0 0]
+> SIGSTOP, seize: wait the tracee sig=19 event=128, notice [0 0]
+> SIGSTOP, seize, the parent took it: wait the tracee sig=19 event=128, notice [0 0]

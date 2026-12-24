@@ -68,6 +68,10 @@ static int sig_default_ignores(int s) {
     return s == SIG_CHLD_ || s == SIG_CONT_ || s == 23 /*URG*/ ||
            s == 28 /*WINCH*/;
 }
+/* Would the kernel throw such a signal away as it is sent (unless blocked)? */
+static int sig_ignored_by(int s, const struct pt_ksigaction *a) {
+    return a->handler == (void *)1 || (!a->handler && sig_default_ignores(s));
+}
 static int sig_default_stops(int s) {
     return s == SIG_STOP_ || s == 20 || s == 21 || s == 22;
 }
@@ -80,6 +84,95 @@ static int sig_reserved(int s) {
 static long sys_rt_sigaction(int s, const struct pt_ksigaction *a,
                              struct pt_ksigaction *o) {
     return CNG_SYS(__NR_rt_sigaction, s, a, o, sizeof(cng_sigset_t), 0, 0);
+}
+
+/* Every signal but SIGSYS held off, the mask it was into *was. */
+static void sig_hold(cng_sigset_t *was) {
+    cng_sigset_t all;
+    all.sig[0] = ~0UL & ~(1UL << (CNG_SIGSYS - 1));
+    CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, &all, was, sizeof all, 0, 0);
+}
+static void sig_unhold(const cng_sigset_t *was) {
+    CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, was, 0, sizeof *was, 0, 0);
+}
+/* One signal of `set` pending on this thread or, after those, on the process,
+ * taken into *si: its number, or -EAGAIN when there is none. */
+static long sig_take(unsigned long set, struct cng_ksiginfo *si) {
+    static const struct cng_timespec now = {0, 0};
+    cng_sigset_t s;
+    s.sig[0] = set;
+    return CNG_SYS(__NR_rt_sigtimedwait, &s, si, &now, sizeof s, 0, 0);
+}
+/* ...and put back: on this thread, or on the process. */
+static void sig_give(int sig, struct cng_ksiginfo *si, int own) {
+    if (own)
+        CNG_SYS(__NR_rt_tgsigqueueinfo, sys_getpid(), sys_gettid(), sig, si, 0,
+                0);
+    else
+        CNG_SYS(__NR_rt_sigqueueinfo, sys_getpid(), sig, si, 0, 0, 0);
+}
+
+/* A disposition of the kernel's changed for a reason of ours: an execve, a
+ * tracer letting go. rt_sigaction discards what is pending of a signal that it
+ * has ignored, which is the kernel's own rule for a process that asks for it
+ * and for nothing else -- an execve drops a handler without a look at what is
+ * pending, and so does the end of a trace, which changes no disposition at
+ * all. What is pending is taken, then, and queued again behind the change: a
+ * blocked signal is kept however it is disposed of, and everything is blocked
+ * here. (What another thread has pending of its own is out of reach: nobody but
+ * it can take that.) */
+void cng_sig_set_keep(int sig, const void *act) {
+    const struct pt_ksigaction *a = act;
+    if (!sig_ignored_by(sig, a)) {
+        sys_rt_sigaction(sig, a, 0);
+        return;
+    }
+    cng_sigset_t was, pend;
+    unsigned long bit = 1UL << (sig - 1);
+    struct cng_ksiginfo si[2]; /* one of a thread's own, one of the process's */
+    int n = 0;
+    sig_hold(&was);
+    pend.sig[0] = 0;
+    CNG_SYS(__NR_rt_sigpending, &pend, sizeof pend, 0, 0, 0, 0);
+    unsigned long own = pend.sig[0] & bit ? cng_sig_own_pending() : 0;
+    if (pend.sig[0] & bit)
+        while (n < 2 && sig_take(bit, &si[n]) == sig)
+            n++;
+    sys_rt_sigaction(sig, a, 0);
+    for (int i = 0; i < n; i++)
+        sig_give(sig, &si[i], i == 0 && (own & bit));
+    sig_unhold(&was);
+}
+
+/* The other half: the guest's own rt_sigaction has `sig` ignored and the kernel
+ * is not told, ours being the handler installed. What is pending goes. */
+static void sig_discard(int sig) {
+    cng_sigset_t was;
+    struct cng_ksiginfo si;
+    sig_hold(&was);
+    while (sig_take(1UL << (sig - 1), &si) == sig)
+        ;
+    sig_unhold(&was);
+}
+
+/* The signals pending on this thread alone, for the thread that is to carry its
+ * exec (execve.c): the thread lives on under the leader's id, and they with it,
+ * where the leader's own go with the leader. Up to `max` of them; the number. */
+int cng_sig_own_take(struct cng_ksiginfo *si, int max) {
+    unsigned long own;
+    int n = 0;
+    while (n < max && (own = cng_sig_own_pending()) != 0) {
+        /* A thread's own are taken before the process's, so one of a set all
+         * of which it has pending is its own. */
+        if (sig_take(own, &si[n]) <= 0)
+            break;
+        n++;
+    }
+    return n;
+}
+void cng_sig_own_give(struct cng_ksiginfo *si, int n) {
+    for (int i = 0; i < n; i++)
+        sig_give(si[i].signo, &si[i], 1);
 }
 
 int cng_pt_sig_default(int sig) {
@@ -418,7 +511,7 @@ static void pt_restore_guest(int sig) {
         if (!sa.restorer)
             sa.restorer = (void *)cng_sigrestore;
     }
-    sys_rt_sigaction(sig, &sa, 0);
+    cng_sig_set_keep(sig, &sa);
 }
 
 void cng_pt_sig_install_kick(void) {
@@ -569,6 +662,8 @@ int cng_pt_sigaction(int sig, u64 act, u64 oact, u64 sz, long *out) {
     if (act) {
         g_disp[sig] = nd;
         g_disp_set[sig] = 1;
+        if (!by_number && sig_ignored_by(sig, &nd))
+            sig_discard(sig);
         if (!pt_sig_hookable(sig, &nd, 1)) {
             /* The guest just asked for the kernel's own child reaper. Hand the
              * signal back rather than installing over it: pt_install would put

@@ -1,0 +1,5 @@
+# a mapped directory is EACCES: Android's policy answers before the kernel, and no mmap of data traps
+16c16
+< map growsdown directory -19
+---
+> map growsdown directory -13

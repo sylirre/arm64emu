@@ -161,7 +161,9 @@ for p in "${build[@]}"; do take "build/$p" "$R/snap/bin/"; done
 # it is what a suite is known by when it is left out for being unchanged, so
 # whatever a suite takes has to be here; a sandbox has nothing else to take.
 # Chroot mode's suite and its native tier's run some of each other's programs,
-# by names their scripts put together: each has all of the other's.
+# by names their scripts put together: each has all of the other's. The native
+# suite reads in run_tests.sh which fixtures there are to compare
+# (m30_parity.sh).
 snapshot() {
     local d=$R/snap/$1 t=tests/arm64emu c=build/cache/arm64emu/chroot f from
     mkdir -p "$d/$t/chroot" "$d/$c/rootfs" "$d/$c/native/rootfs" || exit 1
@@ -178,7 +180,8 @@ snapshot() {
     native)
         sh -c ". $t/chroot/native/lib.sh
                cng_detect_host; cng_detect_images; cng_rootfs debian fetch" > /dev/null 2>&1 9>&-
-        take "$t/chroot/native" "$t/chroot/c" "$t/chroot/fixtures" "$d/$t/chroot/"
+        take "$t/chroot/native" "$t/chroot/c" "$t/chroot/fixtures" \
+            "$t/chroot/run_tests.sh" "$d/$t/chroot/"
         from=${ARM64EMU_NATIVE_ROOTFS_DIR:-$c/native/rootfs}
         for f in "$from/alpine" "$from/debian" "$from"/.*.sha256; do
             [ ! -e "$f" ] || take "$f" "$d/$c/native/rootfs/"

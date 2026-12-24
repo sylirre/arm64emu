@@ -121,7 +121,7 @@ struct pt_link {
      * signal's, left by the thread that made the death (cng_pt_group_exit)
      * in the link of every other traced thread of the group, with bit 16
      * set: what the kernel's do_group_exit ends each of them with, and
-     * what pt_reap_dead reports for one killed so. */
+     * what pt_mark_dead reports for one killed so. */
     u32 group_exit;
     /* PTRACE_GET_SYSCALL_INFO, published at each syscall stop. */
     u32 sc_op;
@@ -3640,6 +3640,9 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
         }
         if (tgid == me)
             return -EPERM; /* our own thread group: the kernel's rule */
+        int zombie = 0;
+        if (cng_proc_starttime((int)pid, &zombie) && zombie)
+            return -EPERM; /* exited, and waiting to be reaped */
         struct pt_link *e = pt_claim((s32)pid, tgid);
         if (!e)
             return -ENOMEM;
@@ -4015,10 +4018,12 @@ static int pt_have_jc(void) {
 
 /* A tracee that vanished without publishing an exit was killed by an
  * uncatchable SIGKILL (every catchable death is mediated), or died with its
- * process, at another thread's exit_group. Report a synthetic
- * WIFSIGNALED(SIGKILL) so a tracer polling on it does not hang forever -- one
- * whose last stop has been collected included, which died in that stop. */
-static s32 pt_reap_dead(s32 wpid, int *status) {
+ * process, at another thread's exit_group. Publish the exit it could not, a
+ * synthetic WIFSIGNALED(SIGKILL), so that a tracer waiting for it does not hang
+ * forever -- one whose last stop has been collected included, which died in that
+ * stop. 1 when there is an exit for pt_collect to find that was not there
+ * before. */
+static int pt_mark_dead(s32 wpid) {
     if (!g_tab)
         return 0;
     s32 me = (s32)sys_getpid();
@@ -4058,19 +4063,18 @@ static s32 pt_reap_dead(s32 wpid, int *status) {
         if (par == me || (par == 0 && pt_our_child(t)))
             continue;
         /* It may also have published an exit of its own while /proc was being
-         * read — every check above is on state sampled before that. Claim the
-         * transition rather than assume it: losing the CAS means a real status
-         * is in the link now, and the next pt_collect hands that over. */
-        if (!__atomic_compare_exchange_n(&e->state, &was, PT_ST_EXITED, 0,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            continue;
+         * read — every check above is on state sampled before that. It is dead
+         * by now and publishes nothing more, so what the link says now is
+         * what it says: a real status, for the next pt_collect, or none. */
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_EXITED)
+            return 1;
         /* Killed with its group, by a sibling's exit_group or fatal
          * signal: the group's status, as do_group_exit gives every thread
          * of it. SIGKILL only where nobody left one. */
         u32 ge = __atomic_load_n(&e->group_exit, __ATOMIC_ACQUIRE);
-        *status = ge ? (int)(ge & 0xffff) : 9 /* WIFSIGNALED(SIGKILL) */;
-        pt_free(e);
-        return t;
+        e->exit_status = ge ? (int)(ge & 0xffff) : 9 /* WIFSIGNALED(SIGKILL) */;
+        __atomic_store_n(&e->state, PT_ST_EXITED, __ATOMIC_RELEASE);
+        return 1;
     }
     return 0;
 }
@@ -4225,13 +4229,10 @@ long cng_pt_wait4(long pid, u64 status, long options, u64 rusage,
          * registry and never through the host wait. */
         if (r < 0 && !(r == -ECHILD && pt_have_tracee((s32)pid)))
             return r;
+        if (pt_mark_dead((s32)pid))
+            continue;
         if (options & PT_WNOHANG)
             return r == -ECHILD ? 0 : r;
-        if ((t = pt_reap_dead((s32)pid, &st)) > 0) {
-            if (status && cng_user_copyout((void *)status, &st, sizeof st) < 0)
-                return -EFAULT;
-            return t;
-        }
         if (pt_signal_pending(uc))
             return -CNG_ESIGCUT;
         if (pt_kick_waiting(uc))
@@ -4345,13 +4346,15 @@ long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
             if (infop &&
                 cng_user_copyin(&si_pid, (char *)infop + 16, sizeof si_pid) == 0)
                 got = si_pid != 0;
-            if (got || (options & PT_WNOHANG))
+            if (got)
                 return 0;
         } else if (!(r == -ECHILD && pt_have_tracee(wpid))) {
             return r;
-        } else if (options & PT_WNOHANG) {
-            return r;
         }
+        if (wpid && (want & PT_COLLECT_EXITS) && pt_mark_dead(wpid))
+            continue;
+        if (options & PT_WNOHANG)
+            return 0; /* a tracee that is no child of ours included: no ECHILD */
         if (pt_signal_pending(uc))
             return -CNG_ESIGCUT;
         if (pt_kick_waiting(uc))

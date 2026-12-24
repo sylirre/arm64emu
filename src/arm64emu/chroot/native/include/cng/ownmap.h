@@ -70,4 +70,14 @@ int cng_maps_walk(int (*fn)(unsigned long lo, unsigned long hi,
                             const char *path, void *ctx),
                   void *ctx);
 
+/* The same with the permissions column too, its four letters first. */
+int cng_maps_walk_perms(int (*fn)(unsigned long lo, unsigned long hi,
+                                  const char *perms, const char *path,
+                                  void *ctx),
+                        void *ctx);
+
+/* Is a mapping, as a walk reports it, one the running program made for itself:
+ * not the monitor's, not the host's libc's, not the kernel's (execve.c)? */
+int cng_guest_mapping(unsigned long lo, unsigned long hi, const char *path);
+
 #endif /* CNG_OWNMAP_H */

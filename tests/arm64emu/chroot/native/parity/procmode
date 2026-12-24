@@ -1,0 +1,11 @@
+# a synthesized /proc file is a memfd to mmap and copy_file_range
+23,24c23,24
+< maps_cfr=EBADF
+< maps_mmap=ENODEV
+---
+> maps_cfr=EINVAL
+> maps_mmap=mapped
+29c29
+< loadavg_mmap=EIO
+---
+> loadavg_mmap=mapped

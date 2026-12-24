@@ -381,13 +381,15 @@ src/arm64emu/chroot/native/  chroot mode's native tier (`--native`; AArch64
                           trapped by, code that can be made executable, a free
                           ET_EXEC range; the host auxv through getauxval
   loader/                 userland ELF loader: map a guest from a read-only fd,
-                          its initial stack (stack.c), the entry (enter.S)
+                          its initial stack, one that grows (stack.c), the
+                          entry (enter.S)
   monitor/                the syscall monitor: the seccomp filter (seccomp.c),
                           the SIGSYS handler and its scratch stacks (sigsys.c),
                           every handler's entry (hentry.S: the host's thread
                           pointer and x18), the dispatcher (dispatch.c), the
                           emulated execve (execve.c), guest threads as host
-                          pthreads (thread.c), the program break (brk.c), and
+                          pthreads (thread.c), vfork's wait and write-back
+                          (vfork.c), the program break (brk.c), and
                           the emulated subsystems: /proc (procfs.c, procreg.c),
                           ptrace (ptrace.c, ptsig.c, ptstep.c), System V IPC
                           (shm.c, sysvipc.c, ipcreg.c, over broker.c), netlink,
@@ -474,7 +476,9 @@ tests/arm64emu/chroot/    chroot mode's differential suite: asm + C tests and
                           (qemu-aarch64, or an AArch64 host's own CPU)
 tests/arm64emu/chroot/native/  the native tier's suite: run.sh + lib.sh (host
                           detection) + one m*.sh per milestone (chroot-ng's);
-                          guests/ are the AArch64 programs they build
+                          guests/ are the AArch64 programs they build. M30 runs
+                          chroot mode's C tests and fixtures under both tiers;
+                          parity/ lists the differences that stay, a file each
 docs/arm64emu/            README.md, the user guide (both modes); jit.md,
                           pd.md, parity.md, todo/ (the engines); chroot/
                           (chroot mode's design and internals; native.md,
@@ -550,7 +554,7 @@ uses an instruction outside ARMv8.0-A.
 
 Chroot mode's native tier:
 
-* `make test-arm64emu-chroot-native`: the tier's suite (`tests/arm64emu/chroot/native/run.sh`), every run of it `arm64emu chroot --native` under `ARM64EMU_NATIVE_NO_FALLBACK=1`, so none passes on the emulator's answers. On an AArch64 host it runs `build/arm64emu` directly; elsewhere it runs the AArch64 cross build, `build/arm64emu-a64` (clang + lld + the cross libc, a static PIE), under `build/arm64emu chroot --jit`, whose emulation of a guest's seccomp filter (`RET_TRAP`, `SIGSYS`) is what lets the tier run at all there -- qemu-user ignores a guest's filter. `ARM64EMU_NATIVE_BIN` picks another build (`build/arm64emu-embed`); `docs/arm64emu/chroot/native-testing.md` lists the rest of its knobs and what each host provides. The emulator's chroot mode is the oracle of its differential legs.
+* `make test-arm64emu-chroot-native`: the tier's suite (`tests/arm64emu/chroot/native/run.sh`), every run of it `arm64emu chroot --native` under `ARM64EMU_NATIVE_NO_FALLBACK=1`, so none passes on the emulator's answers. On an AArch64 host it runs `build/arm64emu` directly; elsewhere it runs the AArch64 cross build, `build/arm64emu-a64` (clang + lld + the cross libc, a static PIE), under `build/arm64emu chroot --jit`, whose emulation of a guest's seccomp filter (`RET_TRAP`, `SIGSYS`) is what lets the tier run at all there -- qemu-user ignores a guest's filter. `ARM64EMU_NATIVE_BIN` picks another build (`build/arm64emu-embed`); `docs/arm64emu/chroot/native-testing.md` lists the rest of its knobs and what each host provides. The emulator's chroot mode is the oracle of its differential legs. A guest is to get the same answers from both tiers: M30 (`parity-c/NAME`, `parity-fixture/NAME`) runs every C test and fixture of chroot mode's suite under each and compares, so a change to one tier's system calls is a change to the other's, or a file in `parity/` that says why not.
 
 The tier's code runs in the guest's threads, and its monitor calls nothing of the libc but mem/str: raw syscalls through its gate (rt/gate.S) only, its own formatting helpers, its own syscall table. Every handler it installs is entered through monitor/hentry.S, which switches to the host's thread pointer and x18 and back; the guest's FP/SIMD registers are kept by the signal frame, and in a dispatch bounced to guest context by the gate's save area. Its sources and lib/link2symlink are built with a global stack-protector canary (the Makefile has the story). Guest threads are pthreads of the host libc's (monitor/thread.c), and every filter lets the host's own code through by instruction pointer, as it does the gate. What the libc's startup leaves that an execve would not (handlers, an alternate stack, an rseq area, the thread pointer) is undone at the point of no return, and the kernel's program break is the libc's, the guest's being emulated (monitor/brk.c). Device rounds (Termux: `make CC=clang test-arm64emu-chroot-native`) are where its Android behavior is checked: the suite's Termux notes are in native-testing.md.
 
@@ -664,7 +668,8 @@ Chroot mode's native tier (`--native`): a knob both tiers have is one name
 `ARM64EMU_PROCSYNTH_FORCE_STAT_DENY`, `ARM64EMU_NETLINK_FORCE_BLOCK`,
 `ARM64EMU_PROCTAB_FORCE_FILE`, `ARM64EMU_SHM_FORCE_FILE`,
 `ARM64EMU_TERMIOS2_FORCE_DENY`, `ARM64EMU_TCSETSF_FORCE_DENY`,
-`ARM64EMU_TIOCGSID_FORCE_DENY`, `ARM64EMU_PATHFAST_OFF`,
+`ARM64EMU_TIOCGSID_FORCE_DENY`, `ARM64EMU_TTYIOCTL_FORCE_DENY`,
+`ARM64EMU_PATHFAST_OFF`,
 `ARM64EMU_PATHFAST_VERIFY`, `ARM64EMU_ROOTFD_OFF` above); its
 own are in `arm64emu chroot --help` and native-testing.md, chroot-ng's
 `CHROOTNG_*` renamed (`_DENY` to `_FORCE_DENY`, and the like). Two of them

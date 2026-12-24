@@ -158,15 +158,53 @@ long cng_execmap(unsigned long addr, unsigned long len, long prot, long flags,
  * its own text. */
 static struct cng_load_range g_copied[2 * CNG_LOAD_COPIED];
 static int g_ncopied;
+/* Whose they are: the program's first, then the interpreter's. */
+static struct {
+    int from; /* its first range */
+    unsigned long dev, ino;
+    char name[CNG_PATH_MAX];
+} g_image[2];
 
 void cng_execmap_images(const struct cng_loaded *prog,
                         const struct cng_loaded *interp) {
     const struct cng_loaded *img[2] = {prog, interp};
     int n = 0;
-    for (int k = 0; k < 2; k++)
-        for (int i = 0; img[k] && i < img[k]->ncopied; i++)
+    for (int k = 0; k < 2; k++) {
+        g_image[k].from = n;
+        g_image[k].name[0] = '\0';
+        if (!img[k])
+            continue;
+        g_image[k].dev = img[k]->dev;
+        g_image[k].ino = img[k]->ino;
+        if (img[k]->ncopied && img[k]->file[0] == '/' &&
+            cng_fs_untranslate(cng_g_fs, img[k]->file, g_image[k].name,
+                               sizeof g_image[k].name) != 0)
+            g_image[k].name[0] = '\0';
+        for (int i = 0; i < img[k]->ncopied; i++)
             g_copied[n++] = img[k]->copied[i];
+    }
     g_ncopied = n;
+}
+
+int cng_execmap_file(unsigned long addr, unsigned long *end,
+                     struct cng_execmap_file *f) {
+    *end = ~0UL;
+    for (int i = 0; i < g_ncopied; i++) {
+        const struct cng_load_range *r = &g_copied[i];
+        if (addr >= r->lo && addr < r->hi) {
+            int k = i >= g_image[1].from;
+            *end = r->hi;
+            f->off = r->off + (addr - r->lo);
+            f->dev = g_image[k].dev;
+            f->ino = g_image[k].ino;
+            /* The program goes by the name /proc/self/exe has. */
+            f->name = !k && cng_g_exe_guest ? cng_g_exe_guest : g_image[k].name;
+            return 1;
+        }
+        if (r->lo > addr && r->lo < *end)
+            *end = r->lo;
+    }
+    return 0;
 }
 
 int cng_execmap_copied(unsigned long addr, unsigned long len) {

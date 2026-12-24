@@ -250,7 +250,7 @@ void cng_pt_exit_report(int wstatus);
  * every other thread of the group with that status (do_group_exit), and a
  * tracer of one is told so. Ours die of the host's SIGKILL, which publishes
  * nothing; the status goes into the link of each traced one for the
- * tracer's wait to report when it finds the thread gone (pt_reap_dead). */
+ * tracer's wait to report when it finds the thread gone (pt_mark_dead). */
 void cng_pt_group_exit(int wstatus);
 
 /* Wake every tracer polling in wait4 (a guest process died). */
@@ -479,5 +479,20 @@ void cng_pt_pick_kicksig(void);
  * caught signals go back to default, ignored ones stay ignored, and what must
  * survive (the kick handler, and our own hooks if still traced) is reinstalled. */
 void cng_pt_sig_exec_reset(void);
+
+/* A signal's disposition set for a reason of ours (`act`: the kernel's struct
+ * sigaction), what is pending of it kept. */
+void cng_sig_set_keep(int sig, const void *act);
+
+/* The kernel's siginfo, whole, to be queued again as it was. */
+struct cng_ksiginfo {
+    int signo, err, code, pad;
+    unsigned long rest[14];
+};
+/* The signals the calling thread has pending of its own: which (execve.c), up to
+ * `max` of them taken, and those put back on the thread that calls. */
+unsigned long cng_sig_own_pending(void);
+int cng_sig_own_take(struct cng_ksiginfo *si, int max);
+void cng_sig_own_give(struct cng_ksiginfo *si, int n);
 
 #endif /* CNG_PTRACE_H */

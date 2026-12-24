@@ -58,25 +58,27 @@ unsigned long *cng_host_auxv = 0;
  * and where that directory cannot be opened, ask about every descriptor number
  * there can be (cloexec_scan below): the pass used to return quietly then, and
  * an exec leaked every close-on-exec descriptor of the program it replaced. */
-/* A real execve resets signal dispositions (caught -> default, ignored kept)
- * and disables the alternate signal stack. Our in-process emulation must do the
- * same, or the new program inherits the previous one's handlers and altstack —
- * e.g. a C compiler exec'd from Go would inherit Go's SIGSEGV/SIGURG handlers
- * and Go's small per-thread sigaltstack, onto which our SA_ONSTACK SIGSYS
- * handler would then deliver. SIGSYS is left alone at an exec (our monitor
- * owns it); at the guest's entry nothing of ours is installed yet, and it is
- * reset with the rest (cng_entry_reset). */
+/* A real execve resets signal dispositions (caught -> default, ignored kept,
+ * and nothing of either's flags and mask), keeps what is pending, and disables
+ * the alternate signal stack. Our in-process emulation must do the same, or the
+ * new program inherits the previous one's handlers and altstack — e.g. a C
+ * compiler exec'd from Go would inherit Go's SIGSEGV/SIGURG handlers and Go's
+ * small per-thread sigaltstack, onto which our SA_ONSTACK SIGSYS handler would
+ * then deliver. SIGSYS is left alone at an exec (our monitor owns it); at the
+ * guest's entry nothing of ours is installed yet, and it is reset with the rest
+ * (cng_entry_reset). */
 static void reset_dispositions(int keep_sigsys) {
     /* kernel struct sigaction: handler, flags, restorer, mask (32 bytes). */
-    unsigned long cur[4], dfl[4] = {0, 0, 0, 0};
+    unsigned long cur[4], fresh[4] = {0, 0, 0, 0};
     for (int s = 1; s <= 64; s++) {
         if (s == CNG_SIGSYS && keep_sigsys)
             continue;
         if (CNG_SYS(__NR_rt_sigaction, s, 0, cur, 8, 0, 0) < 0)
             continue;             /* SIGKILL/SIGSTOP etc.: unqueryable, skip */
-        if (cur[0] == 0 || cur[0] == 1)
-            continue;             /* already SIG_DFL, or SIG_IGN (keep ignored) */
-        CNG_SYS(__NR_rt_sigaction, s, dfl, 0, 8, 0, 0);
+        if (cur[0] <= 1 && !cur[1] && !cur[2] && !cur[3])
+            continue;             /* a bare SIG_DFL or SIG_IGN already */
+        fresh[0] = cur[0] == 1;
+        cng_sig_set_keep(s, fresh);
     }
     /* stack_t: ss_sp(8), ss_flags(4)@8, ss_size(8)@16 => 24 bytes. SS_DISABLE=2. */
     unsigned long ss[3] = {0, 2, 0};
@@ -142,7 +144,7 @@ void cng_close_cloexec(void) {
      * stay: the program after the exec is the same session's, the numbers
      * the same in its filter, and its bindings still bound. */
     cng_stash_drop_all();
-    long dfd = sys_openat(CNG_AT_FDCWD, "/proc/self/fd",
+    long dfd = sys_openat(CNG_AT_FDCWD, cng_g_fd_dir,
                           CNG_O_RDONLY | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
     if (dfd < 0) {
         cloexec_scan();
@@ -184,13 +186,9 @@ void cng_close_cloexec(void) {
  * argument) to stay alive until the stack is built, since both end up in the
  * new argv.
  *
- * Measured, not read — at four this refused a chain the kernel executes. And it
- * is not one number across kernels: the same ladder of scripts ending in an ELF
- * runs six deep on the Android 13 device (5.15 GKI, seventh -ELOOP) and five
- * deep on a 6.17 dev host (sixth -ELOOP). We advertise 6.1.0 through uname and
- * exist to run on Android, so the device's answer is the one to match; a guest
- * never reaches the host kernel with these anyway, which is why the divergence
- * costs a level of nesting off-device and nothing else. */
+ * Five scripts and the program they end in, a sixth script ELOOP: exec_binprm's
+ * `depth > 5`, from 5.8. It is not one number across kernels, and a guest never
+ * reaches the host's with these; the kernel advertised is 6.1. */
 #define SHEB_MAX   CNG_SHEB_MAX
 #define SHEB_WORD  CNG_SHEB_WORD
 /* Pointer slots reserved ahead of the snapshot's argv for the shebang chain.
@@ -234,28 +232,44 @@ struct exec_args {
  * 32 *pages*, which is not 32 * 4096 everywhere: the Android devices this
  * exists for run 16 KiB pages, where the kernel's own MAX_ARG_STRLEN is 512 KiB
  * and a hard-coded 128 KiB refused, with an -E2BIG of our own invention,
- * strings a real execve there takes. exec_arg_max() below reads the page size
+ * strings a real execve there takes. exec_max_strlen() below reads the page size
  * for the same reason. */
 static unsigned long exec_max_strlen(void) { return 32 * cng_page_size; }
-#define EXEC_MAX_STRINGS 0x40000u
+#define EXEC_MAX_STRINGS (EXEC_BUDGET_MAX / 8)
 
-/* What a real execve accepts: a quarter of RLIMIT_STACK, floored at 32 pages
- * (fs/exec.c). Read the limit rather than inventing a number, so a command line
- * the kernel would take is not refused here — but clamp to what the stack we
- * actually hand the guest can hold, since ours is a fixed mapping rather than
- * one that grows to RLIMIT_STACK. Being the kernel's own formula, it also cannot
- * refuse anything that reached this process through a real execve: only a guest
- * assembling an oversized argv itself can hit it, which is the case the kernel
- * answers E2BIG for too. */
-static unsigned long exec_arg_max(void) {
-    unsigned long lim = CNG_GUEST_STACK_SIZE / 4;
+/* What a real execve accepts (bprm_stack_limits): a quarter of RLIMIT_STACK, at
+ * most three quarters of the kernel's 8 MiB reference stack and at least
+ * ARG_MAX, which is a constant and no number of pages. The pointer table comes
+ * out of that before the strings do -- a slot for argv[0] even where there is
+ * none -- and argv's strings, envp's and the name exec'd share what is left. All
+ * of it has to fit in the stack the program gets as well, which is that same
+ * RLIMIT_STACK: the kernel copies the strings into the stack as it grows it, and
+ * the growth stops there, so 100 KB of them is E2BIG at a 64 KB limit that the
+ * floor alone would admit. The room for strings into *room, or -E2BIG. */
+#define EXEC_BUDGET_MAX (6UL << 20)
+#define EXEC_BUDGET_MIN 131072UL
+#define EXEC_STACK_REST 1024UL /* the auxv and what it points at, beside them */
+_Static_assert(4 * EXEC_BUDGET_MAX <= CNG_GUEST_STACK_SIZE,
+               "a list within the budget fits the stack, vector and all");
+
+static long exec_arg_room(unsigned long argc, unsigned long envc,
+                          unsigned long *room) {
+    unsigned long lim = EXEC_BUDGET_MAX, stk = ~0UL;
     struct cng_rlimit rl;
     if (sys_prlimit64(0, CNG_RLIMIT_STACK, 0, &rl) == 0 &&
-        rl.cur != CNG_RLIM_INFINITY && rl.cur / 4 < lim)
-        lim = rl.cur / 4;
-    if (lim < 32 * cng_page_size)
-        lim = 32 * cng_page_size;
-    return lim;
+        rl.cur != CNG_RLIM_INFINITY) {
+        stk = rl.cur;
+        if (stk / 4 < lim)
+            lim = stk / 4;
+    }
+    if (lim < EXEC_BUDGET_MIN)
+        lim = EXEC_BUDGET_MIN;
+    unsigned long tab = ((argc ? argc : 1) + envc) * 8 + EXEC_STACK_REST;
+    if (lim <= tab - EXEC_STACK_REST || stk <= tab)
+        return -E2BIG;
+    lim -= tab - EXEC_STACK_REST;
+    *room = lim < stk - tab ? lim : stk - tab;
+    return 0;
 }
 
 /* Copy one NULL-terminated string vector in: pointers into dst_vec, strings out
@@ -310,62 +324,75 @@ static void exec_args_free(struct exec_args *a) {
     a->mem = 0;
 }
 
-/* Measure one vector, validating as it goes. argv/envp are guest memory the
- * kernel never gets to check for us — walking them with a bare strlen is how a
- * wild pointer became a fatal SIGSEGV inside the handler instead of the -EFAULT
- * execve(2) promises.
+/* Measure one vector's strings, validating as it goes. argv/envp are guest
+ * memory the kernel never gets to check for us — walking them with a bare strlen
+ * is how a wild pointer became a fatal SIGSEGV inside the handler instead of the
+ * -EFAULT execve(2) promises.
  *
  * The slots are taken a window at a time rather than read where they lie: a
  * validated vector is not a frozen one, and another thread of the exec'ing
  * process can put a wild pointer into a slot the count pass already blessed.
  * The strings themselves are measured out of a copy too (cng_user_strlen), and
  * neither measurement is trusted afterwards — copy_vec re-takes both. What this
- * pass is for is the arena size and the -E2BIG the kernel would give.
- * Returns the total bytes of its strings, or -errno. */
+ * pass is for is the arena size and the refusal the kernel would give, which is
+ * that of the first string it comes to that is unreadable, longer than
+ * MAX_ARG_STRLEN or past the room left (*room): last to first, as copy_strings
+ * goes. Returns the total bytes of its strings, or -errno. */
 #define VEC_WIN 64
-static long vec_bytes(char **v, int *count) {
-    long n = cng_user_veclen(v, EXEC_MAX_STRINGS);
-    if (n < 0)
-        return n;
+static long vec_bytes(char **v, long n, unsigned long *room) {
     unsigned long bytes = 0;
     char *win[VEC_WIN];
-    for (long i = 0; i < n;) {
-        long k = n - i < VEC_WIN ? n - i : VEC_WIN;
-        if (cng_user_copyin(win, v + i, (unsigned long)k * sizeof *win) < 0)
+    while (n > 0) {
+        long k = n < VEC_WIN ? n : VEC_WIN;
+        n -= k;
+        if (cng_user_copyin(win, v + n, (unsigned long)k * sizeof *win) < 0)
             return -EFAULT;
-        for (long j = 0; j < k; j++) {
-            long len = cng_user_strlen(win[j], exec_max_strlen());
+        while (k-- > 0) {
+            long len = cng_user_strlen(win[k], exec_max_strlen());
             if (len < 0)
                 return len;
+            if ((unsigned long)len + 1 > *room)
+                return -E2BIG;
+            *room -= (unsigned long)len + 1;
             bytes += (unsigned long)len + 1;
         }
-        i += k;
     }
-    *count = (int)n;
     return (long)bytes;
 }
 
+/* The snapshot, refused in do_execveat_common's order: both vectors counted
+ * (EFAULT for one that runs into nothing), the pointer table against the
+ * budget, and then the strings -- the name, envp's and argv's last. */
 static long exec_args_take(struct exec_args *a, const char *path, char **argv,
                            char **envp) {
-    int argc = 0, envc = 0;
+    unsigned long room;
     long pn = cng_user_strlen(path, exec_max_strlen());
     if (pn < 0)
         return pn;
-    long ab = vec_bytes(argv, &argc);
-    if (ab < 0)
-        return ab;
-    long eb = vec_bytes(envp, &envc);
+    long argc = cng_user_veclen(argv, EXEC_MAX_STRINGS);
+    if (argc < 0)
+        return argc;
+    long envc = cng_user_veclen(envp, EXEC_MAX_STRINGS);
+    if (envc < 0)
+        return envc;
+    long rr = exec_arg_room((unsigned long)argc, (unsigned long)envc, &room);
+    if (rr < 0)
+        return rr;
+    if ((unsigned long)pn + 1 > room)
+        return -E2BIG;
+    room -= (unsigned long)pn + 1;
+    long eb = vec_bytes(envp, envc, &room);
     if (eb < 0)
         return eb;
+    long ab = vec_bytes(argv, argc, &room);
+    if (ab < 0)
+        return ab;
     unsigned long bytes = (unsigned long)pn + 1 + (unsigned long)ab +
                           (unsigned long)eb;
     /* Two NULL-terminated pointer arrays, 8-aligned, ahead of the strings —
      * plus the slots a shebang chain prepends into (see SHEB_RESERVE). */
     unsigned long vecs = ((unsigned long)SHEB_RESERVE + (unsigned long)argc + 1 +
                           (unsigned long)envc + 1) * 8;
-    unsigned long max = exec_arg_max();
-    if (bytes > max || vecs > max - bytes)
-        return -E2BIG;
 
     a->len = cng_page_up(vecs + bytes);
     a->mem = cng_own_map(sys_mmap(0, a->len, CNG_PROT_READ | CNG_PROT_WRITE,
@@ -380,10 +407,10 @@ static long exec_args_take(struct exec_args *a, const char *path, char **argv,
     char *end = (char *)a->mem + a->len;
     a->argv = (char **)a->mem + SHEB_RESERVE;
     char **envslot = 0, **after = 0;
-    long rc = copy_vec(argv, a->argv, argc + 1, &pool, end, &envslot);
+    long rc = copy_vec(argv, a->argv, (int)argc + 1, &pool, end, &envslot);
     a->envp = envslot;
     if (rc == 0)
-        rc = copy_vec(envp, a->envp, envc + 1, &pool, end, &after);
+        rc = copy_vec(envp, a->envp, (int)envc + 1, &pool, end, &after);
     /* The path last, into what the two vectors left. It is re-measured as it is
      * taken, like every other string here: `pn` sized the arena, it does not
      * decide what gets copied out of memory the guest may since have changed. */
@@ -452,6 +479,7 @@ static long exec_args_take(struct exec_args *a, const char *path, char **argv,
 #define CNG_DT_DIE      1
 #define CNG_DT_EXEC     2
 
+#define EXEC_PEND_MAX 64
 struct exec_job {
     char host[CNG_PATH_MAX]; /* the image's resolved host path */
     char sheb_interp[SHEB_MAX][SHEB_WORD], sheb_arg[SHEB_MAX][SHEB_WORD];
@@ -468,8 +496,13 @@ struct exec_job {
     struct exec_args args;  /* the snapshot: owned by whoever commits */
     unsigned long sigmask;  /* the requester's guest mask, for the leader */
     long requester;         /* its tid */
+    int nnp;                /* its no_new_privs */
+    struct cng_exec_ids ids; /* the set-id bits of the image, as it judged */
+    unsigned long pers;     /* the personality the new program begins with */
     s32 pt_nr;              /* its call, and whether that call's exit stop */
     int pt_owed;            /* is owed (cng_pt_exec_call), for the leader's */
+    int npend;              /* what the requester has pending of its own */
+    struct cng_ksiginfo pend[EXEC_PEND_MAX];
     int pending;            /* a handoff the leader has not taken yet */
 };
 
@@ -640,6 +673,34 @@ static long status_num(const char *v) {
     return n;
 }
 
+/* A mask of a status file, sixteen hex digits. */
+static unsigned long status_mask(const char *v) {
+    unsigned long m = 0;
+    while (*v == ' ' || *v == '\t')
+        v++;
+    for (; *v; v++) {
+        int d = *v >= '0' && *v <= '9'   ? *v - '0'
+                : *v >= 'a' && *v <= 'f' ? *v - 'a' + 10
+                                         : -1;
+        if (d < 0)
+            break;
+        m = m << 4 | (unsigned long)d;
+    }
+    return m;
+}
+
+/* What the calling thread has pending of its own, not on the process: less our
+ * own two signals, whose senders wait on the thread that has them. */
+unsigned long cng_sig_own_pending(void) {
+    static const char *const keys[] = {"SigPnd:"};
+    char path[64], v[1][STATUS_LINE];
+    cng_snprintf(path, sizeof path, "/proc/self/task/%ld/status", sys_gettid());
+    if (!status_scan(path, keys, 1, v))
+        return 0;
+    return status_mask(v[0]) & ~(1UL << (CNG_SIGSYS - 1)) &
+           ~(1UL << (cng_g_kicksig - 1));
+}
+
 /* A task of this process, as its status file has it: TASK_LIVE for one that
  * can be sent a SIGSYS, TASK_NONE for one that is not there (any more),
  * TASK_ZOMBIE for one that is a zombie (for good: a leader whose main()
@@ -665,20 +726,7 @@ static int task_state(long tid) {
     if (*st == 'Z')
         return TASK_ZOMBIE;
     if (got & 2) {
-        const char *sb = v[1];
-        while (*sb == ' ' || *sb == '\t')
-            sb++;
-        unsigned long m = 0;
-        for (; *sb; sb++) {
-            int d = (*sb >= '0' && *sb <= '9')   ? *sb - '0'
-                    : (*sb >= 'a' && *sb <= 'f') ? *sb - 'a' + 10
-                    : (*sb >= 'A' && *sb <= 'F') ? *sb - 'A' + 10
-                                                 : -1;
-            if (d < 0)
-                break;
-            m = (m << 4) | (unsigned)d;
-        }
-        if (m & (1UL << (CNG_SIGSYS - 1)))
+        if (status_mask(v[1]) & (1UL << (CNG_SIGSYS - 1)))
             return TASK_BLOCKED;
     }
     return TASK_LIVE;
@@ -1202,7 +1250,8 @@ static void cng_rseq_exec_reset(void) {
  * gate and its state are pages of the same address space, so the previous
  * program's mappings were simply left behind and an exec chain accumulated all
  * of them. Measured, a static guest exec'ing itself eight times: 66.8 MB of
- * address space per generation — 64 MiB of it the stack, the rest the image.
+ * address space per generation — 64 MiB of it the stack, then a fixed mapping,
+ * the rest the image.
  *
  * What can be given back is exactly what the loader mapped for the program
  * being replaced: its image, its interpreter's, and the stack built for it.
@@ -1408,6 +1457,11 @@ static int sweep_kernel_vma(const char *p) {
     return 0;
 }
 
+int cng_guest_mapping(unsigned long lo, unsigned long hi, const char *path) {
+    return !cng_thread_host_mark(lo, hi) && !sweep_kernel_vma(path) &&
+           !cng_hits_monitor(lo, hi - lo);
+}
+
 static int sweep_seen(unsigned long lo, unsigned long hi, const char *path,
                       void *ctx) {
     struct sweep_ctx *s = ctx;
@@ -1524,6 +1578,56 @@ void cng_exec_generation(const struct cng_loaded *prog,
     memcpy(g_gen_live, neu, sizeof g_gen_live);
 }
 
+/* The robust list the calling thread registered, walked as the kernel walks it
+ * for a thread that execs (exec_mm_release, exit_robust_list): each futex word
+ * that still names the thread gets FUTEX_OWNER_DIED, and a waiter is woken. The
+ * thread does not exit here, so nobody else will. At most ROBUST_LIMIT
+ * entries, the next link read before the current entry is handled, the pending
+ * one done last and only with waiters or PI, and a fault ends the walk. A PI
+ * futex's waiters are the kernel's to hand it to, and it does so only as the
+ * thread dies: the word alone is marked. */
+#define ROBUST_LIMIT 2048
+#define FUTEX_WAITERS_    0x80000000u
+#define FUTEX_OWNER_DIED_ 0x40000000u
+#define FUTEX_TID_MASK_   0x3fffffffu
+static int robust_death(unsigned long uaddr, u32 tid, int pi, int pending) {
+    u32 v;
+    if ((uaddr & 3) || cng_user_copyin(&v, (void *)uaddr, sizeof v) < 0)
+        return -1;
+    if ((pending && !pi && !(v & FUTEX_WAITERS_)) || (v & FUTEX_TID_MASK_) != tid)
+        return 0;
+    /* A copy and not an exchange, which could fault: a waiter that marks itself
+     * between the two is woken all the same, or finds another word than the one
+     * it means to sleep on. */
+    v = (v & FUTEX_WAITERS_) | FUTEX_OWNER_DIED_;
+    if (cng_user_copyout((void *)uaddr, &v, sizeof v) < 0)
+        return -1;
+    if (!pi)
+        CNG_SYS(__NR_futex, uaddr, 1 /*FUTEX_WAKE*/, 1, 0, 0, 0);
+    return 0;
+}
+static void cng_robust_release(void) {
+    unsigned long head = 0, len = 0, h[3], next;
+    if (cng_blocked[__NR_get_robust_list] || cng_blocked[__NR_set_robust_list] ||
+        CNG_SYS(__NR_get_robust_list, 0, &head, &len, 0, 0, 0) < 0 || !head ||
+        cng_user_copyin(h, (void *)head, sizeof h) < 0)
+        return;
+    u32 tid = (u32)sys_gettid();
+    unsigned long entry = h[0] & ~1UL, off = h[1], pend = h[2] & ~1UL;
+    int pi = (int)(h[0] & 1);
+    for (int left = ROBUST_LIMIT; entry != head && left; left--) {
+        long bad = cng_user_copyin(&next, (void *)entry, sizeof next);
+        if (entry != pend && robust_death(entry + off, tid, pi, 0) < 0)
+            return;
+        if (bad < 0)
+            return;
+        pi = (int)(next & 1);
+        entry = next & ~1UL;
+    }
+    if (pend)
+        robust_death(pend + off, tid, (int)(h[2] & 1), 1);
+}
+
 /* State a real execve drops with the address space, and ours does not.
  *
  * We keep the address space — that is the whole point of the in-process model —
@@ -1535,7 +1639,9 @@ void cng_exec_generation(const struct cng_loaded *prog,
  *    when the thread exits. Left pointing at the old libc's TCB, that write
  *    lands in whatever the new program put there.
  *  - the robust futex list is walked by the kernel on exit, following pointers
- *    the old program owned.
+ *    the old program owned. (cng_robust_release has done what an exec does with
+ *    it.)
+ *  - the tagged-address ABI is the old program's choice, off in a new one.
  *
  * (The heap was the fourth, wound back here. It is a region of the guest's
  * own now (brk.c), memory of the outgoing program the exec sweep gives back,
@@ -1544,6 +1650,7 @@ void cng_exec_generation(const struct cng_loaded *prog,
  * All best-effort: a kernel without POSIX timers has no such file. */
 static void cng_exec_reset(void) {
     cng_timers_exec_reset();
+    sys_prctl(CNG_PR_SET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
     cng_thread_tid_address(0);
     /* Android blocks set_robust_list (measured: SIGSYS from the zygote filter on
      * Android 13), and a syscall we know is refused is not one to issue — the
@@ -1684,41 +1791,61 @@ static int l2s_exe_name(int dirfd, const char *path, char *out, size_t sz) {
     return 0;
 }
 
+/* load_script's two scanners, both over the closed range [p, last]: the first
+ * byte that is no blank, and the first that ends a name (a blank or a NUL). 0
+ * when there is none. */
+static int sheb_blank(char c) { return c == ' ' || c == '\t'; }
+static char *sheb_word(char *p, char *last) {
+    for (; p <= last; p++)
+        if (!sheb_blank(*p))
+            return p;
+    return 0;
+}
+static char *sheb_end(char *p, char *last) {
+    for (; p <= last; p++)
+        if (sheb_blank(*p) || !*p)
+            return p;
+    return 0;
+}
+
+/* fs/binfmt_script.c's own reading of the 256-byte buffer, which a shorter file
+ * leaves padded with zeroes. A newline in it ends the line; without one the
+ * line runs to the buffer's end, and is refused only where that could have cut
+ * the interpreter's name: a file that is exactly "#!interp" runs, a long
+ * argument is cut and nothing said. The line's trailing blanks go, the argument
+ * is all that follows the name's blanks, blanks of its own included, and a CR
+ * is a character like any other. A name can come out empty ("#!" and nothing
+ * else): it is opened, as the kernel opens it, and is no file to run. */
 int cng_shebang(char *hdr, long n, char *interp, char *arg, int *hasarg) {
     if (!(n >= 2 && hdr[0] == '#' && hdr[1] == '!'))
         return 0; /* an ELF (or something the loader will reject) */
-    hdr[n < 256 ? n : 256] = '\0';
-    char *p = hdr + 2;
-    while (*p == ' ' || *p == '\t')
-        p++;
-    char *i0 = p;
-    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
-        p++;
-    size_t ilen = (size_t)(p - i0);
-    while (*p == ' ' || *p == '\t')
-        p++;
-    char *a0 = p;
-    while (*p && *p != '\n' && *p != '\r')
-        p++;
-    size_t alen = (size_t)(p - a0);
-    /* The argument runs to the end of the line, embedded blanks and all
-     * ("#!/usr/bin/env python3 -u" is one argument) — but not the line's
-     * *trailing* blanks, which fs/binfmt_script.c walks back over before it
-     * parses anything. Keeping them handed the interpreter "-e   " where
-     * the kernel hands it "-e", and a shell rejects that as an illegal
-     * option: a shebang line with a stray space at the end, which editors
-     * leave behind routinely, ran everywhere but here. */
-    while (alen > 0 && (a0[alen - 1] == ' ' || a0[alen - 1] == '\t'))
-        alen--;
-    if (ilen == 0 || ilen >= CNG_SHEB_WORD)
-        return -ENOEXEC;
-    memcpy(interp, i0, ilen);
-    interp[ilen] = '\0';
-    *hasarg = alen > 0 && alen < CNG_SHEB_WORD;
-    if (*hasarg) {
-        memcpy(arg, a0, alen);
-        arg[alen] = '\0';
+    if (n < 256)
+        memset(hdr + n, 0, (size_t)(256 - n));
+    char *last = hdr + 255, *end = 0;
+    for (char *p = hdr; p <= last && !end; p++)
+        if (*p == '\n')
+            end = p;
+    if (!end) {
+        char *w = sheb_word(hdr + 2, last);
+        if (!w || !sheb_end(w, last))
+            return -ENOEXEC;
+        end = last;
     }
+    while (sheb_blank(end[-1]))
+        end--;
+    char *name = sheb_word(hdr + 2, end);
+    if (!name || name == end)
+        return -ENOEXEC;
+    char *sep = sheb_end(name, end), *a = 0;
+    if (sep && *sep)
+        a = sheb_word(sep, end);
+    *end = '\0';
+    *hasarg = a != 0;
+    if (a) {
+        *sep = '\0';
+        cng_strlcpy(arg, a, CNG_SHEB_WORD);
+    }
+    cng_strlcpy(interp, name, CNG_SHEB_WORD);
     return 1;
 }
 
@@ -1786,7 +1913,8 @@ static long execve_plan(struct exec_job *j, int dirfd, const char *path,
              * interpreter with open_exec and hands back whatever that says.
              * Not against the execveat dirfd: fs/binfmt_script.c opens the
              * interpreter by name, and a #! line is absolute or cwd-relative. */
-            int rr = cng_resolve(cur, 1, host, sizeof j->host);
+            int rr = cur[0] ? cng_resolve(cur, 1, host, sizeof j->host)
+                            : -EACCES; /* the cwd: a directory */
             if (rr) {
                 if (cng_g_debug)
                     cng_dprintf(2, "[cng] execve interp %s -> unresolved\n",
@@ -1835,7 +1963,7 @@ static long execve_plan(struct exec_job *j, int dirfd, const char *path,
                             *(unsigned *)(st + 24), *(unsigned *)(st + 28));
         }
 
-        char hdr[257];
+        char hdr[256];
         long fd = gfd;
         if (gfd < 0) {
             /* Pinned (cng/pin.h): the name the walk reached, and not what a
@@ -2009,6 +2137,17 @@ static long execve_commit(struct exec_job *j, unsigned long *out_sp,
      * this line can fail non-fatally, so there is no registration to give
      * back. */
     cng_rseq_exec_reset();
+    /* ...and with it the robust futexes this thread still holds, handed on
+     * while the program's memory is there. */
+    cng_robust_release();
+    /* A vfork child's parent has slept until here, and what the child wrote in
+     * the space the two share is its parent's too (vfork.c). */
+    cng_vfork_flush(1);
+    /* ...and the personality before the images are mapped: under the old
+     * one's READ_IMPLIES_EXEC each readable page of them would be code. */
+    CNG_SYS(__NR_personality, j->pers, 0, 0, 0, 0, 0);
+    cng_nnp_adopt(j->nnp);
+    cng_thread_alone();
     int rc = cng_elf_map(pplan, 0, prog);
     cng_elf_plan_release(pplan);
     if (rc != CNG_LOAD_OK)
@@ -2069,14 +2208,16 @@ static long execve_commit(struct exec_job *j, unsigned long *out_sp,
      * that can fail past the commit, and it is fatal rather than -E2BIG.
      *
      * It should not be reachable: exec_args_take already refused anything above
-     * exec_arg_max(), which is clamped to a quarter of CNG_GUEST_STACK_SIZE,
-     * and the stack needs at most twice the vector plus once the strings — half
-     * the region, with the shebang chain's own additions (bounded by
-     * SHEB_RESERVE entries of SHEB_WORD) far inside the margin. Raise that clamp
-     * and the arithmetic stops holding, which is what this line is here to say. */
+     * EXEC_BUDGET_MAX, less than a quarter of CNG_GUEST_STACK_SIZE, and the
+     * stack holds each string and each slot once, with the shebang chain's own
+     * additions (bounded by SHEB_RESERVE entries of SHEB_WORD) far inside the
+     * margin. */
+    /* ...and after the ids: AT_SECURE, by which a libc sanitizes LD_PRELOAD
+     * and the like, is the difference a set-id exec makes. */
+    cng_cred_exec(&j->ids);
     unsigned long sp = cng_build_stack(argc, eff_argv, envp, cng_host_auxv,
                                        prog, have_interp ? interp : 0,
-                                       argc > 0 ? eff_argv[0] : path);
+                                       path);
     if (!sp)
         exec_fatal(path, "building the initial stack", -E2BIG);
     unsigned long entry = have_interp ? interp->entry : prog->entry;
@@ -2139,11 +2280,6 @@ static long execve_commit(struct exec_job *j, unsigned long *out_sp,
     /* The new program's break, where the kernel's load would have put it. */
     cng_brk_place(prog);
 
-    /* setuid/setgid-on-exec against the fake credential set (--setuid-root /
-     * --setgid-root): `host` is the ELF the kernel would honor the set-id bit on
-     * (the interpreter for a #! script, matching the kernel's script exception). */
-    cng_cred_exec(host);
-
     /* Track the running program for /proc/self/exe fixups. A real kernel updates
      * /proc/self/exe on every execve (symlinks resolved); tools derive their
      * install root from it — notably `go`, which computes GOROOT from
@@ -2158,6 +2294,7 @@ static long execve_commit(struct exec_job *j, unsigned long *out_sp,
      * auxv and comm, and this is where those change for us too. */
     if (!cng_g_no_proc)
         cng_procfs_publish_stack(sp);
+    cng_set_comm(path);
 
     /* ...and the address space itself: the images and stack just mapped are the
      * generation now running, and the one they replace is retired. After the
@@ -2193,12 +2330,63 @@ static const char *dbg_str(const char *s, char *buf, unsigned long sz) {
 /* Shared emulation core: the checks that need nothing but the arguments as they
  * arrive, then the snapshot (see exec_args_take), and from there on every check
  * reads the snapshot rather than the guest's own memory. */
+/* The personality an exec leaves, from the thread that asked for it: its own
+ * -- the leader, which carries the exec, may have another -- less
+ * READ_IMPLIES_EXEC, which AArch64's SET_PERSONALITY clears for every 64-bit
+ * image, and less what a set-id exec takes away (begin_new_exec's per_clear,
+ * whether or not the ids change). The kernel's exec does it; ours never
+ * reaches the kernel. */
+static unsigned long exec_personality(const struct cng_exec_ids *ids) {
+    long p = CNG_SYS(__NR_personality, 0xffffffffUL, 0, 0, 0, 0, 0);
+    if (p < 0)
+        return 0xffffffffUL; /* a query, for the commit's call too */
+    unsigned long np = (unsigned long)p & ~CNG_READ_IMPLIES_EXEC;
+    if (ids->setuid || ids->setgid)
+        np &= ~CNG_PER_CLEAR_ON_SETID;
+    return np;
+}
+
 /* execve_core's answer when the caller is the group leader and a sibling has
  * handed it an exec: the caller carries that one instead of its own. */
 #define CNG_EXEC_TAKEOVER 1
 
 static void exec_claim_release(void) {
     __atomic_store_n(&g_exec_claim, 0, __ATOMIC_RELEASE);
+}
+
+/* What is wrong with the file an execve names, for one whose arguments were
+ * refused: the kernel opens the image before it reads them, so a name that leads
+ * nowhere, or to nothing that can be run, is the answer whatever they are. 0
+ * when nothing is (or the name went away meanwhile). Asked only then: the plan
+ * finds the same for a call whose arguments are good. */
+static __attribute__((noinline)) long exec_image_refused(int dirfd,
+                                                         const char *path,
+                                                         int flags) {
+    char name[CNG_PATH_MAX], host[CNG_PATH_MAX], st[144];
+    int nofollow = (flags & CNG_AT_SYMLINK_NOFOLLOW) != 0;
+    if (cng_user_strcopyin(name, path, sizeof name) < 0)
+        return 0;
+    if (cng_g_l2s && cng_l2s_deny(dirfd, name))
+        return -ENOENT;
+    int rr = cng_resolve_at(dirfd, name, !nofollow, host, sizeof host);
+    if (rr)
+        return rr;
+    if (nofollow && cng_pin_fstatat(host, st, CNG_AT_SYMLINK_NOFOLLOW) == 0 &&
+        (*(unsigned *)(st + 16) & 0170000) == 0120000)
+        return cng_g_l2s && l2s_resolve(host, name, sizeof name, 0) == 1
+                   ? 0
+                   : -ELOOP;
+    int own = cng_proc_self_fd(host);
+    long fd = own >= 0 ? own
+                       : cng_pin_open(host, CNG_O_PATH | CNG_O_CLOEXEC, 0);
+    if (fd < 0)
+        return fd;
+    long r = CNG_SYS(__NR_fstat, fd, st, 0, 0, 0, 0);
+    if (own < 0)
+        sys_close((int)fd);
+    unsigned mode = *(unsigned *)(st + 16);
+    return r == 0 && ((mode & 0170000) != 0100000 || !(mode & 0111)) ? -EACCES
+                                                                    : 0;
 }
 
 static long execve_core(int dirfd, const char *path, char **argv, char **envp,
@@ -2257,7 +2445,7 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
             if (CNG_SYS(__NR_fstat, dirfd, (long)lst, 0, 0, 0, 0) == 0 &&
                 (*(unsigned *)(lst + 16) & 0170000) == 0120000)
                 return -ELOOP;
-            cng_snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", dirfd);
+            cng_snprintf(fdpath, sizeof fdpath, "%s/%d", cng_g_fd_dir, dirfd);
             path = fdpath;
             dirfd = CNG_AT_FDCWD;
         }
@@ -2267,6 +2455,9 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
     struct exec_args a;
     long rc = exec_args_take(&a, path, argv, envp);
     if (rc < 0) {
+        long ir = exec_image_refused(dirfd, path, flags);
+        if (ir < 0)
+            rc = ir;
         if (cng_g_debug) {
             /* `path` measured clean a moment ago, which is not the same as
              * still being there: the snapshot failing is itself a sign the
@@ -2339,6 +2530,10 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
     g_job.args = a;
     g_job.sigmask = guest_mask;
     g_job.requester = me;
+    g_job.npend = 0;
+    g_job.nnp = cng_nnp_get();
+    cng_cred_judge(g_job.host, &g_job.ids);
+    g_job.pers = exec_personality(&g_job.ids);
     cng_pt_exec_call(&g_job.pt_nr, &g_job.pt_owed);
 
     /* A non-leader thread hands the exec to the leader and leaves (see the
@@ -2348,6 +2543,7 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
         if (cng_g_debug)
             cng_dprintf(2, "[cng] exec: handing off to the leader (tid %ld)\n",
                         pid);
+        g_job.npend = cng_sig_own_take(g_job.pend, EXEC_PEND_MAX);
         __atomic_store_n(&g_job.pending, 1, __ATOMIC_RELEASE);
         dethread_send(pid, CNG_DT_EXEC);
         /* Gone once the leader has it. A leader that dies first — main()
@@ -2413,6 +2609,15 @@ static long exec_takeover(unsigned long *out_sp, unsigned long *out_entry,
         cng_dprintf(2, "[cng] exec: the leader takes over from tid %ld\n",
                     g_job.requester);
     cng_dethread();
+    /* The thread that goes on is the requester, under the leader's id: what it
+     * had pending of its own is this thread's now, and what this thread had
+     * goes with the leader the kernel would have killed. */
+    if (me != g_job.requester) {
+        struct cng_ksiginfo gone;
+        while (cng_sig_own_take(&gone, 1) > 0)
+            ;
+    }
+    cng_sig_own_give(g_job.pend, g_job.npend);
     long rc = execve_commit(&g_job, out_sp, out_entry);
     exec_args_free(&g_job.args);
     *mask_out = g_job.sigmask & ~(1UL << (CNG_SIGSYS - 1));
@@ -2427,6 +2632,8 @@ static long exec_takeover(unsigned long *out_sp, unsigned long *out_entry,
  *    Nothing of the guest's is installed yet, and the libc's (Bionic's linker
  *    installs debuggerd's crash handlers) are not the guest's to inherit.
  *  - No alternate signal stack: Bionic gives every thread one.
+ *  - The tagged-address ABI off: Bionic's allocator turns it on. Nothing of
+ *    ours hands the kernel a pointer into its heap from here on.
  *  - No rseq area: glibc registers one for the main thread, and a thread has
  *    one registration at a time, so the guest's own libc could not register
  *    its own -- glibc then runs without, and sched_getcpu goes back to the
@@ -2439,6 +2646,7 @@ extern const unsigned int __rseq_size __attribute__((weak));
 
 void cng_entry_reset(void) {
     cng_thread_warmup();
+    sys_prctl(CNG_PR_SET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
     reset_dispositions(0);
     cng_rseq_drop_host();
 }

@@ -121,6 +121,7 @@ extern int cng_g_setgid_root;
 #define CNG_S_IFDIR 0040000u
 #define CNG_S_ISUID 0004000u
 #define CNG_S_ISGID 0002000u
+#define CNG_S_IXGRP 0000010u
 
 /* Seed the live credential set from cng_g_fake_uid/gid (r=e=s=fs, no groups).
  * Call once cng_g_fake_uid/gid (and cng_g_host_uid/gid) are set. */
@@ -132,12 +133,19 @@ void cng_cred_seed(void);
  * rather than 0:0, then seed the live set. Called once by cng_run. */
 void cng_cred_setup(unsigned host_uid, unsigned host_gid);
 
-/* Apply setuid/setgid-on-exec to the fake credential set: if `host` (the ELF
- * being exec'd) is a setuid/setgid regular file, its effective/saved/fs id
- * becomes the file's visible owner/group — root under --setuid-root/--setgid-root
- * (see cng_exec_vis_*). No-op unless a fake identity is active and at least one
- * of the flags is set. Applied by the emulated execve and the initial run. */
-void cng_cred_exec(const char *host);
+/* setuid/setgid-on-exec against the fake credential set, in two steps: what the
+ * mode of `host` (the ELF being exec'd) asks for, judged by the thread that
+ * asks for the exec, whose no_new_privs decides whether the bits count at all;
+ * and the commit, on the thread that carries the exec. A set-id regular file
+ * gives the effective, saved and fs id its visible owner/group — root's under
+ * --setuid-root/--setgid-root (see cng_exec_vis_*). The first is asked with no
+ * fake identity too: the bits also decide the new program's personality. */
+struct cng_exec_ids {
+    int setuid, setgid;  /* the bits count */
+    unsigned euid, egid; /* ...and what they give */
+};
+void cng_cred_judge(const char *host, struct cng_exec_ids *x);
+void cng_cred_exec(const struct cng_exec_ids *x);
 
 /* ---- de_thread (execve.c) ---- */
 /* Is `si` one of our thread-directed requests (a SIGSYS with SI_DETHREAD and
@@ -154,6 +162,9 @@ __attribute__((noreturn)) void cng_dethread_die(void);
  * rt_sigtimedwait, ppoll, pselect6, epoll_pwait[2])? Trapped when they carry
  * a mask, so SIGSYS can be taken out of it. */
 int cng_is_masked_wait(long nr);
+/* The errno a wait answers whose signal set is refused with `err`: the
+ * timeout's own where the kernel reads that one first. */
+long cng_wait_refusal(long nr, const long *a, long err);
 /* In a fork child: nothing another thread of the parent had in flight. */
 void cng_exec_fork_child(void);
 /* Is an exec a sibling planned waiting for the leader to carry it? */
@@ -188,7 +199,9 @@ static inline unsigned cng_remap_gid(unsigned g) {
 /* Visible owner/group of a file with mode `mode`: a setuid/setgid *regular* file
  * is shown as owned by root (0) when the matching --setuid-root/--setgid-root is
  * set — so setuid-root binaries like `su` appear (and, on exec, act) as root;
- * otherwise the plain host->fake remap applies. */
+ * otherwise the plain host->fake remap applies. Set-gid takes group execute as
+ * well: without it the bit is the old mandatory-locking mark, and no exec
+ * honours it (bprm_fill_uid). */
 static inline unsigned cng_exec_vis_uid(unsigned u, unsigned mode) {
     if (cng_g_setuid_root && (mode & CNG_S_ISUID) &&
         (mode & CNG_S_IFMT) == CNG_S_IFREG)
@@ -196,7 +209,7 @@ static inline unsigned cng_exec_vis_uid(unsigned u, unsigned mode) {
     return cng_remap_uid(u);
 }
 static inline unsigned cng_exec_vis_gid(unsigned g, unsigned mode) {
-    if (cng_g_setgid_root && (mode & CNG_S_ISGID) &&
+    if (cng_g_setgid_root && (mode & CNG_S_ISGID) && (mode & CNG_S_IXGRP) &&
         (mode & CNG_S_IFMT) == CNG_S_IFREG)
         return 0;
     return cng_remap_gid(g);
@@ -264,8 +277,24 @@ void cng_rseq_drop_host(void);
  * set_tid_address, whose address may be ours to keep (thread.c). */
 struct cng_ucontext;
 struct cng_uregs;
+
+/* vfork (vfork.c): the parent makes a box before the fork (`vm`: the clone has
+ * CLONE_VM, `sp` the guest's), and waits on it after until the child, `pid`,
+ * has execed or exited, storing what the child wrote; 0 for no box is no wait.
+ * The child of any fork says what it owes (0: nothing), and one with a box
+ * hands its writes over: for good with `done`, at its exec or its exit. */
+struct cng_vfbox;
+struct cng_vfbox *cng_vfork_begin(int vm, unsigned long sp);
+void cng_vfork_child(struct cng_vfbox *b);
+void cng_vfork_wait(struct cng_vfbox *b, int pid);
+void cng_vfork_drop(struct cng_vfbox *b);
+void cng_vfork_flush(int done);
+
 long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
                       unsigned long mask, unsigned long gtp, int *pt_event);
+int cng_thread_exits_last(void);
+int cng_thread_count(void); /* the guest's threads */
+void cng_thread_alone(void);
 int cng_thread_unwinds(void);
 void cng_thread_exit(void) __attribute__((noreturn));
 void cng_thread_fork_child(void);
@@ -457,17 +486,16 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
                     struct cng_res_limit *lim);
 
 /* Shebang nesting and the room of a #! word, as the emulated execve keeps
- * them (execve.c, which says how the bound was measured). */
-#define CNG_SHEB_MAX  6
+ * them (execve.c, which says where the bound is from). */
+#define CNG_SHEB_MAX  5
 #define CNG_SHEB_WORD 256
 
 /* A #! line as fs/binfmt_script.c parses one, from the header `hdr` of a file
- * (`n` bytes read, at most 256, with room for a NUL at hdr[n]): 0 when it is no
- * script; 1 with the interpreter and the optional argument copied into
- * `interp` and `arg` (CNG_SHEB_WORD each), *hasarg saying whether there is
- * one; -ENOEXEC for a line that names no interpreter, or one too long. The
- * emulated execve follows a chain with it, and the tier's entry the first
- * program's (run.c). */
+ * (`n` bytes read, in a buffer of 256): 0 when it is no script; 1 with the
+ * interpreter and the optional argument copied into `interp` and `arg`
+ * (CNG_SHEB_WORD each), *hasarg saying whether there is one; -ENOEXEC for a
+ * line that names no interpreter, or one the buffer cuts. The emulated execve
+ * follows a chain with it, and the tier's entry the first program's (run.c). */
 int cng_shebang(char *hdr, long n, char *interp, char *arg, int *hasarg);
 
 /* Resolve (dirfd, path) to a HOST path: absolute names and AT_FDCWD through the
@@ -490,6 +518,16 @@ long cng_ro_bind(const char *host);
 /* The fd behind a host path that names one of this process's own descriptors
  * ("/proc/self/fd/<n>" and its thread-self / own-pid spellings), else -1. */
 int cng_proc_self_fd(const char *host);
+
+/* Where a descriptor of the calling thread's is named by path: "/proc/self/fd".
+ * That is the table of the process's main thread, which every other thread
+ * shares unless it was made without CLONE_FILES or has unshared it: once there
+ * is such a thread (cng_fd_table_split), "/proc/thread-self/fd", its own, for
+ * them all. A link read in the wrong table would name another file, and the
+ * resolver takes that name's word for what it has opened. A kernel before 3.17
+ * has no thread-self, and keeps the first. */
+extern const char *volatile cng_g_fd_dir;
+void cng_fd_table_split(void);
 
 /* Which route a scoped openat2 (RESOLVE_BENEATH / RESOLVE_IN_ROOT) has to take
  * for `dirfd`: 1 when the guest's own namespace has something to say under that
@@ -591,6 +629,10 @@ long cng_user_copyout(void *dst, const void *src, unsigned long n);
  * child inherits, which the child then installs with cng_nnp_fork_child. */
 int cng_nnp_get(void);
 void cng_nnp_fork_child(int val);
+/* The calling task's bit is `val`: a new thread's, which is its creator's
+ * (thread.c), and the leader's that carries another thread's exec, which is
+ * that thread's (execve.c). */
+void cng_nnp_adopt(int val);
 long cng_user_strcopyin(char *dst, const char *src, unsigned long cap);
 
 /* Ambient-seccomp block-list: cng_blocked[nr] != 0 means Android blocks that
@@ -784,13 +826,14 @@ int cng_build_seccomp_tracer(struct sock_filter *f, int cap);
  * the held range's descriptor block (held.h) + one check per trapped syscall
  * + the two tail RETs. Raised from 128 for the
  * AF_UNIX and credential additions and from 256 for the :ro-by-descriptor ones
- * (M45), which put one check per mutating ioctl request into the ioctl block;
+ * (M45), which put one check per mutating ioctl request into the ioctl block,
+ * and from 320 for the terminal requests of a host with Android's policy;
  * the largest configuration (every optional set on, a :ro bind in the view)
  * has to leave room to spare, since the builder has no bounds check of its
  * own. The kernel's own
  * limit is 4096 instructions; the tail's per-syscall jump offset is a u8, which
  * stays valid while the trapped set is under 255. */
-#define CNG_SECCOMP_MAX_INSNS (320 + CNG_SECCOMP_ADMIT_INSNS)
+#define CNG_SECCOMP_MAX_INSNS (360 + CNG_SECCOMP_ADMIT_INSNS)
 
 /* The ioctl requests a :ro bind refuses by descriptor (see uapi.h): the
  * filter traps them when the view has a :ro bind, the dispatcher answers them

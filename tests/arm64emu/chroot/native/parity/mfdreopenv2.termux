@@ -1,0 +1,12 @@
+# a memfd cannot be opened again through /proc: Android's policy
+1,7c1,2
+< v2 preadv2_cur=2:wo pos=8 preadv2_at=2:he pos=8 pwritev2_ro=EBADF pwritev2_cur=2 rw_pos=3 pwritev2_at=1 rw_pos=3 pwritev2_append=1 w_pos=12 orig=11
+< content=12:HELlo world!
+< cfr copy=3 r_pos=3 rw_pos=11 copy_at=2 off_in=2 off_out=4 r_pos=3 rw_pos=11
+< cfr flags=EINVAL to_ro=EBADF from_wo=EBADF to_append=EBADF same=EINVAL rw_pos=0
+< content=12:HEHEo woHEL!
+< done
+< rc=0
+---
+> no reopen
+> rc=1

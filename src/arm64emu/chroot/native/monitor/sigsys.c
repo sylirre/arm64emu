@@ -226,6 +226,25 @@ int cng_is_masked_wait(long nr) {
     return wait_mask_arg(nr, &sz) != -2;
 }
 
+/* The errno `err` of a signal set refused, or that of the timeout where the
+ * kernel looks at it first: ppoll, pselect6 and epoll_pwait2 read theirs
+ * before the set (rt_sigtimedwait and epoll_pwait after it), so one that
+ * cannot be read, or is none, is the answer whatever is wrong with the set. */
+long cng_wait_refusal(long nr, const long *a, long err) {
+    int ti = nr == __NR_ppoll          ? 2
+             : nr == __NR_pselect6     ? 4
+             : nr == __NR_epoll_pwait2 ? 3
+                                       : -1;
+    struct cng_timespec ts;
+    if (ti < 0 || !a[ti])
+        return err;
+    if (cng_user_copyin(&ts, (const void *)a[ti], sizeof ts) < 0)
+        return -EFAULT;
+    if (ts.tv_sec < 0 || (unsigned long)ts.tv_nsec > 999999999UL)
+        return -EINVAL;
+    return err;
+}
+
 /* Run the wait from guest context (see above). Returns 0 when the frame was
  * redirected, 1 with the result in x0 when the call was answered here — a
  * mask the kernel would refuse (EINVAL, EFAULT) is refused at once; a stack
@@ -252,12 +271,11 @@ static int bounce_start(struct cng_ucontext *uc, long nr) {
         setsz = sel[1];
     }
     if (setp) {
-        if (setsz != sizeof(cng_sigset_t)) {
-            r[0] = (unsigned long long)(long)-EINVAL;
-            return 1;
-        }
-        if (cng_user_copyin(&b.set, setp, sizeof b.set) < 0) {
-            r[0] = (unsigned long long)(long)-EFAULT;
+        long e = setsz != sizeof(cng_sigset_t)                    ? -EINVAL
+                 : cng_user_copyin(&b.set, setp, sizeof b.set) < 0 ? -EFAULT
+                                                                   : 0;
+        if (e) {
+            r[0] = (unsigned long long)cng_wait_refusal(nr, (const long *)r, e);
             return 1;
         }
         b.set &= ~(1UL << (CNG_SIGSYS - 1));
@@ -408,24 +426,33 @@ int cng_bounce_unwind(struct cng_ucontext *uc, int stop, int *owed,
  * (it validates the flags and the size, and the live one is disarmed anyway),
  * read back into the frame, and disarmed again. Two answers cannot come from
  * it, because it measures "on the stack" against the stack pointer it runs on,
- * which is ours: the old stack's SS_ONSTACK is the frame's (the guest's own sp
- * at the trap), and so is the EPERM for changing the stack one is on. The old
+ * which is ours: the old stack's SS_ONSTACK, which is measured here against
+ * the guest's own sp at the trap (the frame has the flags as they were set,
+ * and never that one), and the EPERM for changing the stack one is on. The old
  * stack is written out last, after the new one has taken effect, as the
  * kernel's own sigaltstack does. */
 static long sigsys_altstack(struct cng_ucontext *uc, const void *uss,
                             void *uoss) {
     cng_stack_t neu, now, off = {0, CNG_SS_DISABLE, 0};
     cng_stack_t old = uc->uc_stack;
+    int on = cng_on_altstack(&old, uc->uc_mcontext.sp);
+    old.ss_flags = (old.ss_flags & CNG_SS_AUTODISARM) |
+                   (!old.ss_size ? CNG_SS_DISABLE : on ? CNG_SS_ONSTACK : 0);
     if (uss) {
         if (cng_user_copyin(&neu, uss, sizeof neu) < 0)
             return -EFAULT;
-        if (old.ss_flags & CNG_SS_ONSTACK)
+        if (on)
             return -EPERM;
         long r = CNG_SYS(__NR_sigaltstack, (long)&neu, 0, 0, 0, 0, 0);
         if (r < 0)
             return r;
-        if (CNG_SYS(__NR_sigaltstack, 0, (long)&now, 0, 0, 0, 0) == 0)
+        if (CNG_SYS(__NR_sigaltstack, 0, (long)&now, 0, 0, 0, 0) == 0) {
+            /* A frame has the flags as they were given: SS_ONSTACK in them is
+             * taken, means nothing, and is only ever seen there. */
+            if (now.ss_size)
+                now.ss_flags |= neu.ss_flags & CNG_SS_ONSTACK;
             uc->uc_stack = now;
+        }
         if (now.ss_size)
             CNG_SYS(__NR_sigaltstack, (long)&off, 0, 0, 0, 0, 0);
     }
@@ -613,7 +640,8 @@ void cng_sigsys_body(struct cng_ucontext *uc, cng_siginfo_t *si) {
     unsigned long long *r = uc->uc_mcontext.regs;
 
     /* Only seccomp traps are ours to emulate. A guest-directed SIGSYS never
-     * gets this far — sigsys_handler delivers it to the guest's own disposition
+     * gets this far, one dressed as a trap included (sigsys_is_trap) —
+     * sigsys_handler delivers it to the guest's own disposition
      * before switching stacks — so this is a guard for a caller handing the
      * body a frame of its own making, which leaves it untouched. */
     if (si->si_code != CNG_SYS_SECCOMP)
@@ -1506,6 +1534,16 @@ static void sigsys_kick(struct cng_ucontext *uc) {
     } while (i >= 0 && cng_scr[i].attach);
 }
 
+/* A seccomp trap, and not a signal dressed as one: a task may queue itself
+ * any siginfo, a SIGSYS with SYS_SECCOMP's code among them, and a seccomp
+ * monitor's tests raise one that way. The kernel forces a trap's signal on the
+ * instruction it stopped, and names that in si_call_addr. */
+static int sigsys_is_trap(const cng_siginfo_t *si, const void *ucv) {
+    const struct cng_ucontext *uc = ucv;
+    return si->si_code == CNG_SYS_SECCOMP &&
+           (unsigned long)si->_u._sigsys.call_addr == uc->uc_mcontext.pc;
+}
+
 static void sigsys_handler(int sig, cng_siginfo_t *si, void *ucv) {
     (void)sig;
     /* A request from another thread of this process (execve.c's de_thread):
@@ -1543,7 +1581,7 @@ static void sigsys_handler(int sig, cng_siginfo_t *si, void *ucv) {
             sigsys_kick((struct cng_ucontext *)ucv);
             return;
         }
-        if (si->si_code != CNG_SYS_SECCOMP) {
+        if (!sigsys_is_trap(si, ucv)) {
             cng_pt_deliver_sigsys(si, ucv);
             cng_sig_note_return((struct cng_ucontext *)ucv);
             return;

@@ -1,0 +1,5 @@
+# a memfd cannot be opened again through /proc: Android's policy
+1c1
+< ro open=ok setlk_rd=EACCES unlock=EACCES
+---
+> ro open=EACCES setlk_rd=EBADF unlock=EBADF

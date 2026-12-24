@@ -410,8 +410,9 @@ if [ "$m11_ready" -eq 1 ]; then
         skip "overflowuid/overflowgid passthrough: the host cannot read them"
     fi
 
-    # comm is the guest program, not arm64emu (PR_SET_NAME, not synthesis).
-    m11_sh "comm names the guest program" "busybox" 'cat /proc/self/comm'
+    # comm is the guest program, not arm64emu (PR_SET_NAME, not synthesis), by
+    # the name it was started by: the shell execs /bin/cat, a link to busybox.
+    m11_sh "comm names the guest program" "cat" 'cat /proc/self/comm'
 
     # What a synthesized fd says about itself. The shell's redirection is the
     # common way one reaches a program: the shell opens the file, dup2()s it

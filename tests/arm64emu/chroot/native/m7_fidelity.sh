@@ -391,8 +391,10 @@ elif guest_cc_report "$EXG/exeprobe" tests/arm64emu/chroot/native/guests/exeprob
     out=$(exerun "$EXD/rootfs" /bin/exelink 2>/dev/null)
     check_contains "a symlinked <program> reports the file, not the link" \
         "exe=/bin/exeprobe" "$out"
-    check_contains "comm follows the file the program resolved to" \
-        "comm=exeprobe" "$out"
+    # ...and comm the link: the kernel takes it from the name execve was given
+    # (bprm->filename), whatever file that leads to.
+    check_contains "comm is the name it was started by, the link's" \
+        "comm=exelink" "$out"
 
     # The same links asked about as links. Not followed they are procfs's own
     # symlinks, to describe or refuse: they used to be the files they lead to,

@@ -1,0 +1,15 @@
+# faccessat2 is ENOSYS: Android's filter refuses it, and a libc falls back
+1,6c1,6
+< r_eaccess=0
+< x_eaccess=0
+< r_plain=0
+< r_nofollow=0
+< badflag_ok=1
+< missing=-2
+---
+> r_eaccess=-38
+> x_eaccess=-38
+> r_plain=-38
+> r_nofollow=-38
+> badflag_ok=0
+> missing=-38

@@ -204,6 +204,14 @@ int cng_procreg_has(int pid);
  * probe when it is one of ours, and a read of its status file otherwise. */
 int cng_procreg_has_task(int tid);
 
+/* The guest process `id` names a task of: `id` itself, or the leader of the
+ * group it is a thread in; 0 for no guest's. /proc/<tid> exists for any task
+ * (proc_pid_lookup), though a listing shows processes alone, and what it holds
+ * is the process's but for status, comm and the like, which are the thread's:
+ * whatever a /proc name's number is looked up in the registry by goes through
+ * this. */
+int cng_procreg_owner(int id);
+
 /* A walk over every guest process: slots 0 .. cng_procreg_slots()-1, and the
  * pid of the process in slot `i` — 0 for a free slot, one whose process is gone
  * or whose pid the host has reused (cng_procreg_has's guard), and for the later

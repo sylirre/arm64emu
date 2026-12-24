@@ -220,7 +220,9 @@ static long do_shmat(s32 shmid, u64 shmaddr, s32 shmflg) {
      * needs an address to replace something at: with none — given, or left
      * once the rounding took it to zero — the kernel refuses rather than
      * attach wherever it likes. This used to fall through to a plain attach,
-     * which was the only answer qemu-user's own shmat could referee. */
+     * which was the only answer qemu-user's own shmat could referee. An address
+     * the rounding took to zero without it is still a place asked for: the
+     * attach is a fixed mapping at zero, vm.mmap_min_addr's to refuse. */
     u64 addr = shmaddr;
     if (addr) {
         if (addr & (cng_page_size - 1)) {
@@ -267,7 +269,7 @@ static long do_shmat(s32 shmid, u64 shmaddr, s32 shmflg) {
     void *p = CNG_MAP_FAILED;
     if (!err) {
         int flags = CNG_MAP_SHARED;
-        if (addr)
+        if (shmaddr)
             flags |= (shmflg & CNG_SHM_REMAP) ? CNG_MAP_FIXED
                                               : CNG_MAP_FIXED_NOREPLACE;
         p = sys_mmap((void *)addr, len, prot, flags, fd, 0);
@@ -277,7 +279,7 @@ static long do_shmat(s32 shmid, u64 shmaddr, s32 shmflg) {
             if (err == -EEXIST)
                 err = -EINVAL;
             p = CNG_MAP_FAILED;
-        } else if (addr && (u64)p != addr) {
+        } else if (shmaddr && (u64)p != addr) {
             /* Pre-4.17 kernels do not know MAP_FIXED_NOREPLACE and treat the
              * address as a hint, so a collision lands us elsewhere instead of
              * failing. Undo it and answer as shmat would. */

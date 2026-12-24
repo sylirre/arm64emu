@@ -277,6 +277,7 @@ void cng_thread_reclaim(void) { thr_reclaim(); }
  * guest (cng_thread_enter), and a request sent meanwhile is taken there, at
  * the guest's first instruction, and unwinds the thread to its start. */
 static int g_thr_starting;
+static int g_thr_live = 1; /* cng_thread_exits_last */
 
 /* Is `tid` possibly a thread of ours on its way in or out, which holds SIGSYS
  * off for a moment and is to be waited for rather than given up on (execve.c,
@@ -329,6 +330,7 @@ struct thr_start {
     unsigned long gtp;          /* its thread pointer */
     unsigned long flags;
     unsigned long map, maplen;  /* the mapping made for the thread */
+    int nnp;                    /* no_new_privs, as its creator holds it */
     int state;                  /* 0 while starting, then the tid or -errno */
     struct cng_pt_follow pt;    /* its creator's tracer, when it follows it */
 };
@@ -436,8 +438,10 @@ static void *thr_start(void *arg) {
     long e = 0;
     if (!(flags & CNG_CLONE_FS))
         e = CNG_SYS(__NR_unshare, CNG_CLONE_FS, 0, 0, 0, 0, 0);
-    if (!e && !(flags & CNG_CLONE_FILES))
+    if (!e && !(flags & CNG_CLONE_FILES)) {
+        cng_fd_table_split();
         e = CNG_SYS(__NR_unshare, CNG_CLONE_FILES, 0, 0, 0, 0, 0);
+    }
     if (e) {
         thr_bury(tid, t->map, t->maplen);
         thr_free(t);
@@ -445,6 +449,7 @@ static void *thr_start(void *arg) {
         __atomic_sub_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
         return 0;
     }
+    cng_nnp_adopt(s->nnp);
     u32 me32 = (u32)tid;
     if (flags & CNG_CLONE_PARENT_SETTID)
         cng_user_copyout((void *)r.x[2], &me32, sizeof me32);
@@ -504,6 +509,9 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
         return -EINVAL;
     if (!(flags & CNG_CLONE_THREAD))
         return -EINVAL;
+    /* A pidfd of a thread is 6.9's; the kernel advertised has none. */
+    if (flags & CNG_CLONE_PIDFD)
+        return -EINVAL;
     thr_reclaim();
 
     unsigned long g = cng_page_size, len = THR_ALT + THR_STACK + 2 * g;
@@ -529,6 +537,7 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
     s.flags = flags;
     s.map = base;
     s.maplen = len;
+    s.nnp = cng_nnp_get();
     *pt_event = cng_pt_thread_follow(flags, &s.pt);
 
     /* glibc's first pthread_create installs the handlers of its own two
@@ -554,6 +563,7 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
     CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, (long)&sys, (long)&was,
             sizeof sys, 0, 0);
     __atomic_add_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_thr_live, 1, __ATOMIC_SEQ_CST);
     int err = pthread_create(&pt, &attr, thr_start, &s);
     if (err)
         __atomic_sub_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
@@ -568,6 +578,8 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
         CNG_SYS(__NR_futex, &s.state, 0 /* FUTEX_WAIT */, 0, 0, 0, 0);
     CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, (long)&was, 0, sizeof was,
             0, 0);
+    if (err || v <= 0)
+        __atomic_sub_fetch(&g_thr_live, 1, __ATOMIC_SEQ_CST);
     if (err) {
         cng_own_drop(m, len);
         sys_munmap(m, len);
@@ -582,6 +594,25 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
 }
 
 /* ---- leaving -------------------------------------------------------------- */
+
+/* The guest's threads that have not called exit(2). The last one to do so ends
+ * the process with its own code, which is what the parent is told: Linux since
+ * 6.0 (synchronize_group_exit), where an older kernel tells it the leader's --
+ * and a thread of ours makes its exit through its libc, which knows nothing of
+ * the code. So the last one's exit is made an exit_group (dispatch.c). */
+
+int cng_thread_exits_last(void) {
+    return __atomic_sub_fetch(&g_thr_live, 1, __ATOMIC_SEQ_CST) == 0;
+}
+
+int cng_thread_count(void) {
+    return __atomic_load_n(&g_thr_live, __ATOMIC_SEQ_CST);
+}
+
+/* The caller is the only one: an execve's, once it has the process alone. */
+void cng_thread_alone(void) {
+    __atomic_store_n(&g_thr_live, 1, __ATOMIC_SEQ_CST);
+}
 
 int cng_thread_unwinds(void) {
     long tid = sys_gettid();
@@ -606,6 +637,7 @@ void cng_thread_exit(void) {
 void cng_thread_fork_child(void) {
     long tid = sys_gettid();
     g_thr_starting = 0; /* the parent's, starting there: none here */
+    cng_thread_alone();
     unsigned long tp, x18;
     __asm__ volatile("mrs %0, tpidr_el0\n\tmov %1, x18" : "=r"(tp), "=r"(x18));
     struct cng_thr keep;
@@ -652,9 +684,7 @@ int cng_thread_altstack(struct cng_ucontext *uc, const void *uss, void *uoss,
         return 0;
     cng_stack_t old = t->gss, neu;
     unsigned long sp = uc->uc_mcontext.sp;
-    int on = !(old.ss_flags & CNG_SS_DISABLE) && old.ss_size &&
-             sp > (unsigned long)old.ss_sp &&
-             sp - (unsigned long)old.ss_sp <= old.ss_size;
+    int on = !(old.ss_flags & CNG_SS_DISABLE) && cng_on_altstack(&old, sp);
     if (old.ss_flags & CNG_SS_DISABLE) {
         old.ss_sp = 0;
         old.ss_size = 0;
@@ -692,6 +722,7 @@ int cng_thread_altstack(struct cng_ucontext *uc, const void *uss, void *uoss,
                 return 1;
             }
             if (CNG_SYS(__NR_sigaltstack, 0, (long)&now, 0, 0, 0, 0) == 0) {
+                now.ss_flags |= mode; /* as given: sigsys_altstack */
                 t->gss = now;
                 uc->uc_stack = now;
             }

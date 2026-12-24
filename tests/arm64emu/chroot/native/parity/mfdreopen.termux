@@ -1,0 +1,48 @@
+# a memfd cannot be opened again through /proc: Android's policy
+1,8c1,8
+< ro open=ok acc=0 read=5:hello pos=5 orig=11
+< ro write=EBADF pwrite=EBADF writev=EBADF ftruncate=EINVAL fallocate=EBADF punch=EBADF badmode=EOPNOTSUPP
+< ro mmap_shared_rw=EACCES mmap_private_rw=ok mmap_shared_r=ok mprotect_rw=EACCES
+< ro get_seals=0 add_seals=EPERM add_bad_seals=EPERM setlk_wr=EBADF fionread=6
+< ro seek_end=11 data=2 hole=11 data_past=ENXIO neg=EINVAL pos=11
+< wa open=ok acc=1025 write=1 pos=12 pwrite=1 pos=12
+< wa read=EBADF pread=EBADF readahead=EBADF mmap=EACCES setlk_rd=EBADF
+< content=13:hello world!?
+---
+> ro open=EACCES acc=-1 read=EBADF pos=-1 orig=11
+> ro write=EBADF pwrite=EBADF writev=EBADF ftruncate=EBADF fallocate=EBADF punch=EBADF badmode=EBADF
+> ro mmap_shared_rw=EBADF mmap_private_rw=EBADF mmap_shared_r=EBADF mprotect_rw=EINVAL
+> ro get_seals=-1 add_seals=EBADF add_bad_seals=EBADF setlk_wr=EBADF fionread=-1
+> ro seek_end=-1 data=-1 hole=-1 data_past=EBADF neg=EBADF pos=-1
+> wa open=EACCES acc=-1 write=-1 pos=-1 pwrite=-1 pos=-1
+> wa read=EBADF pread=EBADF readahead=EBADF mmap=EBADF setlk_rd=EBADF
+> content=11:hello world
+10,29c10,16
+< wa setfl=ok acc=1 nonblock=1 orig_nonblock=0 write_at=1 pos=2
+< content=13:hEllo world!?
+< dup read=1:  pos=6
+< child read=2:wo
+< after_child pos=8
+< vec readv=4:rld! pos=12 preadv_at=1 pos=12
+< sendfile out=3 pos=9 orig=11 piped=3:wor off_out=2 off=2 pos=9
+< sendfile in=2 rw_pos=4 r_pos=11 to_ro=EBADF to_append=EINVAL from_wo=EBADF
+< content=13:hEldo world!?
+< splice to_append=EINVAL in=2 w_pos=5 out=4 r_pos=4 piped=4:hElS from_wo=EBADF to_ro=EBADF
+< content=13:hElSP world!?
+< open excl=EEXIST directory=ENOTDIR reopen_of_ro=ok acc=2 pos=0
+< send sent=1
+< child got=2 trunc=0 [acc=0 pos=3] [acc=0x1 pos=5] write_ro=EBADF
+< self got=1 trunc=1 [acc=0 pos=3] at_next=1 leaked=0
+< self got=2 trunc=0 [acc=0x1 pos=5] [acc=0 pos=3] in_order=1
+< churn failed_at=-1 leaked=0
+< trunc open=ok size=0 r_pos=3
+< done
+< rc=0
+---
+> wa setfl=EBADF acc=-1 nonblock=1 orig_nonblock=0 write_at=-1 pos=-1
+> content=11:hello world
+> dup read=EBADF pos=-1
+> child read=EBADF
+> after_child pos=-1
+> vec readv=-1: pos=-1 preadv_at=-1 pos=-1
+> sendfile out=-1 pos=-1 orig=11rc=124

@@ -147,6 +147,8 @@ if want native/m26_pinned && [ -f tests/arm64emu/chroot/native/m26_pinned.sh ]; 
 if want native/m27_tty && [ -f tests/arm64emu/chroot/native/m27_tty.sh ]; then . tests/arm64emu/chroot/native/m27_tty.sh; fi
 if want native/m28_dacroot && [ -f tests/arm64emu/chroot/native/m28_dacroot.sh ]; then . tests/arm64emu/chroot/native/m28_dacroot.sh; fi
 if want native/m29_tier && [ -f tests/arm64emu/chroot/native/m29_tier.sh ]; then . tests/arm64emu/chroot/native/m29_tier.sh; fi
+# Its items are the programs it runs, parity/NAME: no want of its own here.
+if [ -f tests/arm64emu/chroot/native/m30_parity.sh ]; then . tests/arm64emu/chroot/native/m30_parity.sh; fi
 
 echo
 echo "== summary: $pass passed, $fail failed, $skipped skipped =="

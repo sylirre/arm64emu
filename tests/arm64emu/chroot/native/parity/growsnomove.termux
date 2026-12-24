@@ -1,0 +1,12 @@
+# the hole under the mapping is where the thread's stack goes: the space above holds the host libc's reservations
+1,7c1,2
+< thread grows it: 1, start moved: 1
+< the other thread sees the page: 1
+< atomic first touch: 1, value 5, start moved: 1
+< one transfer into it and below: 68 pages, start moved: 1, bytes 1 1
+< grown 300 pages: 1, PROT_GROWSDOWN from the top: 0, bottom page rwxp
+< done
+< rc=0
+---
+> thread grows it: 0, start moved: 0
+> rc=134

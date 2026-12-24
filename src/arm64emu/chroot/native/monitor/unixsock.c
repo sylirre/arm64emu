@@ -547,7 +547,7 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
      * (connect, sendto, sendmsg) goes in as the socket file's own link, which
      * resolves to that inode and nothing further. */
     struct cng_pin pin;
-    long e = cng_pin_at(CNG_AT_FDCWD, host, &pin);
+    long e = cng_pin_at_here(CNG_AT_FDCWD, host, &pin);
     if (e) {
         cng_unpin(&pin);
         return (int)e; /* the directory's own answer: ENOENT, ENOTDIR, ... */

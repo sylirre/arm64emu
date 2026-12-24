@@ -44,7 +44,15 @@
  * needs), an empty name (AT_EMPTY_PATH), anything under the host's /proc (a
  * zone the guest cannot put a symlink in, and whose magic links are meant to
  * be followed), a /dev whitelist node itself (a host object, possibly a
- * symlink of the host's own), and "/". */
+ * symlink of the host's own), and "/".
+ *
+ * A pin is a descriptor or two in the guest's own table, where the kernel
+ * needs none, and the table can be full: every call on a name was then EMFILE,
+ * chmod and rename among them, and the last free number could not be opened
+ * into, the directory having it. So a pin that finds no room is held by a
+ * process made for it (pin.c, "a full table"), whose copy of the table has
+ * some, and is reached through that one's /proc/<pid>/fd link: the same
+ * inodes, held as firmly, at the price of a fork -- paid only there. */
 #ifndef CNG_PIN_H
 #define CNG_PIN_H
 
@@ -52,14 +60,23 @@
 
 #include "cng/path.h"
 
+struct cng_pin_hold;
+
 struct cng_pin {
-    int dfd;      /* the directory the name is against */
+    int dfd;      /* the directory the name is against; CNG_AT_FDCWD where the
+                   * pin is held elsewhere, and `name` is then the whole way:
+                   * "/proc/<pid>/fd/<n>/<leaf>", O_NOFOLLOW's to use and not
+                   * RESOLVE_NO_SYMLINKS' */
     int own;      /* dfd was opened here; cng_unpin closes it */
     int pinned;   /* `name` is one component against dfd: NOFOLLOW applies */
     int want_dir; /* the name asked for a directory (a trailing slash) */
-    int leaf;     /* an O_PATH descriptor on the leaf (cng_pin_leaf), or -1 */
+    int leaf;     /* an O_PATH descriptor on the leaf (cng_pin_leaf), or -1:
+                   * none yet, or one held elsewhere */
+    int here;     /* the caller wants the descriptors themselves */
+    struct cng_pin_hold *hold; /* the process that holds them, or 0 */
     const char *name;
-    char link[32]; /* "/proc/self/fd/<leaf>" once the leaf is pinned */
+    char link[32]; /* "/proc/self/fd/<leaf>" once the leaf is pinned, or the
+                    * other process's */
     char buf[CNG_PATH_MAX];
 };
 
@@ -68,6 +85,15 @@ struct cng_pin {
  * nothing can be verified, on a host with no /proc). Always pair with
  * cng_unpin, whatever the answer. */
 long cng_pin_at(int dirfd, const char *path, struct cng_pin *p);
+/* The same for a caller that needs the pin's descriptors in its own table: a
+ * full one is EMFILE. */
+long cng_pin_at_here(int dirfd, const char *path, struct cng_pin *p);
+/* ...and for a call that returns a descriptor. The kernel takes its number
+ * before it looks at the name, so a full table is EMFILE here too -- and where
+ * the call itself then answers EMFILE, the pin may have had the last number:
+ * it is made again with the pin held elsewhere from the start. */
+long cng_pin_at_open(int dirfd, const char *path, struct cng_pin *p);
+long cng_pin_at_held(int dirfd, const char *path, struct cng_pin *p);
 
 /* Pin the last component too: p->leaf and p->link. `need_dir` asks for a
  * directory (ENOTDIR otherwise). A symlink there is ELOOP — the walk saw none,
@@ -79,6 +105,22 @@ long cng_pin_leaf(struct cng_pin *p, int need_dir);
 int cng_pin_spell(const struct cng_pin *p, char *out, size_t sz);
 
 void cng_unpin(struct cng_pin *p);
+
+/* A fork child's descriptors are its parent's, and what the tier has open for
+ * a call another thread is making is none of the parent's. Two things keep
+ * such a descriptor from the child. A path call served in the SIGSYS handler,
+ * which is over soon, runs inside a window (cng_fdwin_enter/leave) that a fork
+ * waits for the end of, a tenth of a second at most; a window that opens
+ * meanwhile waits for the fork. A descriptor held for as long as a call blocks,
+ * the pin of a FIFO's open or a semop's connection to the broker, is on a list
+ * (cng_ownfd_add/del) that the child closes from. */
+void cng_fdwin_enter(void);
+void cng_fdwin_leave(void);
+void cng_ownfd_add(int fd);
+void cng_ownfd_del(int fd);
+/* Around the fork: on the forking thread, then on either side of it. */
+void cng_fdwin_fork_begin(void);
+void cng_fdwin_fork_end(int child);
 
 /* The directory the resolver's optimistic route opened (dispatch.c), kept
  * for the pin of the same call: one per thread, in its scratch slot

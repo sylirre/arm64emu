@@ -36,24 +36,19 @@ rm -rf "$PVD"
 # straight under the kernel, where no monitor of ours is installed and the
 # answers are the kernel's own.
 #
-# One line cannot match. spawned_by_unset asks what a thread created by a task
-# WITHOUT the bit reads once a sibling has set it, and answering that means
-# knowing which task created the thread — which means trapping thread creation,
-# the one call this design cannot trap (a re-issued clone returns into the
-# handler on the new thread's stack, with no frame to sigreturn through; see
-# cng_build_seccomp_traceall). It is asserted on both sides instead, so the
-# divergence is written down rather than passed over.
+# spawned_by_unset, what a thread created by a task WITHOUT the bit reads once
+# a sibling has set it, was the one line that could not match while a
+# thread-creating clone went untrapped: only its creator tells. The monitor
+# makes the thread itself now (thread.c), so every line is the kernel's.
 NPD=$(mktemp -d)
 if guest_xlate_ready "per-task no_new_privs leg" &&
     guest_cc_report "$NPD/nnpthread" tests/arm64emu/chroot/native/guests/nnpthread.c -lpthread; then
     np_k=$(emu "$NPD/nnpthread" 2>/dev/null)
     # shellcheck disable=SC2086  # $ARM64EMU_NATIVE_GUEST_BINDS is a deliberately split arg list
     np_g=$(run_t 60 $ARM64EMU_NATIVE_GUEST_BINDS "$NPD" /nnpthread 2>/dev/null)
-    np_kf=$(printf '%s\n' "$np_k" | grep -v '^spawned_by_unset=')
-    np_gf=$(printf '%s\n' "$np_g" | grep -v '^spawned_by_unset=')
     if [ -z "$np_k" ]; then
         skip "per-task no_new_privs differential: the reference run produced nothing"
-    elif [ "$np_kf" = "$np_gf" ]; then
+    elif [ "$np_k" = "$np_g" ]; then
         pass=$((pass + 1))
         echo "  ok   the per-task bit matches the kernel"
     else
@@ -68,9 +63,9 @@ if guest_xlate_ready "per-task no_new_privs leg" &&
         "forked_by_unset=0" "$np_g"
     check_contains "a thread created by a task that holds it inherits it" \
         "spawned_by_set=1" "$np_g"
-    check_contains "the kernel's answer for the shape no in-process monitor sees" \
+    check_contains "the reference's thread of a task without it has none" \
         "spawned_by_unset=0" "$np_k"
-    check_contains "...where the emulation reports its floor instead" \
-        "spawned_by_unset=1" "$np_g"
+    check_contains "...and so has the emulation's" \
+        "spawned_by_unset=0" "$np_g"
 fi
 rm -rf "$NPD"

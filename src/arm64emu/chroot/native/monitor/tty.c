@@ -84,6 +84,28 @@
  * /proc file, TCGETS included (all measured). Only a character device can be
  * a terminal, so a refused TCGETS on anything else is a kernel's ENOTTY too; a
  * character device the policy will not ask keeps the refusal.
+ *
+ * ---- Every other terminal request ----
+ *
+ * The same policy refuses the rest of them as well: on a descriptor that is no
+ * terminal, tcgetpgrp(3) of a pipe read "Permission denied"; on the caller's
+ * pty slave, tcdrain(3), tcsendbreak(3), tcflow(3) and the soft-carrier pair
+ * failed outright. Where the host is found to have the policy (cng_tty_probe:
+ * a pipe is asked for its foreground group, which no kernel answers EACCES) the
+ * filter traps them all, the host is asked first each time, and only its EACCES
+ * is answered here, from what a kernel does (tty_refused, pts_refused) -- as
+ * the emulator's tier answers it (sys_file.c, ioctl_refused). A trap per
+ * isatty is what an app's guest pays for it; a host without the policy pays
+ * nothing. ARM64EMU_TTYIOCTL_FORCE_DENY=1 puts the policy on any host.
+ *
+ * ---- The background-job check ----
+ *
+ * A kernel stops a background job that sets its terminal (tty_check_change:
+ * SIGTTOU to its group, unless the caller blocks or ignores it, which lets the
+ * call through). In the SIGSYS handler every signal is blocked, so made from
+ * there the call always went through. One whose caller is in the background is
+ * made from guest context instead, on the guest's own mask (tty_background,
+ * CNG_EBOUNCE_DISP), where the stop and the restart after it are the kernel's.
  */
 #include "cng/monitor.h"
 #include "cng/rt.h"
@@ -96,6 +118,7 @@
 int cng_g_termios2_deny = 0;
 int cng_g_tiocgsid_deny = 0;
 int cng_g_tcsetsf_deny = 0;
+int cng_g_ttyio_deny = 0;
 
 #define TC_GETS    0x5401u
 #define TC_SETS    0x5402u
@@ -115,24 +138,97 @@ int cng_g_tcsetsf_deny = 0;
 #define TC_TIOCGPTN 0x80045430u
 #define TC_TERMIOS_SZ  36  /* kernel struct termios: 4 u32 + c_line + c_cc[19] */
 #define TC_TERMIOS2_SZ 44  /* kernel struct termios2: termios + c_ispeed + c_ospeed */
+#define TC_OFLAG_OFF   4
 #define TC_CFLAG_OFF   8
+#define TC_CC_OFF      17 /* c_cc in the 36-byte termios */
+#define TC_VSTART      8
+#define TC_VSTOP       9
+#define TC_CLOCAL      0x800u
+#define TC_OPOST       0x1u
+#define TC_FLSH_NONE   0x7fffffffL /* no queue: TCIFLUSH 0 .. TCIOFLUSH 2 */
+
+#define TC_SBRK        0x5409u
+#define TC_XONC        0x540au
+#define TC_SCTTY       0x540eu
+#define TC_SPGRP       0x5410u
+#define TC_OUTQ        0x5411u /* SIOCOUTQ, on a socket */
+#define TC_GWINSZ      0x5413u
+#define TC_SWINSZ      0x5414u
+#define TC_MGET        0x5415u
+#define TC_MBIS        0x5416u
+#define TC_MBIC        0x5417u
+#define TC_MSET        0x5418u
+#define TC_GSOFTCAR    0x5419u
+#define TC_SSOFTCAR    0x541au
+#define TC_PKT         0x5420u
+#define TC_NOTTY       0x5422u
+#define TC_SBRKP       0x5425u
+#define TC_SPTLCK      0x40045431u
+#define TC_VT_GETSTATE 0x5603u
+#define TC_KDGKBTYPE   0x4b33u
+#define TC_FIONCLEX    0x5450u
+#define TC_FIOCLEX     0x5451u
 
 const unsigned cng_ioctl_tty[] = {
+    /* what a libc judges its terminal by: trapped on every host */
     TC_GETS2,
     TC_SETS2,
     TC_SETSW2,
     TC_SETSF2,
     TC_GSID,
     TC_SETSF,
+#define TTY_ALWAYS 6
+    /* ...and with the policy: the emulator's list (sys_file.c, ioctl_tab) */
+    TC_GETS,
+    TC_SETS,
+    TC_SETSW,
+    TC_SBRK,
+    TC_SBRKP,
+    TC_XONC,
+    TC_FLSH,
+    TC_SCTTY,
+    TC_GPGRP,
+    TC_SPGRP,
+    TC_OUTQ,
+    TC_GWINSZ,
+    TC_SWINSZ,
+    TC_MGET,
+    TC_MBIS,
+    TC_MBIC,
+    TC_MSET,
+    TC_GSOFTCAR,
+    TC_SSOFTCAR,
+    TC_PKT,
+    TC_NOTTY,
+    TC_TIOCGPTN,
+    TC_SPTLCK,
+    TC_VT_GETSTATE,
+    TC_KDGKBTYPE,
+    TC_FIOCLEX,
+    TC_FIONCLEX,
 };
-const int cng_ioctl_tty_n =
-    (int)(sizeof cng_ioctl_tty / sizeof cng_ioctl_tty[0]);
+#define TTY_ALL (int)(sizeof cng_ioctl_tty / sizeof cng_ioctl_tty[0])
+int cng_ioctl_tty_n = TTY_ALWAYS;
 
 int cng_tty_request(unsigned req) {
-    for (int i = 0; i < cng_ioctl_tty_n; i++)
+    for (int i = 0; i < TTY_ALL; i++)
         if (req == cng_ioctl_tty[i])
             return 1;
     return 0;
+}
+
+void cng_tty_probe(void) {
+    int fds[2], pg;
+    if (cng_g_ttyio_deny) {
+        cng_ioctl_tty_n = TTY_ALL;
+        return;
+    }
+    if (CNG_SYS(__NR_pipe2, fds, CNG_O_CLOEXEC, 0, 0, 0, 0) != 0)
+        return;
+    if (sys_ioctl(fds[0], TC_GPGRP, &pg) == -EACCES)
+        cng_ioctl_tty_n = TTY_ALL;
+    sys_close(fds[0]);
+    sys_close(fds[1]);
 }
 
 /* The rate each Bnnn names: B0..B38400 are 0..15, B57600..B4000000 0x1001..0x100f. */
@@ -204,6 +300,73 @@ static long tc_probe(int fd, void *t) {
     return r;
 }
 
+/* What a descriptor is, as far as answering a refused request goes. A pty slave
+ * is any of the UNIX98 slave majors: the ptys an app has. */
+enum { FDK_OTHER, FDK_FILE, FDK_SOCK, FDK_PTS };
+static int fd_kind(int fd) {
+    char st[144];
+    if (sys_fstat(fd, st) != 0)
+        return FDK_OTHER;
+    unsigned maj = tc_major(*(u64 *)(st + ST_RDEV_OFF));
+    switch (*(unsigned *)(st + ST_MODE_OFF) & 0170000) {
+    case 0010000: /* a pipe, a regular file, a directory */
+    case 0100000:
+    case 0040000:
+        return FDK_FILE;
+    case 0140000:
+        return FDK_SOCK;
+    case 0020000:
+        return maj >= 136 && maj < 144 ? FDK_PTS : FDK_OTHER;
+    }
+    return FDK_OTHER;
+}
+
+/* FIOCLEX and FIONCLEX: the descriptor's own flag, no terminal's business. */
+static int req_is_fd(unsigned req) {
+    return req == TC_FIOCLEX || req == TC_FIONCLEX;
+}
+
+/* Can a descriptor of this kind answer `req` at all? 0: ENOTTY is a kernel's
+ * answer whatever the request asks. TIOCOUTQ is a socket's too (SIOCOUTQ). */
+static int fd_answers(int fdk, unsigned req) {
+    return fdk != FDK_FILE && (fdk != FDK_SOCK || req == TC_OUTQ);
+}
+
+/* The requests Android's policy lets an app issue on its pty slave (its
+ * unpriv_tty_ioctls), of those above. */
+static int pts_policy_allows(unsigned req) {
+    switch (req) {
+    case TC_GETS:
+    case TC_SETS:
+    case TC_SETSW:
+    case TC_SETSF:
+    case TC_FLSH:
+    case TC_SCTTY:
+    case TC_GPGRP:
+    case TC_SPGRP:
+    case TC_OUTQ:
+    case TC_GWINSZ:
+    case TC_SWINSZ:
+        return 1;
+    }
+    return 0;
+}
+
+/* The host's answer to a request with the guest's own argument -- the kernel
+ * does the copy, and says EFAULT itself -- or, under the knob, the policy's
+ * refusal, for a descriptor the request could reach at all. */
+static long tty_host(long fd, unsigned req, long argp) {
+    if (cng_g_ttyio_deny) {
+        long fl = sys_fcntl((int)fd, CNG_F_GETFL, 0);
+        int fdk = fl >= 0 && !(fl & CNG_O_PATH) ? fd_kind((int)fd) : FDK_OTHER;
+        if (fdk == FDK_PTS ? !req_is_fd(req) && !pts_policy_allows(req)
+                           : fdk != FDK_OTHER &&
+                                 (req_is_fd(req) || !fd_answers(fdk, req)))
+            return -EACCES;
+    }
+    return CNG_SYS(__NR_ioctl, fd, req, argp, 0, 0, 0);
+}
+
 static int tc_shadow_get(u64 key, u32 *ispeed, u32 *ospeed) {
     for (unsigned i = 0; i < sizeof tc_shadow / sizeof tc_shadow[0]; i++) {
         if (__atomic_load_n(&tc_shadow[i].key, __ATOMIC_ACQUIRE) != key)
@@ -259,8 +422,7 @@ static long tc_setsf(int fd, void *t) {
  * are, so an unmapped one is the kernel's EFAULT; on the refusal, a terminal's
  * termios is copied in and set by the pair. */
 static long tty_setsf(long fd, long argp) {
-    long r = tcsf_refused() ? -EACCES
-                            : CNG_SYS(__NR_ioctl, fd, TC_SETSF, argp, 0, 0, 0);
+    long r = tcsf_refused() ? -EACCES : tty_host(fd, TC_SETSF, argp);
     if (r != -EACCES)
         return r;
     u8 buf[TC_TERMIOS_SZ];
@@ -278,13 +440,12 @@ static long tty_setsf(long fd, long argp) {
 static int tc2_host_lacks;
 
 static long tty_termios2(long fd, unsigned req, long argp) {
-    /* The host's own answer, handed the guest's pointer as it stands -- the
-     * kernel does the copy, and says EFAULT itself -- or the refusal when the
-     * tier is forced or already proven. */
+    /* The host's own answer, or the refusal when the tier is forced or already
+     * proven. */
     long r = cng_g_termios2_deny ||
                      __atomic_load_n(&tc2_host_lacks, __ATOMIC_RELAXED)
                  ? -EACCES
-                 : CNG_SYS(__NR_ioctl, fd, req, argp, 0, 0, 0);
+                 : tty_host(fd, req, argp);
     if (r != -EACCES && r != -ENOTTY)
         return r;
 
@@ -423,7 +584,7 @@ static long tty_tiocgsid(long fd, long argp) {
     long r = cng_g_tiocgsid_deny ||
                      __atomic_load_n(&tsid_host_lacks, __ATOMIC_RELAXED)
                  ? -EACCES
-                 : CNG_SYS(__NR_ioctl, fd, TC_GSID, argp, 0, 0, 0);
+                 : tty_host(fd, TC_GSID, argp);
     if (r != -EACCES)
         return r;
 
@@ -453,10 +614,163 @@ static long tty_tiocgsid(long fd, long argp) {
     return 0;
 }
 
-long cng_tty_ioctl(long fd, unsigned req, long argp) {
-    if (req == TC_GSID)
+/* ---- What the policy refuses on a pty slave ----
+ *
+ * A slave has no ioctl operation, no break, no modem lines, no output queue
+ * and no xchar of its own (drivers/tty/pty.c, pty_unix98_ops), so a kernel's
+ * answer to each of these is the tty core's, and is served from the requests
+ * the policy allows. The emulator's tier serves them the same way, and
+ * sys_file.c ("the commands a policy refuses on a pty slave") has the why of
+ * each. */
+
+/* tty_check_change, as TCSBRK and TCXONC make it: TCFLSH makes exactly that
+ * check and then, with no queue named, answers EINVAL. */
+static long pts_check_change(int fd) {
+    long r = CNG_SYS(__NR_ioctl, fd, TC_FLSH, TC_FLSH_NONE, 0, 0, 0);
+    return r == -EINVAL ? 0 : r;
+}
+
+/* CLOCAL set or cleared with TCGETS and TCSETS. The kernel changes the bit
+ * without the background-job check TCSETS makes; that one passes for a caller
+ * with SIGTTOU blocked, which it is in the handler, and is not bounced out of
+ * (tty_background). */
+static long pts_softcar(int fd, int on) {
+    u8 t[TC_TERMIOS_SZ];
+    u32 cflag;
+    long r = sys_ioctl(fd, TC_GETS, t);
+    if (r < 0)
+        return r;
+    memcpy(&cflag, t + TC_CFLAG_OFF, 4);
+    cflag = on ? cflag | TC_CLOCAL : cflag & ~TC_CLOCAL;
+    memcpy(t + TC_CFLAG_OFF, &cflag, 4);
+    if ((r = sys_ioctl(fd, TC_SETS, t)) < 0 ||
+        (r = sys_ioctl(fd, TC_GETS, t)) < 0)
+        return r;
+    memcpy(&cflag, t + TC_CFLAG_OFF, 4);
+    return !(cflag & TC_CLOCAL) != !on ? -EINVAL : 0; /* tty_change_softcar's */
+}
+
+/* TCIOFF and TCION: the STOP or START character, for the master to read,
+ * through the line discipline -- which passes a control character as it is, and
+ * where it would not the refusal stays. Dropped where there is no room, as the
+ * kernel drops it. */
+static long pts_xchar(int fd, int start) {
+    u8 t[TC_TERMIOS_SZ];
+    u32 oflag;
+    long r = sys_ioctl(fd, TC_GETS, t);
+    if (r < 0)
+        return r;
+    memcpy(&oflag, t + TC_OFLAG_OFF, 4);
+    u8 ch = t[TC_CC_OFF + (start ? TC_VSTART : TC_VSTOP)];
+    if (!ch) /* __DISABLED_CHAR */
+        return 0;
+    int ctl = ch < 0x20 || (ch >= 0x7f && ch < 0xa0); /* the kernel's iscntrl */
+    if ((oflag & TC_OPOST) &&
+        (!ctl || ch == '\n' || ch == '\r' || ch == '\t' || ch == '\b'))
+        return -EACCES;
+    struct {
+        int fd;
+        short events, revents;
+    } pf = {fd, 4 /* POLLOUT */, 0};
+    struct cng_timespec now = {0, 0};
+    if (CNG_SYS(__NR_ppoll, &pf, 1, &now, 0, 0, 0) == 1 && (pf.revents & 4))
+        sys_write(fd, &ch, 1);
+    return 0;
+}
+
+static long pts_refused(int fd, unsigned req, long argp) {
+    u8 t[TC_TERMIOS_SZ];
+    u32 cflag;
+    s32 v;
+    long r;
+    switch (req) {
+    case TC_MGET: /* no modem lines */
+    case TC_MBIS:
+    case TC_MBIC:
+    case TC_MSET:
+    case TC_PKT: /* the master's */
+    case TC_TIOCGPTN:
+    case TC_SPTLCK:
+    case TC_VT_GETSTATE: /* a console's */
+    case TC_KDGKBTYPE:
+        return -ENOTTY;
+    case TC_GSOFTCAR:
+        if ((r = sys_ioctl(fd, TC_GETS, t)) < 0)
+            return r;
+        memcpy(&cflag, t + TC_CFLAG_OFF, 4);
+        v = (cflag & TC_CLOCAL) != 0;
+        return cng_user_copyout((void *)argp, &v, sizeof v) < 0 ? -EFAULT : 0;
+    case TC_SSOFTCAR:
+        if (cng_user_copyin(&v, (const void *)argp, sizeof v) < 0)
+            return -EFAULT;
+        return pts_softcar(fd, v != 0);
+    case TC_SBRK: /* no queue to drain and no break to send: the check alone */
+    case TC_SBRKP:
+        return pts_check_change(fd);
+    case TC_XONC:
+        if (argp == 0) /* TCOOFF: nothing the policy allows stops the output */
+            return -EACCES;
+        if ((r = pts_check_change(fd)) < 0)
+            return r;
+        if (argp == 2 || argp == 3) /* TCIOFF, TCION */
+            return pts_xchar(fd, argp == 3);
+        return argp == 1 ? 0 : -EINVAL; /* TCOON: nothing stopped it */
+    case TC_NOTTY:
+        /* Not the caller's controlling terminal, which TIOCGPGRP tells; its
+         * own nothing else can give up. */
+        return sys_ioctl(fd, TC_GPGRP, &v) == -ENOTTY ? -ENOTTY : -EACCES;
+    }
+    return -EACCES;
+}
+
+/* A request the host answered EACCES, as a kernel answers it. */
+static long tty_refused(int fd, unsigned req, long argp) {
+    if (req_is_fd(req))
+        return sys_fcntl(fd, CNG_F_SETFD,
+                         req == TC_FIOCLEX ? CNG_FD_CLOEXEC : 0);
+    int fdk = fd_kind(fd);
+    if (!fd_answers(fdk, req))
+        return -ENOTTY;
+    return fdk == FDK_PTS ? pts_refused(fd, req, argp) : -EACCES;
+}
+
+/* Does `req` make the background-job check, and is the caller one? The
+ * terminal's foreground group is told to nobody but its session (ENOTTY, and
+ * the kernel checks nothing for such a caller either). */
+static int tty_background(long fd, unsigned req) {
+    s32 pg;
+    switch (req) {
+    case TC_SETS:
+    case TC_SETSW:
+    case TC_SETSF:
+    case TC_SETS2:
+    case TC_SETSW2:
+    case TC_SETSF2:
+    case TC_SBRK:
+    case TC_SBRKP:
+    case TC_XONC:
+    case TC_FLSH:
+    case TC_SPGRP:
+        return sys_ioctl((int)fd, TC_GPGRP, &pg) == 0 &&
+               pg != CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
+    }
+    return 0;
+}
+
+long cng_tty_ioctl(long fd, unsigned req, long argp, int trapped) {
+    if (trapped == CNG_DISP_HANDLER && tty_background(fd, req))
+        return -CNG_EBOUNCE_DISP;
+    switch (req) {
+    case TC_GSID:
         return tty_tiocgsid(fd, argp);
-    if (req == TC_SETSF)
+    case TC_SETSF:
         return tty_setsf(fd, argp);
-    return tty_termios2(fd, req, argp);
+    case TC_GETS2:
+    case TC_SETS2:
+    case TC_SETSW2:
+    case TC_SETSF2:
+        return tty_termios2(fd, req, argp);
+    }
+    long r = tty_host(fd, req, argp);
+    return r == -EACCES ? tty_refused((int)fd, req, argp) : r;
 }

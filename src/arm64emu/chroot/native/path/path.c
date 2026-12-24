@@ -304,13 +304,14 @@ static int dev_zone(const char *canon, char *out, size_t outsz) {
     return 1;
 }
 
-/* The hidden-process view: a numeric entry of the host's real /proc that is not
- * a guest process must appear not to exist, so the guest sees only its own
- * session. The test is on the RESOLVED HOST path, not on the guest one, so it
- * holds however the path got there — the passthrough above, or an explicit
- * `-b /proc:/proc`, which otherwise would have handed the guest the host's
- * whole process list. Every path syscall funnels through cng_fs_translate, so
- * this one check covers open/stat/readlink/execve and the *at forms alike.
+/* The hidden-process view: a numeric entry of the host's real /proc that is no
+ * guest process, nor a thread of one, must appear not to exist, so the guest
+ * sees only its own session. The test is on the RESOLVED HOST path, not on the
+ * guest one, so it holds however the path got there — the passthrough above, or
+ * an explicit `-b /proc:/proc`, which otherwise would have handed the guest the
+ * host's whole process list. Every path syscall funnels through
+ * cng_fs_translate, so this one check covers open/stat/readlink/execve and the
+ * *at forms alike.
  *
  * Non-numeric names (self, sys, net, version, ...) are global or virtualized
  * elsewhere, and always pass through. */
@@ -328,7 +329,7 @@ static int host_proc_hidden(const char *host) {
         if (pid > 0x7fffffff)
             return 0;
     }
-    return !cng_procreg_has((int)pid);
+    return !cng_procreg_owner((int)pid);
 }
 
 /* Redirect a hidden process's path to /proc/0, which never exists: pid 0 is the
@@ -421,7 +422,7 @@ static int canon_host_root(char *dst, size_t dstsz, const char *src) {
     long fd = sys_openat(CNG_AT_FDCWD, src, CNG_O_PATH | CNG_O_CLOEXEC, 0);
     if (fd >= 0) {
         char link[40], real[CNG_PATH_MAX];
-        cng_snprintf(link, sizeof link, "/proc/self/fd/%d", (int)fd);
+        cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, (int)fd);
         long n = sys_readlinkat(CNG_AT_FDCWD, link, real, sizeof real - 1);
         int named = 0;
         if (n > 0 && (size_t)n < sizeof real && real[0] == '/') {

@@ -1,0 +1,13 @@
+# VmSize, VmData and the stat fields of the code, the strings and the break are the host process's
+1,2c1,2
+< size_agrees=1
+< data_agrees=1
+---
+> size_agrees=0
+> data_agrees=0
+6,7c6,7
+< code_span=1
+< argenv=1
+---
+> code_span=0
+> argenv=0

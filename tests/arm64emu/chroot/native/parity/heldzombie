@@ -1,0 +1,51 @@
+# a traced child that died is its parent's to reap at once, not when its tracer has: the zombie is the kernel's
+2c2
+<   before: wait(child)=nothing yet, wait(any)=nothing yet, waitid look=nothing, notices=0
+---
+>   before: wait(child)=the child, exited 5, wait(any)=nothing yet, waitid look=nothing, notices=1
+5c5
+<   wait(child)=the child, exited 5
+---
+>   wait(child)=ECHILD
+7c7
+<   before: wait(child)=nothing yet, wait(any)=nothing yet, waitid look=nothing, notices=0
+---
+>   before: wait(child)=the child, exited 5, wait(any)=nothing yet, waitid look=nothing, notices=1
+10c10
+<   wait(child)=the child, exited 5
+---
+>   wait(child)=ECHILD
+12c12
+<   before: wait(child)=nothing yet, wait(any)=nothing yet, waitid look=nothing, notices=0
+---
+>   before: wait(child)=the child, exited 5, wait(any)=nothing yet, waitid look=nothing, notices=1
+15c15
+<   wait(child)=the child, exited 5
+---
+>   wait(child)=ECHILD
+17c17
+<   before: wait(child)=nothing yet, wait(any)=nothing yet, waitid look=nothing, notices=0
+---
+>   before: wait(child)=the child, killed by 9, wait(any)=nothing yet, waitid look=nothing, notices=1
+20c20
+<   wait(child)=the child, killed by 9
+---
+>   wait(child)=ECHILD
+22c22
+<   wait(child)=the child, exited 5, after the tracer's reap
+---
+>   wait(child)=the child, exited 5, at once
+25c25
+<   before: pending=0, signalfd empty
+---
+>   before: pending=1, signalfd readable
+30c30
+<   wait(child)=ECHILD, after the tracer's reap
+---
+>   wait(child)=ECHILD, at once
+33,34c33,34
+<   parent before the tracer: nothing yet
+<   parent: the child, exited 6, after the tracer's reap
+---
+>   parent before the tracer: the child, exited 6
+>   parent: ECHILD, at once

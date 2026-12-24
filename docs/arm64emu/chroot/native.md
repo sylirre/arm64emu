@@ -172,6 +172,37 @@ a backstop). This single component also:
 3. lets the in-process interception survive `execve` (we emulate `execve` by
    re-running the loader while keeping our monitor resident).
 
+**The stack grows** as the one a kernel makes does (`loader/stack.c`): a
+`MAP_GROWSDOWN` mapping of what the strings and the vectors need plus 128 KiB,
+whose growth stops at the `RLIMIT_STACK` of the moment. What such a mapping
+wants is free space below it that nothing else is given, and a process has
+some: its mmap area ends well below its stack. `cng_stack_room` finds that room
+around arm64emu's own stack once, at the start, and the programs' stacks go to
+four slots of it in turn, since an exec builds the new one while the old is
+still mapped. Without such a room, or with every slot taken, the stack is a
+fixed mapping of 64 MiB with a guard below it. It is executable where the
+program's `PT_GNU_STACK` asks for that, and `mprotect(PROT_GROWSDOWN)` on it is
+the kernel's own, or, on the fixed one, answered for (`stack_growsdown`).
+
+**What `/proc/self/maps` says of it all** is what the kernel would have said:
+the segments the anonymous strategy copied in are named for their files, with
+the offset, device and inode, a line of the kernel's cut up where the copies
+begin and end (`cng_execmap_file`, `maps_image`); `[stack]` is the mapping the
+arguments are in and `[heap]` the emulated break's, and the host's own are left
+out.
+
+**An emulated exec leaves what an exec leaves.** The personality loses
+`READ_IMPLIES_EXEC`, and what a set-id exec takes away; the tagged-address ABI
+goes off; the comm is the name exec'd (a script's, a symlink's own); the robust
+futexes the thread holds are handed on (`cng_robust_release`); ignored
+dispositions stay, without their flags and mask, and pending signals are kept
+where `rt_sigaction` would have dropped them (`cng_sig_set_keep`); a set-id bit
+counts only without `no_new_privs`, set-gid only with group execute, and
+`AT_SECURE` says so. A thread that execs takes its own pending signals, its
+personality and its `no_new_privs` to the leader that carries the exec. The
+argument list is measured by the kernel's rule and refused in its order
+(`exec_arg_room`), and a `#!` line is read as `load_script` reads it.
+
 ### Shared component 2 — path translation core
 
 The well-trodden `proot`-equivalent logic, independent of interception
@@ -500,7 +531,8 @@ a robust list, a clear_child_tid) and takes what the clone asked for
 guest's robust list and clear_child_tid stay the kernel's, untrapped, so the
 kernel processes them when the thread dies however it dies. A thread's exit is
 trapped and unwinds to its start routine, for the libc to end the thread as it
-ends its own -- the leader's is the kernel's, its code being the group's -- and
+ends its own -- the leader's is the kernel's, its code being the group's, and
+the last thread's is made an `exit_group`, whose code the parent is told -- and
 an exec's de_thread ends its siblings the same way. A thread holds SIGSYS off
 from the unwind to its end, and a new one from before its pthread_create until
 the `rt_sigreturn` into the guest -- its parent until it has said how the start
@@ -871,6 +903,63 @@ handler asks the kernel with a call only the filter in question traps.
 - `execmem` denied → no in-process path exists on a true `noexec` mount; the
   preflight finds that out before the point of no return, and the emulator,
   which reads guest code as data, runs the guest there.
+
+- A guest's `CLONE_VFORK|CLONE_VM` cannot share the address space, whose child
+  would run the monitor on its parent's memory → it is a fork whose parent
+  waits, as the kernel's does, until the child has exec'd or exited, and stores
+  what the child wrote meanwhile (`monitor/vfork.c`): the child finds the
+  private pages it has stored to in `/proc/self/pagemap` and hands them over
+  through a shared box. Of a parent with other threads, which run on and store
+  things of their own, it is the calling thread's frames alone. What only a
+  shared address space would show (an mmap or an munmap in the child, a page
+  marked `MADV_WIPEONFORK` or `MADV_DONTFORK`) stays the child's.
+- A fork copies the descriptor table, and in it whatever the monitor has open
+  for another thread's call → a path call served in the handler, which is over
+  soon, runs in a window the fork waits for the end of, and a descriptor held
+  for as long as a call blocks is on a list the child closes from
+  (`monitor/pin.c`, `cng_fdwin_enter`, `cng_ownfd_add`).
+- A pin takes a number or two in the guest's own table, which can be full → the
+  pin is then held by a process forked for it, whose copy of the table has
+  room, and reached through that one's `/proc/<pid>/fd` (`monitor/pin.c`, "a
+  full table"). An `openat` with one free number gets it.
+- `/proc/self/fd` is the table of the process's *first* thread → where a thread
+  has one of its own (a clone without `CLONE_FILES`, `unshare(CLONE_FILES)`),
+  every descriptor of ours is named by `/proc/thread-self/fd` from then on
+  (`cng_g_fd_dir`). A link read in the wrong table would name another file, and
+  the resolver believes it.
+- A trap's `SIGSYS` makes the kernel look for a *synchronous* signal queued on
+  the thread first, and it goes by the number and a positive `si_code` alone,
+  not by the mask (`dequeue_synchronous_signal`) → a `SIGSEGV` a thread has
+  queued to itself with a fault's code while it blocks it is delivered at its
+  next trapped call, blocked or not. Nothing of ours can take that back; a
+  crash handler, which queues one so and returns, never sees it. Queued to the
+  process it stays where it is
+  (`tests/arm64emu/chroot/fixtures/faultqueue.c`).
+
+## Where the tier and the emulator differ
+
+A guest is not to notice which tier runs it, and the suite's M30 asks both the
+same: every C test of chroot mode's suite and every self-checking fixture runs
+under each, and the two must print the same. What still differs is listed in
+`tests/arm64emu/chroot/native/parity/`, a file per test: its reason, then the
+exact difference. In short:
+
+* the tier has no mounts of its own (`umount2` is `ENOSYS`), and refuses a
+  guest's seccomp filter, which would judge the monitor's calls as well;
+* a tracer is told of its tracee's stops by a `SIGCHLD` with no `CLD_*` siginfo,
+  since the kernel lets no process queue another one; a tracee that dies is its
+  real parent's to reap at once; and a tracee's death by `SIGKILL` is found by
+  its tracer's wait, not announced;
+* `VmSize`, `VmData`, `VmStk` and the addresses in `/proc/self/stat` are the
+  host process's;
+* a synthesized `/proc` file is a memfd to `mmap`, `copy_file_range` and
+  `FICLONE`;
+* `process_vm_readv` of a stack's unmapped rest grows it, the caller being the
+  process itself; and a clone child keeps its exit signal over an exec;
+* on Android, what the app filter and SELinux refuse the process is refused the
+  guest where nothing traps it or a libc is meant to fall back: `faccessat2`,
+  the robust list calls, a second open of a memfd, a user namespace, two
+  ioctls (`FIONREAD`, `SIOCOUTQ`) on the netlink stand-in.
 
 ## Build & test
 

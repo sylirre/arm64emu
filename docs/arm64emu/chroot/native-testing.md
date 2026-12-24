@@ -86,6 +86,9 @@ expected failure:
   session, so m27 asks the host once, outside the monitor, and judges only the
   forced rows there. Android 8's list lacks `TCSETSF` too (`tcsetattr` with
   `TCSAFLUSH`), answered from `TCFLSH` and `TCSETSW` (`ARM64EMU_TCSETSF_FORCE_DENY=1`).
+  The rest of a terminal's requests (`tcgetpgrp`, `tcdrain`, `tcflow`, ...) are
+  refused the same way, and trapped where the host is found to do it;
+  `ARM64EMU_TTYIOCTL_FORCE_DENY=1` does it anywhere.
   Android 15's is shorter still for what is no terminal, where a kernel says
   `ENOTTY` to all of them: on a pipe `TCGETS` alone, on a directory none at
   all. The monitor's fallbacks take a refused `TCGETS` on what is no
@@ -161,6 +164,30 @@ copy the tarball into `downloads/` yourself; with `ARM64EMU_NATIVE_ROOTFS_FETCH=
 legs skip instead of trying the network. CI (the `native` job of
 `.github/workflows/arm64emu.yml`, on a hosted Linux AArch64 runner) caches
 `downloads/` between runs.
+
+## The same answers as the emulator (M30)
+
+`m30_parity.sh` runs every C test of chroot mode's suite
+(`tests/arm64emu/chroot/c`) and every fixture that suite judges by its output
+alone (its `check_fixture` lines) twice, under the emulator and under
+`--native`, each in a fresh rootfs, and wants the same output and status. What
+is *right* is the chroot suite's business, which holds the emulator to its
+oracle; a new test there is asked of the tier too, with nothing to add here. The
+items are `parity-c/NAME` and `parity-fixture/NAME`:
+
+```sh
+ARM64EMU_TEST_ONLY='parity-c/fd* parity-fixture/threadfiles' make test-arm64emu-chroot-native
+```
+
+A difference is a bug of the tier's until it is shown to be none. One that has
+to stay is a file `tests/arm64emu/chroot/native/parity/NAME`: `# ` and the
+reason, then the exact output of `diff EMULATOR TIER`. `NAME.termux` takes its
+place on Android. A listed row that changes fails, and so does one that agrees
+after all (off Android, whose devices differ among themselves). On an AArch64
+host the tests in `M30_KERNEL`, which ask the kernel for what is its own (an
+errno that came or went with a version, the CPU's id), are run once more on it
+by themselves, and a row may be its answer; those in `M30_STATIC` read their own
+ELF file and are left out where guests are dynamic.
 
 ## Adding a milestone script
 

@@ -1,0 +1,15 @@
+# a synthesized /proc file is a memfd to FICLONE
+5,6c5,6
+< maps<-m1=EXDEV/EXDEV
+< m1<-maps=EXDEV/EXDEV
+---
+> maps<-m1=EBADF/EBADF
+> m1<-maps=EOPNOTSUPP/EOPNOTSUPP
+12c12
+< maps<-comm=EBADF/EBADF
+---
+> maps<-comm=EXDEV/EXDEV
+17c17
+< comm<-maps=EOPNOTSUPP/EOPNOTSUPP
+---
+> comm<-maps=EXDEV/EXDEV

@@ -1,0 +1,45 @@
+# a synthesized /proc file is a memfd to mmap and copy_file_range, and an app gets no user namespace
+1,2c1,2
+< unshare=0
+< uid_ro_open=1
+---
+> unshare=EINVAL
+> uid_ro_open=0
+7,10c7,10
+< uid_ro_read=0
+< sg_pwritev=5
+< sg_readback=deny
+< gid_wo_open=1
+---
+> uid_ro_read=EBADF
+> sg_pwritev=EBADF
+> sg_readback=empty
+> gid_wo_open=0
+13,17c13,17
+< gid_wo_write=9
+< gid_readback=         0       1000          1
+< uid_rw_read=0
+< uid_rw_write=9
+< uid_rw_readback=         0       1000          1
+---
+> gid_wo_write=EBADF
+> gid_readback=empty
+> uid_rw_read=EBADF
+> uid_rw_write=EBADF
+> uid_rw_readback=empty
+23,24c23,24
+< maps_cfr=EBADF
+< maps_mmap=ENODEV
+---
+> maps_cfr=EINVAL
+> maps_mmap=mapped
+26,29c26,29
+< gid_wo_sendfile=EINVAL
+< gid_wo_cfr=EXDEV
+< gid_wo_mmap=EACCES
+< loadavg_mmap=EIO
+---
+> gid_wo_sendfile=EBADF
+> gid_wo_cfr=EBADF
+> gid_wo_mmap=EBADF
+> loadavg_mmap=mapped

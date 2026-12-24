@@ -21,6 +21,7 @@
  */
 #include "cng/broker.h"
 #include "cng/monitor.h"
+#include "cng/pin.h"
 #include "cng/rt.h"
 #include "cng/shm.h"
 #include "cng/syscall.h"
@@ -66,6 +67,7 @@ static long ipc_wait_rpc(struct cng_breq *q, const void *payload, u64 plen,
     int s = cng_broker_open(q);
     if (s < 0)
         return -EIDRM;
+    cng_ownfd_add(s); /* for as long as this sleeps */
     struct cng_timeval tv0 = {0, 0}; /* drop the 2 s default: this may sleep */
     CNG_SYS(__NR_setsockopt, s, CNG_SOL_SOCKET, CNG_SO_RCVTIMEO, &tv0,
             sizeof tv0, 0);
@@ -119,6 +121,7 @@ static long ipc_wait_rpc(struct cng_breq *q, const void *payload, u64 plen,
             ret = -EIDRM;
     }
 out:
+    cng_ownfd_del(s);
     sys_close(s);
     return ret;
 }

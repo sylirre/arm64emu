@@ -131,7 +131,7 @@ static int hexval(char c) {
 #define MAPS_LINE 96
 
 static int maps_line(const char *line, unsigned long *lo, unsigned long *hi,
-                     const char **path) {
+                     const char **perms, const char **path) {
     const char *p = line;
     unsigned long a = 0, b = 0;
     int n = 0, v;
@@ -147,6 +147,12 @@ static int maps_line(const char *line, unsigned long *lo, unsigned long *hi,
         b = (b << 4) | (unsigned)v;
     if (!n || b <= a)
         return -1;
+    while (*p == ' ')
+        p++;
+    for (n = 0; n < 4; n++)
+        if (!p[n])
+            return -1;
+    *perms = p;
     /* Past the four remaining fixed fields (perms, offset, dev, inode) to the
      * pathname column, which is what is left once the run of spaces ends. */
     int field = 0;
@@ -165,9 +171,10 @@ static int maps_line(const char *line, unsigned long *lo, unsigned long *hi,
     return 0;
 }
 
-int cng_maps_walk(int (*fn)(unsigned long lo, unsigned long hi,
-                            const char *path, void *ctx),
-                  void *ctx) {
+int cng_maps_walk_perms(int (*fn)(unsigned long lo, unsigned long hi,
+                                  const char *perms, const char *path,
+                                  void *ctx),
+                        void *ctx) {
     long fd = sys_openat(CNG_AT_FDCWD, "/proc/self/maps",
                          CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
     if (fd < 0)
@@ -188,8 +195,9 @@ int cng_maps_walk(int (*fn)(unsigned long lo, unsigned long hi,
             line[fill] = '\0';
             fill = 0;
             unsigned long lo, hi;
-            const char *path;
-            if (maps_line(line, &lo, &hi, &path) == 0 && fn(lo, hi, path, ctx))
+            const char *perms, *path;
+            if (maps_line(line, &lo, &hi, &perms, &path) == 0 &&
+                fn(lo, hi, perms, path, ctx))
                 stopped = 1;
         }
         if (stopped)
@@ -197,6 +205,24 @@ int cng_maps_walk(int (*fn)(unsigned long lo, unsigned long hi,
     }
     sys_close((int)fd);
     return stopped ? 1 : 0;
+}
+
+struct walk_plain {
+    int (*fn)(unsigned long lo, unsigned long hi, const char *path, void *ctx);
+    void *ctx;
+};
+static int plain_seen(unsigned long lo, unsigned long hi, const char *perms,
+                      const char *path, void *ctx) {
+    struct walk_plain *w = ctx;
+    (void)perms;
+    return w->fn(lo, hi, path, w->ctx);
+}
+
+int cng_maps_walk(int (*fn)(unsigned long lo, unsigned long hi,
+                            const char *path, void *ctx),
+                  void *ctx) {
+    struct walk_plain w = {fn, ctx};
+    return cng_maps_walk_perms(plain_seen, &w);
 }
 
 /* ---- the floor ----------------------------------------------------------- */

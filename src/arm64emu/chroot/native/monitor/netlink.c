@@ -1559,7 +1559,6 @@ static unsigned mask_of(unsigned char plen) {
 }
 
 int cng_nl_ioctl(int fd, unsigned long req, void *arg, long *out) {
-    (void)fd;
     /* Only the interface-query band is ours, and the filter traps exactly that.
      * It is not the only way in: a tracee's trap-everything filter hands the
      * dispatcher every ioctl the guest makes. Past this point `arg` is an
@@ -1571,6 +1570,15 @@ int cng_nl_ioctl(int fd, unsigned long req, void *arg, long *out) {
         return 0;
     if (!host_blocks())
         return 0; /* the host's own answers and its dumps agree already */
+    /* A question to a socket: any other descriptor has the kernel's own answer,
+     * EBADF or ENOTTY. */
+    int dom;
+    unsigned dlen = sizeof dom;
+    if (CNG_SYS(__NR_getsockopt, fd, CNG_SOL_SOCKET, CNG_SO_DOMAIN, &dom, &dlen,
+                0) < 0) {
+        *out = sys_fcntl(fd, CNG_F_GETFD, 0) < 0 ? -EBADF : -ENOTTY;
+        return 1;
+    }
 
     struct ifview v[32];
     int n = enum_ifviews(v, 32);

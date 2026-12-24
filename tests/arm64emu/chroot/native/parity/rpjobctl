@@ -1,0 +1,107 @@
+# a tracer's and a real parent's job-control notices: the kernel's own, or without a CLD_* siginfo
+6,10d5
+<   tracer sigchld [5 19]
+<   tracer wait tracee stopped=1 sig=19 ev=0
+<   parent: sigchld [5 19 T] wait stopped 19
+<   parent after SIGCONT: sigchld wait continued 0
+<   parent: sigchld wait 0
+11a7,11
+>   parent: sigchld wait 0
+>   tracer wait tracee stopped=1 sig=18 ev=0
+>   parent after SIGCONT: sigchld wait 0
+>   parent: sigchld wait 0
+>   tracer sigchld [0 0]
+17c17
+<   tracer sigchld [4 19]
+---
+>   tracer sigchld [0 0]
+20c20
+<   tracer sigchld [5 19]
+---
+>   tracer sigchld [0 0]
+22,23c22,23
+<   parent: sigchld [5 19 T] wait stopped 19
+<   parent after SIGCONT: sigchld wait continued 0
+---
+>   parent: sigchld [0 0 T] wait 0
+>   parent after SIGCONT: sigchld [0 0 ?] wait 0
+30,32c30,32
+<   parent: sigchld wait 0
+<   tracer sigchld [5 0]
+<   state t
+---
+>   parent: sigchld [6 18 T] wait continued 0
+>   tracer sigchld [0 0]
+>   state S
+37,39c37,39
+<   parent: sigchld wait 0
+<   tracer sigchld [5 0]
+<   state t
+---
+>   parent: sigchld [6 18 T] wait continued 0
+>   tracer sigchld [0 0]
+>   state S
+46c46
+<   tracer sigchld [4 19]
+---
+>   tracer sigchld [0 0]
+48c48
+<   state t
+---
+>   state S
+53,56c53,56
+<   tracer sigchld [5 19]
+<   tracer wait tracee stopped=1 sig=19 ev=0
+<   parent: sigchld [5 19 T] wait stopped 19
+<   parent after SIGCONT: sigchld wait continued 0
+---
+>   tracer sigchld
+>   parent: sigchld wait 0
+>   tracer wait tracee stopped=1 sig=18 ev=0
+>   parent after SIGCONT: sigchld wait 0
+59,61c59,61
+<   tracer sigchld [6 18]
+<   parent: sigchld [6 18 T] wait 0
+<   state t
+---
+>   tracer sigchld
+>   parent: sigchld wait 0
+>   state S
+67c67
+<   tracer sigchld [4 19]
+---
+>   tracer sigchld [0 0]
+69c69
+<   tracer sigchld [5 19]
+---
+>   tracer sigchld [0 0]
+71,72c71,72
+<   parent: sigchld [5 19 T] wait stopped 19
+<   parent after SIGCONT: sigchld wait continued 0
+---
+>   parent: sigchld [0 0 T] wait 0
+>   parent after SIGCONT: sigchld [0 0 ?] wait 0
+75c75
+<   tracer sigchld [6 18]
+---
+>   tracer sigchld [0 0]
+78,79c78,79
+<   parent: sigchld [6 18 T] wait 0
+<   state t
+---
+>   parent: sigchld wait 0
+>   state S
+84,87c84,86
+<   tracer sigchld [5 19]
+<   tracer wait tracee stopped=1 sig=19 ev=0
+<   parent waitid WNOWAIT: 0 code=5 status=19 pid=T
+<   parent waitid: 0 code=5 status=19 pid=T
+---
+>   tracer sigchld
+>   parent waitid WNOWAIT: 0 code=0 status=0 pid=0
+>   parent waitid: 0 code=0 status=0 pid=0
+89c88,89
+<   parent after SIGCONT: sigchld wait continued 0
+---
+>   tracer wait tracee stopped=1 sig=18 ev=0
+>   parent after SIGCONT: sigchld wait 0

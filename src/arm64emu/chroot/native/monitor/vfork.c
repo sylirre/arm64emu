@@ -1,0 +1,316 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Sylirre */
+/* vfork: the parent's wait, and the child's writes.
+ *
+ * A vfork child (CLONE_VM|CLONE_VFORK) runs in its parent's address space until
+ * it execs or exits, and the parent sleeps until then. Ours is a fork
+ * (dispatch.c, cng_clone_convert): the emulated execve would load the new
+ * program over the parent. So the two halves of vfork are put back on top of
+ * it here. Both are what vfork is used for: posix_spawn's child writes the errno
+ * of a failed exec into the parent's frame, and without them a spawn of a
+ * program that does not exist returned 0, and make, cargo or a shell written
+ * over it went on to wait for a child that was never one.
+ *
+ * The two share a box, a MAP_SHARED mapping made before the fork. The parent
+ * sleeps on it; the child, at its exec or its exit, fills it with what it has
+ * written, as often as that takes, and the parent stores the bytes that differ.
+ * A child that dies without a word (a fatal signal) is noticed by the parent's
+ * look at it every few milliseconds.
+ *
+ * What the child has written is asked of the kernel: a private page that a fork
+ * child has stored to is mapped by the child alone, and /proc/self/pagemap says
+ * so (bit 56, Linux 4.2); a page it only read is still its parent's as well.
+ * Where that file is refused, the child sends what it has mapped, up to
+ * VF_BLIND bytes of it, and the parent's comparison finds the difference.
+ *
+ * That holds for a parent of one thread. The other threads of one that has
+ * more go on running, as they do on a kernel, and what they store meanwhile must
+ * not be undone by the child's older copy. For such a parent it is the frames
+ * of the thread that called, VF_SNAP bytes from its stack pointer up, that are
+ * carried, against a copy of them taken before the fork: that is where
+ * posix_spawn's child writes, and a byte is stored only where the child changed
+ * it.
+ *
+ * Not carried: what lies below the parent's stack pointer, which is nobody's
+ * once it returns; a mapping the child makes, unmaps or protects; and the
+ * monitor's own memory, which each of the two has for itself. */
+#include "cng/loader.h"
+#include "cng/monitor.h"
+#include "cng/ownmap.h"
+#include "cng/procreg.h"
+#include "cng/rt.h"
+#include "cng/syscall.h"
+#include "cng/uapi.h"
+
+#define VF_DATA (128UL << 10)
+#define VF_SNAP (64UL << 10)
+#define VF_BLIND (8UL << 20)
+#define VF_BLIND_ONE (1UL << 20)
+
+/* Whose turn it is with the box. */
+enum { VF_CHILD, VF_PARENT, VF_DONE };
+
+struct cng_vfbox {
+    int turn;
+    int parent;         /* its pid, by which the child knows it is there */
+    int vm;             /* CLONE_VM: there is something to carry */
+    int many;           /* the parent has other threads: the snapshot counts */
+    unsigned long sp;   /* the parent's */
+    unsigned long snap; /* bytes of the snapshot */
+    unsigned long fill;
+    unsigned char own[1UL << 16]; /* the parent's page, for its comparison */
+    unsigned char data[VF_DATA];  /* { address, length, bytes } ... */
+    unsigned char was[VF_SNAP];
+};
+struct vf_rec {
+    unsigned long at, len;
+};
+
+/* The box this process, a vfork child, owes its writes to. */
+static struct cng_vfbox *g_box;
+
+static void vf_sleep(int *w, int v) {
+    long ts[2] = {0, 10 * 1000000};
+    CNG_SYS(__NR_futex, w, 0 /* FUTEX_WAIT */, v, ts, 0, 0);
+}
+static void vf_turn(struct cng_vfbox *b, int to) {
+    __atomic_store_n(&b->turn, to, __ATOMIC_RELEASE);
+    CNG_SYS(__NR_futex, &b->turn, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+}
+
+struct cng_vfbox *cng_vfork_begin(int vm, unsigned long sp) {
+    struct cng_vfbox *b =
+        sys_mmap(0, sizeof *b, CNG_PROT_READ | CNG_PROT_WRITE,
+                 CNG_MAP_SHARED | CNG_MAP_ANONYMOUS, -1, 0);
+    if (b == CNG_MAP_FAILED || cng_is_err((long)b))
+        return 0;
+    b->parent = (int)sys_getpid();
+    b->vm = vm;
+    b->sp = sp;
+    b->many = cng_thread_count() > 1;
+    if (vm && b->many) {
+        /* As far up as there is a stack to copy. */
+        unsigned long n = VF_SNAP - (sp & (cng_page_size - 1));
+        while (n && cng_user_copyin(b->was, (void *)sp, n) < 0)
+            n = n > cng_page_size ? n - cng_page_size : 0;
+        b->snap = n;
+    }
+    return b;
+}
+
+void cng_vfork_drop(struct cng_vfbox *b) {
+    if (b)
+        sys_munmap(b, sizeof *b);
+}
+
+void cng_vfork_child(struct cng_vfbox *b) {
+    struct cng_vfbox *old = g_box;
+    g_box = b;
+    cng_vfork_drop(old); /* our parent's, a vfork child itself */
+}
+
+/* ---- the child: what it has written -------------------------------------- */
+
+struct vf_scan {
+    struct cng_vfbox *b;
+    int pm;             /* /proc/self/pagemap, or -1 */
+    int gone;           /* the parent is */
+    unsigned long left; /* of VF_BLIND */
+};
+
+/* Hand the box over and have it back empty. */
+static void vf_hand(struct vf_scan *s) {
+    struct cng_vfbox *b = s->b;
+    if (!b->fill || s->gone)
+        return;
+    vf_turn(b, VF_PARENT);
+    while (__atomic_load_n(&b->turn, __ATOMIC_ACQUIRE) == VF_PARENT) {
+        if (CNG_SYS(__NR_kill, b->parent, 0, 0, 0, 0, 0) == -ESRCH) {
+            s->gone = 1;
+            return;
+        }
+        vf_sleep(&b->turn, VF_PARENT);
+    }
+    b->fill = 0;
+}
+
+static void vf_send(struct vf_scan *s, unsigned long at, unsigned long len) {
+    struct cng_vfbox *b = s->b;
+    struct vf_rec r = {at, len};
+    if (b->fill + sizeof r + len > VF_DATA)
+        vf_hand(s);
+    if (s->gone ||
+        cng_user_copyin(b->data + b->fill + sizeof r, (void *)at, len) < 0)
+        return;
+    memcpy(b->data + b->fill, &r, sizeof r);
+    b->fill += sizeof r + ((len + 15) & ~15UL);
+}
+
+#define PM_PRESENT (1ULL << 63)
+#define PM_SHARED  (1ULL << 61) /* a file's, or shared memory */
+#define PM_ALONE   (1ULL << 56)
+static int pm_get(int fd, unsigned long at, u64 *e, unsigned long n) {
+    return sys_pread64(fd, e, n * 8, (long)(at / cng_page_size * 8)) ==
+           (long)(n * 8);
+}
+
+static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
+                   const char *path, void *ctx) {
+    struct vf_scan *s = ctx;
+    if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p')
+        return 0;
+    if (s->b->sp >= lo && s->b->sp < hi) {
+        /* The parent's stack, from its stack pointer: the first page in part. */
+        unsigned long next = cng_page_down(s->b->sp) + cng_page_size;
+        vf_send(s, s->b->sp, next - s->b->sp);
+        lo = next;
+    } else if (!cng_guest_mapping(lo, hi, path)) {
+        return 0;
+    }
+    unsigned long pg = cng_page_size;
+    if (s->pm < 0) {
+        for (unsigned long at = lo;
+             at < hi && at - lo < VF_BLIND_ONE && s->left >= pg; at += pg) {
+            vf_send(s, at, pg);
+            s->left -= pg;
+        }
+        return s->gone;
+    }
+    u64 e[256];
+    for (unsigned long at = lo; at < hi && !s->gone;) {
+        unsigned long n = (hi - at) / pg;
+        if (n > sizeof e / sizeof *e)
+            n = sizeof e / sizeof *e;
+        if (!pm_get(s->pm, at, e, n))
+            break;
+        for (unsigned long i = 0; i < n; i++)
+            if ((e[i] & (PM_PRESENT | PM_ALONE | PM_SHARED)) ==
+                (PM_PRESENT | PM_ALONE))
+                vf_send(s, at + i * pg, pg);
+        at += n * pg;
+    }
+    return s->gone;
+}
+
+/* The pagemap, where it tells a page of the child's own from a shared one. */
+static int vf_pagemap(struct cng_vfbox *b) {
+    long fd = sys_openat(CNG_AT_FDCWD, "/proc/self/pagemap",
+                         CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    u64 mine, shared;
+    __atomic_store_n(&g_box, b, __ATOMIC_RELAXED); /* written, hence alone */
+    if (pm_get((int)fd, (unsigned long)&g_box, &mine, 1) &&
+        pm_get((int)fd, (unsigned long)b, &shared, 1) &&
+        (mine & (PM_PRESENT | PM_ALONE | PM_SHARED)) == (PM_PRESENT | PM_ALONE) &&
+        (shared & PM_SHARED))
+        return (int)fd;
+    sys_close((int)fd);
+    return -1;
+}
+
+void cng_vfork_flush(int done) {
+    struct cng_vfbox *b = g_box;
+    if (!b)
+        return;
+    struct vf_scan s = {b, -1, 0, VF_BLIND};
+    b->fill = 0;
+    if (b->vm && b->many) {
+        for (unsigned long at = 0; at < b->snap && !s.gone; at += 4096)
+            vf_send(&s, b->sp + at, b->snap - at < 4096 ? b->snap - at : 4096);
+    } else if (b->vm) {
+        s.pm = vf_pagemap(b);
+        cng_maps_walk_perms(vf_seen, &s);
+        if (s.pm >= 0)
+            sys_close(s.pm);
+    }
+    if (!done) {
+        vf_hand(&s);
+        return;
+    }
+    g_box = 0;
+    vf_turn(b, VF_DONE); /* what is left in it is the parent's to read */
+    cng_vfork_drop(b);
+}
+
+/* ---- the parent ----------------------------------------------------------- */
+
+/* `len` bytes at `at` in the child: stored where they differ from what is here
+ * (and, with other threads about, from what was here at the fork). Runs with
+ * less than a cache line between them go in one, but not over a byte that may be
+ * another thread's. */
+static void vf_store(struct cng_vfbox *b, unsigned long at,
+                     const unsigned char *src, unsigned long len) {
+    const unsigned char *was = 0;
+    if (b->many) {
+        if (at < b->sp || at + len > b->sp + b->snap)
+            return;
+        was = b->was + (at - b->sp);
+    }
+    if (len > sizeof b->own || cng_user_copyin(b->own, (void *)at, len) < 0)
+        return; /* not mapped here, or not any more */
+    const unsigned char *ref = was ? was : b->own;
+    for (unsigned long i = 0; i < len;) {
+        if (src[i] == ref[i]) {
+            i++;
+            continue;
+        }
+        unsigned long end = i + 1, same = 0;
+        for (unsigned long j = end; j < len && same < (was ? 1 : 64); j++) {
+            if (src[j] == ref[j]) {
+                same++;
+            } else {
+                same = 0;
+                end = j + 1;
+            }
+        }
+        cng_user_copyout((void *)(at + i), src + i, end - i);
+        i = end;
+    }
+}
+
+static void vf_apply(struct cng_vfbox *b) {
+    for (unsigned long o = 0; o < b->fill;) {
+        struct vf_rec r;
+        memcpy(&r, b->data + o, sizeof r);
+        vf_store(b, r.at, b->data + o + sizeof r, r.len);
+        o += sizeof r + ((r.len + 15) & ~15UL);
+    }
+}
+
+/* Has `pid` exited? Looked at, not reaped: the guest's wait gets it. */
+static int vf_child_gone(int pid) {
+    int si[32] = {0};
+    long r = CNG_SYS(__NR_waitid, 1 /* P_PID */, pid, si,
+                     0x01000000 | 0x40000000 | 4 | 1
+                     /* WNOWAIT | __WALL | WEXITED | WNOHANG */, 0, 0);
+    if (r == 0)
+        return si[0] != 0; /* si_signo: SIGCHLD */
+    /* Not ours to wait for (CLONE_PARENT), or reaped by the kernel already. */
+    int zombie = 0;
+    return !cng_proc_starttime(pid, &zombie) || zombie;
+}
+
+void cng_vfork_wait(struct cng_vfbox *b, int pid) {
+    if (!b)
+        return;
+    for (;;) {
+        int t = __atomic_load_n(&b->turn, __ATOMIC_ACQUIRE);
+        if (t != VF_CHILD && b->vm)
+            vf_apply(b);
+        if (t == VF_DONE)
+            break;
+        if (t == VF_PARENT) {
+            vf_turn(b, VF_CHILD);
+            continue;
+        }
+        if (cng_dethread_doomed()) /* a sibling's exec: the wait is killable */
+            cng_dethread_die();
+        vf_sleep(&b->turn, VF_CHILD);
+        if (__atomic_load_n(&b->turn, __ATOMIC_ACQUIRE) == VF_CHILD &&
+            vf_child_gone(pid) &&
+            __atomic_load_n(&b->turn, __ATOMIC_ACQUIRE) == VF_CHILD)
+            break;
+    }
+    cng_vfork_drop(b);
+}

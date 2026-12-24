@@ -84,6 +84,9 @@ void cng_procfs_init(void);
  * guest's. */
 void cng_procfs_publish_stack(unsigned long guest_sp);
 
+/* The process's comm, from the name its program was exec'd by. */
+void cng_set_comm(const char *execfn);
+
 /* If `canon` (a canonical guest path) names a synthesized file, open the guest
  * view: returns 1 with *ret set to a host fd or -errno; returns 0 to let the
  * caller fall through to the host. `gflags` are the guest's open flags. */
@@ -149,7 +152,7 @@ int cng_procfs_synth_statx(const char *canon, int follow, unsigned flags,
                            unsigned mask, void *statx);
 int cng_procfs_synth_fd_statx(int fd, unsigned flags, unsigned mask,
                               void *statx);
-int cng_procfs_synth_access(const char *canon, int mode, int follow);
+int cng_procfs_synth_access(const char *canon, int mode, int follow, int root);
 
 /* ARM64EMU_PROCSYNTH_FORCE_STAT_DENY=1: make every stat-family call on a synthesized name
  * behave as if the host had refused it, which Android does and a test host does

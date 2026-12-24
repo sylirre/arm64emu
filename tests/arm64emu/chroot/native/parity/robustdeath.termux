@@ -1,0 +1,14 @@
+# the robust list calls are ENOSYS: Android's filter refuses them
+1,10c1
+< thread_exit: ownerdead ownerdead
+< thread_clean: locked
+< child_exit: ownerdead
+< child_sigsegv: ownerdead signaled=1
+< child_sigterm: ownerdead signaled=1
+< child_exec: ownerdead exited=1
+< sibling_at_exit_group: ownerdead
+< woken_waiter: ownerdead
+< done
+< rc=0
+---
+> rc=124

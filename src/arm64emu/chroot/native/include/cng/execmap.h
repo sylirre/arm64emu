@@ -44,6 +44,17 @@ void cng_execmap_images(const struct cng_loaded *prog,
 /* Does [addr, addr+len) touch one of those copies? */
 int cng_execmap_copied(unsigned long addr, unsigned long len);
 
+/* The file `addr` would be a mapping of, had the kernel loaded the image: 1,
+ * with where its range ends in *end, the file's offset at `addr`, its device
+ * and inode, and its guest name ("" where there is none); 0 for an address in
+ * no copy, with where the next one begins in *end (~0 for no more). */
+struct cng_execmap_file {
+    unsigned long off, dev, ino;
+    const char *name;
+};
+int cng_execmap_file(unsigned long addr, unsigned long *end,
+                     struct cng_execmap_file *f);
+
 /* mremap(2) with MREMAP_DONTUNMAP on a range that does: the move a file
  * mapping makes, which leaves the file's bytes at the old address where an
  * anonymous one leaves zero-fill. Returns what the kernel returns. */

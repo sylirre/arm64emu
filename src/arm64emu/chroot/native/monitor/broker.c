@@ -805,6 +805,10 @@ static s32 shm_do_get(const struct cng_breq *q) {
     if (q->size == 0 ||
         q->size > (u64)0x7fffffffffffffffULL - (cng_page_size - 1))
         return -EINVAL;
+    /* One larger than any address space can never be attached, and the kernel
+     * answers ENOMEM for it: it accounts the segment's pages up front. */
+    if (q->size > (u64)1 << 48)
+        return -ENOMEM;
     int slot = -1;
     for (int i = 0; i < SHM_SEG_MAX; i++)
         if (!g_seg[i].used) {

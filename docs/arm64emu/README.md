@@ -728,6 +728,12 @@ environment is the emulator's (see `-E`).
   through the monitor (a tracer's, a tracee's).
 - **POSIX message queues** answer `ENOSYS`, as on Android: an mq name is not a
   path, so nothing scopes it to the rootfs.
+- **A guest's own seccomp filter** is refused (`seccomp(2)` is `ENOSYS`): it
+  would judge the monitor's calls as well. There are no faked mounts either:
+  `mount`, `umount2` and `pivot_root` are `ENOSYS`.
+- What else a program can tell the two apart by is a short list
+  ([chroot/native.md](chroot/native.md#where-the-tier-and-the-emulator-differ));
+  the suite asks both the same questions and holds them to it.
 - **Sessions are each tier's own**: a `--shared-proc` registry and the System V
   IPC namespace of an emulated session and a native one do not meet. The
   hardlink groups `-l` keeps on disk are one format.

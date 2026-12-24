@@ -1,0 +1,25 @@
+# a tracer's notices carry no CLD_* siginfo: the kernel lets no other process queue one
+2,6c2,6
+<   attach stop: [4 19 tracee]
+<   syscall stop: [4 5 tracee]
+<   signal stop: [4 10 tracee]
+<   group stop: [5 19 tracee]
+<   death: [1 7 tracee] times ok
+---
+>   attach stop: [0 0 tracee]
+>   syscall stop: [0 0 tracee]
+>   signal stop: [0 0 tracee]
+>   group stop: [0 0 tracee]
+>   death: [0 0 tracee] times WRONG
+8,12c8,12
+<   attach stop: none
+<   syscall stop: none
+<   signal stop: none
+<   group stop: none
+<   death: [1 7 tracee] times ok
+---
+>   attach stop: [0 0 tracee]
+>   syscall stop: [0 0 tracee]
+>   signal stop: [0 0 tracee]
+>   group stop: [0 0 tracee]
+>   death: [0 0 tracee] times WRONG

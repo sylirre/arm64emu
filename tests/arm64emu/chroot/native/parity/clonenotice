@@ -1,0 +1,9 @@
+# the exit signal of a clone child outlasts its exec: the tier's exec keeps the kernel's task
+19c19
+< after exec: SIGCHLD=1 code=2 from the child=1, SIGUSR2=0
+---
+> after exec: SIGCHLD=0 code=0 from the child=0, SIGUSR2=1
+22c22
+< after exec, SIGCHLD ignored: usr2=0, __WCLONE wait: ECHILD
+---
+> after exec, SIGCHLD ignored: usr2=1, __WCLONE wait: found

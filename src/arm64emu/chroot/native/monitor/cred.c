@@ -177,28 +177,37 @@ void cng_cred_setup(unsigned host_uid, unsigned host_gid) {
     cng_cred_seed();
 }
 
-void cng_cred_exec(const char *host) {
+/* Which set-id bits of `host` count, and the ids they give (bprm_fill_uid):
+ * neither under no_new_privs, which is the whole of that flag's promise -- a
+ * sandbox sets it and then runs whatever it holds, a setuid su included -- and
+ * S_ISGID with group execute only. The ids are the file's visible ones: the
+ * remapped owner, or root under the flags. */
+void cng_cred_judge(const char *host, struct cng_exec_ids *x) {
+    memset(x, 0, sizeof *x);
+    unsigned char st[128]; /* AArch64 struct stat is 128 bytes */
+    if (cng_nnp_get() ||
+        cng_syscall6(CNG_AT_FDCWD, (long)host, (long)st, 0, 0, 0,
+                     __NR_newfstatat) != 0)
+        return;
+    unsigned mode = *(unsigned *)(st + ST_MODE_OFF);
+    if ((mode & CNG_S_IFMT) != CNG_S_IFREG)
+        return;
+    x->setuid = (mode & CNG_S_ISUID) != 0;
+    x->setgid = (mode & CNG_S_ISGID) && (mode & CNG_S_IXGRP);
+    x->euid = cng_exec_vis_uid(*(unsigned *)(st + ST_UID_OFF), mode);
+    x->egid = cng_exec_vis_gid(*(unsigned *)(st + ST_GID_OFF), mode);
+}
+
+void cng_cred_exec(const struct cng_exec_ids *x) {
     if (!cng_g_fake_id)
         return;
     struct cng_cred_write w;
     struct cng_cred *c = cng_cred_write_begin(&w);
-    if (host && (cng_g_setuid_root || cng_g_setgid_root)) {
-        unsigned char st[128]; /* AArch64 struct stat is 128 bytes */
-        if (cng_syscall6(CNG_AT_FDCWD, (long)host, (long)st, 0, 0, 0,
-                         __NR_newfstatat) == 0) {
-            unsigned mode = *(unsigned *)(st + ST_MODE_OFF);
-            /* setuid/setgid-on-exec: effective, saved, and fs id take the
-             * file's visible owner/group, which cng_exec_vis_* reports as 0 for
-             * a setuid/setgid regular file under the flags. ruid/rgid (the
-             * caller's real id) are unchanged. */
-            if (cng_g_setuid_root && (mode & CNG_S_ISUID) &&
-                (mode & CNG_S_IFMT) == CNG_S_IFREG)
-                c->euid = cng_exec_vis_uid(*(unsigned *)(st + ST_UID_OFF), mode);
-            if (cng_g_setgid_root && (mode & CNG_S_ISGID) &&
-                (mode & CNG_S_IFMT) == CNG_S_IFREG)
-                c->egid = cng_exec_vis_gid(*(unsigned *)(st + ST_GID_OFF), mode);
-        }
-    }
+    /* ruid/rgid, the caller's real ids, are unchanged. */
+    if (x->setuid)
+        c->euid = x->euid;
+    if (x->setgid)
+        c->egid = x->egid;
     /* Every exec resets the saved set-ids to the effective ones, set-id bit or
      * not, and that is the rule that makes a privilege drop permanent. Skipping
      * it left a saved 0 in place across the exec: a program that had been
@@ -207,9 +216,8 @@ void cng_cred_exec(const char *host) {
      * handed the new program a root it could still take. The kernel closes that
      * at the exec; here the chain went on carrying it.
      *
-     * Runs whatever the flags are, since it is the exec that does this and not
-     * the set-id bit, and outside the stat above, whose failure must not skip
-     * it either. */
+     * Runs whatever the bits are, since it is the exec that does this and not
+     * the set-id bit. */
     c->suid = c->fsuid = c->euid;
     c->sgid = c->fsgid = c->egid;
     cng_cred_write_end(&w, 1);

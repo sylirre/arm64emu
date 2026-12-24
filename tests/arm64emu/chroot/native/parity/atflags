@@ -1,0 +1,17 @@
+# umount2 is ENOSYS: the tier has no mounts of its own
+58,64c58,64
+< umount2 0x10            = -22
+< umount2 0x10 nonexist   = -22
+< umount2 nonexist        = -2
+< umount2 bad path        = -14
+< umount2 / DETACH        = -1
+< umount2 file            = -1
+< umount2 link NOFOLLOW   = -1
+---
+> umount2 0x10            = -38
+> umount2 0x10 nonexist   = -38
+> umount2 nonexist        = -38
+> umount2 bad path        = -38
+> umount2 / DETACH        = -38
+> umount2 file            = -38
+> umount2 link NOFOLLOW   = -38

@@ -262,10 +262,11 @@ int cng_l2s_statx(const char *host, void *statxbuf, unsigned mask,
     return 1;
 }
 
-/* "/proc/self/fd/<fd>" into `link` (>= 32). */
+/* "/proc/self/fd/<fd>" (cng_g_fd_dir) into `link` (>= 40). */
 static void fd_link(long fd, char *link, size_t sz) {
     char *p = link, *end = link + sz - 1;
-    p += cng_strlcpy(p, "/proc/self/fd/", (size_t)(end - p) + 1);
+    p += cng_strlcpy(p, cng_g_fd_dir, (size_t)(end - p) + 1);
+    *p++ = '/';
     /* int arg: the x-register's top half may be dirty (glibc). */
     unsigned v = (unsigned)(int)fd;
     char tmp[12];

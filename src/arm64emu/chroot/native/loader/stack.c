@@ -11,18 +11,27 @@
 #include "cng/elf.h"
 #include "cng/loader.h"
 #include "cng/monitor.h"
+#include "cng/ownmap.h"
 #include "cng/rt.h"
 #include "cng/syscall.h"
 #include "cng/uapi.h"
 
-/* Generous fixed stack for each loaded program. A real main-thread stack grows
- * on demand to RLIMIT_STACK; ours is a fixed anonymous mapping, so size it well
- * above the common 8 MiB rlimit that recursion-heavy tools (e.g. gcc's cc1) size
- * themselves against. It is virtual — only touched pages commit.
- * (CNG_GUEST_STACK_SIZE in loader.h: the argv/envp bound is derived from it, the
- * way the kernel derives ARG_MAX from RLIMIT_STACK.)
+/* Each loaded program's stack is one the kernel grows on demand, like the one it
+ * makes for an exec: a MAP_GROWSDOWN mapping, whose growth stops at the
+ * RLIMIT_STACK of the moment and keeps the kernel's gap to what is below. What
+ * it needs is an address with free space under it that nothing else is given,
+ * and there is one: a process's mmap area ends well below its stack, by the
+ * larger of RLIMIT_STACK and 128 MiB, and by the bits the two are randomized by
+ * besides. cng_stack_room finds that gap around arm64emu's own stack once, at
+ * the start; the stacks go to slots of it, since an exec builds the new one
+ * while the old is still mapped (cng_exec_generation).
  *
- * Below it, a guard. The kernel keeps stack_guard_gap — 256 pages — of nothing
+ * Where there is no such room -- a layout of another kind, every slot taken --
+ * the stack is a generous fixed mapping instead, well above the common 8 MiB
+ * rlimit that recursion-heavy tools (e.g. gcc's cc1) size themselves against.
+ * It is virtual — only touched pages commit. (CNG_GUEST_STACK_SIZE in loader.h.)
+ *
+ * Below that one, a guard. The kernel keeps stack_guard_gap — 256 pages — of nothing
  * under a real stack, and a stack that grows into it faults; ours was one RW
  * mapping with whatever the kernel had happened to place beneath it, which is
  * top-down allocation's most recent mapping: a library the guest loaded, or a
@@ -33,7 +42,7 @@
 #define GUEST_STACK_SIZE  CNG_GUEST_STACK_SIZE
 #define GUEST_STACK_GUARD (256 * cng_page_size)
 
-unsigned long cng_g_stack_lo, cng_g_stack_len;
+unsigned long cng_g_stack_lo, cng_g_stack_len, cng_g_stack_guard;
 unsigned long cng_g_arg_start, cng_g_arg_end;
 unsigned long cng_g_env_start, cng_g_env_end;
 
@@ -46,6 +55,82 @@ static unsigned long auxval(unsigned long *av, unsigned long t) {
     return 0;
 }
 
+/* The room for stacks that grow, in slots, or 0. */
+#define STACK_SLOTS 4
+#define STACK_SLOT_MIN (32UL << 20)
+#define STACK_SLOT_MAX (1UL << 30)
+#define STACK_EXPAND 131072UL /* setup_arg_pages' stack_expand */
+static unsigned long g_room_hi, g_slot;
+
+struct room_walk {
+    unsigned long below, lo, hi, above;
+};
+
+static int room_seen(unsigned long lo, unsigned long hi, const char *path,
+                     void *ctx) {
+    struct room_walk *w = ctx;
+    if (w->hi) {
+        w->above = lo;
+        return 1;
+    }
+    if (!strcmp(path, "[stack]")) {
+        w->lo = lo;
+        w->hi = hi;
+    } else {
+        w->below = hi;
+    }
+    return 0;
+}
+
+void cng_stack_room(void) {
+    struct room_walk w = {0, 0, 0, 0};
+    if (cng_maps_walk(room_seen, &w) < 0 || !w.hi)
+        return;
+    /* Under our own stack, with room left for it to grow in, and above it up to
+     * the end of the address space (39, 42, 47 or 48 bits of it) where the
+     * randomization brought the two areas close together. */
+    unsigned long rest = 16UL << 20;
+    unsigned long lo = w.below + rest, hi = w.lo - rest;
+    if (hi < lo || hi - lo < STACK_SLOTS * STACK_SLOT_MIN) {
+        static const unsigned char bits[] = {39, 42, 47, 48};
+        unsigned long end = 0;
+        for (unsigned i = 0; i < sizeof bits && end < w.hi; i++)
+            end = 1UL << bits[i];
+        if (w.above && w.above < end)
+            end = w.above;
+        lo = w.hi + rest;
+        hi = end - rest;
+        if (end < w.hi || hi < lo || hi - lo < STACK_SLOTS * STACK_SLOT_MIN)
+            return;
+    }
+    g_slot = (hi - lo) / STACK_SLOTS;
+    if (g_slot > STACK_SLOT_MAX)
+        g_slot = STACK_SLOT_MAX;
+    g_slot = cng_page_down(g_slot);
+    g_room_hi = cng_page_down(hi);
+}
+
+/* A stack that grows, `len` bytes of it mapped to begin with: its top, or 0 for
+ * no slot to put it in. A kernel that has no MAP_FIXED_NOREPLACE (before 4.17)
+ * takes the address for a hint, and answers another where it is taken. */
+static unsigned long stack_grows(unsigned long len, int prot) {
+    for (int i = 0; g_slot && i < STACK_SLOTS; i++) {
+        unsigned long top = g_room_hi - (unsigned long)i * g_slot;
+        if (len > g_slot)
+            return 0;
+        long p = (long)sys_mmap((void *)(top - len), len, prot,
+                                CNG_MAP_PRIVATE | CNG_MAP_ANONYMOUS |
+                                    CNG_MAP_GROWSDOWN | CNG_MAP_FIXED_NOREPLACE,
+                                -1, 0);
+        if (cng_is_err(p))
+            continue;
+        if ((unsigned long)p == top - len)
+            return top;
+        sys_munmap((void *)p, len);
+    }
+    return 0;
+}
+
 unsigned long cng_build_stack(int argc, char **argv, char **envp,
                               unsigned long *host_auxv,
                               const struct cng_loaded *prog,
@@ -55,58 +140,67 @@ unsigned long cng_build_stack(int argc, char **argv, char **envp,
     while (envp && envp[envc])
         envc++;
 
-    unsigned long region = GUEST_STACK_GUARD + GUEST_STACK_SIZE;
-    void *stk = sys_mmap(0, region, CNG_PROT_READ | CNG_PROT_WRITE,
-                         CNG_MAP_PRIVATE | CNG_MAP_ANONYMOUS, -1, 0);
-    if (stk == CNG_MAP_FAILED || cng_is_err((long)stk))
-        cng_die("guest stack mmap", (long)stk);
-    long gr = sys_mprotect(stk, GUEST_STACK_GUARD, CNG_PROT_NONE);
-    if (gr < 0)
-        cng_die("guest stack guard mprotect", gr);
-    /* The region, not the sp inside it: an emulated execve gives the previous
-     * program's back (see cng_exec_generation), and it is by far the largest
-     * thing it can give back. Published only once everything below has
-     * succeeded — the one failure path here unmaps it again. */
-    cng_g_stack_lo = 0;
-    cng_g_stack_len = 0;
-    cng_g_arg_start = cng_g_arg_end = cng_g_env_start = cng_g_env_end = 0;
-    unsigned long bottom = (unsigned long)stk + GUEST_STACK_GUARD;
-    unsigned long top = bottom + GUEST_STACK_SIZE;
-
-    /* Where the address of each pushed string is collected until the vector
-     * region's base is known. These were VLAs, so they were argc*8 bytes of the
-     * *caller's* stack — and the caller here is the emulated execve, which the
-     * SIGSYS handler runs on a 256 KiB scratch stack (sigsys.c) while accepting
-     * a quarter of RLIMIT_STACK worth of arguments: megabytes. `rm *` in a
-     * directory of fifty thousand files is an exec the kernel takes and this
-     * overflowed the handler's stack on, which inside the handler (every signal
-     * but SIGSYS masked) is the death of the guest rather than a fault.
-     *
-     * They live at the bottom of the stack just mapped instead — 64 MiB below
-     * where the stack is built, and further below than any guest reaches
-     * (just above the guard, which is the one part of the region that cannot
-     * hold them). */
-    unsigned long *argv_addr = (unsigned long *)bottom;
-    unsigned long *env_addr = argv_addr + argc;
-
     const char *execfn_str = execfn ? execfn : (argc > 0 ? argv[0] : "");
 
-    /* ...and with them inside the mapping, whether all of this fits is a
-     * question with an answer. The caller bounds argv+envp to a quarter of this
-     * size (exec_arg_max), so exceeding it means a caller that did not — the
-     * pushes below would run off the end of the mapping. Answering 0 lets the
-     * caller report -E2BIG, which is what the kernel says to the same input. */
+    /* Whether all of this fits is a question with an answer. The caller bounds
+     * argv+envp to a quarter of the fixed size at most and to the limit
+     * (exec_arg_room), so exceeding it means a caller that did not — the pushes
+     * below would run off the end of the mapping. Answering 0 lets the caller
+     * report -E2BIG, which is what the kernel says to the same input. */
     unsigned long areabytes = strlen(execfn_str) + 1;
     for (int i = 0; i < argc; i++)
         areabytes += strlen(argv[i]) + 1;
     for (int i = 0; i < envc; i++)
         areabytes += strlen(envp[i]) + 1;
-    unsigned long strbytes = 8 + areabytes + sizeof "aarch64" + 16;
-    unsigned long need = 2 * ((unsigned long)argc + (unsigned long)envc) * 8 +
-                         strbytes + (3 + 64 * 2) * 8 + 64 /* auxv + alignment */;
-    if (need > GUEST_STACK_SIZE) {
-        sys_munmap(stk, region);
+    unsigned long need = 8 + areabytes + sizeof "aarch64" + 16 +
+                         ((unsigned long)argc + (unsigned long)envc) * 8 +
+                         (3 + 64 * 2) * 8 + 64 /* auxv + alignment */;
+    if (need > GUEST_STACK_SIZE)
         return 0;
+
+    /* What setup_arg_pages makes of the pages the strings are in: 128 KiB more,
+     * or as much as the limit leaves. What the vectors need below them is there
+     * either way. */
+    unsigned long len = cng_page_up(8 + areabytes) + STACK_EXPAND;
+    struct cng_rlimit rl;
+    if (sys_prlimit64(0, CNG_RLIMIT_STACK, 0, &rl) == 0 && len > rl.cur)
+        len = cng_page_down(rl.cur);
+    if (len < cng_page_up(need))
+        len = cng_page_up(need);
+
+    /* Executable where the program's PT_GNU_STACK says so, as setup_arg_pages
+     * makes it -- one built for GCC's nested-function trampolines -- and never
+     * otherwise (no header is no request on arm64, and the interpreter's own
+     * is not consulted). A host that grants no executable anonymous memory
+     * leaves the program without: most that ask never use it. */
+    int prot = CNG_PROT_READ | CNG_PROT_WRITE;
+    int xprot = prot | (prog->exec_stack ? CNG_PROT_EXEC : 0);
+    unsigned long top = stack_grows(len, xprot);
+    if (!top && xprot != prot)
+        top = stack_grows(len, prot);
+    /* The region published, not the sp inside it: an emulated execve gives the
+     * previous program's back (see cng_exec_generation). Of a stack that grows
+     * it is the slot, however far down the stack has come by then. */
+    if (top) {
+        cng_g_stack_lo = top - g_slot;
+        cng_g_stack_len = g_slot;
+        cng_g_stack_guard = 0;
+    } else {
+        unsigned long region = GUEST_STACK_GUARD + GUEST_STACK_SIZE;
+        void *stk = sys_mmap(0, region, prot,
+                             CNG_MAP_PRIVATE | CNG_MAP_ANONYMOUS, -1, 0);
+        if (stk == CNG_MAP_FAILED || cng_is_err((long)stk))
+            cng_die("guest stack mmap", (long)stk);
+        long gr = sys_mprotect(stk, GUEST_STACK_GUARD, CNG_PROT_NONE);
+        if (gr < 0)
+            cng_die("guest stack guard mprotect", gr);
+        if (xprot != prot)
+            sys_mprotect((char *)stk + GUEST_STACK_GUARD, GUEST_STACK_SIZE,
+                         xprot);
+        top = (unsigned long)stk + region;
+        cng_g_stack_lo = (unsigned long)stk;
+        cng_g_stack_len = region;
+        cng_g_stack_guard = GUEST_STACK_GUARD;
     }
 
     /* The strings, in the order and the shape the kernel leaves them: one
@@ -142,10 +236,10 @@ unsigned long cng_build_stack(int argc, char **argv, char **envp,
 
     unsigned long arg_start = put;
     for (int i = 0; i < argc; i++)
-        argv_addr[i] = PUT_STR(argv[i]);
+        PUT_STR(argv[i]);
     unsigned long arg_end = put;
     for (int i = 0; i < envc; i++)
-        env_addr[i] = PUT_STR(envp[i]);
+        PUT_STR(envp[i]);
     unsigned long env_end = put;
     unsigned long execfn_addr = PUT_STR(execfn_str);
     *(unsigned long *)put = 0; /* fresh anonymous memory, but say it */
@@ -253,19 +347,24 @@ unsigned long cng_build_stack(int argc, char **argv, char **envp,
     unsigned long *w = (unsigned long *)sp;
     unsigned long idx = 0;
     w[idx++] = (unsigned long)argc;
-    for (int i = 0; i < argc; i++)
-        w[idx++] = argv_addr[i];
+    /* The strings follow one another, so each one's address is where the one
+     * before it ends. */
+    unsigned long at = arg_start;
+    for (int i = 0; i < argc; i++) {
+        w[idx++] = at;
+        at += strlen((char *)at) + 1;
+    }
     w[idx++] = 0;
-    for (int i = 0; i < envc; i++)
-        w[idx++] = env_addr[i];
+    for (int i = 0; i < envc; i++) {
+        w[idx++] = at;
+        at += strlen((char *)at) + 1;
+    }
     w[idx++] = 0;
     for (int i = 0; i < an; i++) {
         w[idx++] = aux[i * 2];
         w[idx++] = aux[i * 2 + 1];
     }
 
-    cng_g_stack_lo = (unsigned long)stk;
-    cng_g_stack_len = region;
     cng_g_arg_start = arg_start;
     cng_g_arg_end = cng_g_env_start = arg_end;
     cng_g_env_end = env_end;

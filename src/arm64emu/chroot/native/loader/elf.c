@@ -307,6 +307,8 @@ static int elf_read_headers(int fd, struct cng_elf_plan *plan,
                 return CNG_LOAD_EFORMAT;
             out->has_interp = 1;
         }
+        if (ph[i].p_type == PT_GNU_STACK)
+            out->exec_stack = (ph[i].p_flags & PF_X) != 0;
         if (ph[i].p_type != PT_LOAD)
             continue;
         nload++;
@@ -548,7 +550,22 @@ int cng_elf_map(const struct cng_elf_plan *plan, unsigned long base_hint,
         unsigned long v = bias + ph[i].p_vaddr;
         out->copied[out->ncopied].lo = cng_page_down(v);
         out->copied[out->ncopied].hi = cng_page_up(v + ph[i].p_filesz);
+        out->copied[out->ncopied].off =
+            ph[i].p_offset - (v - cng_page_down(v));
         out->ncopied++;
+    }
+    out->file[0] = '\0';
+    if (out->ncopied) {
+        char fdn[40], st[128]; /* struct stat: st_dev@0, st_ino@8 */
+        cng_snprintf(fdn, sizeof fdn, "%s/%d", cng_g_fd_dir, plan->fd);
+        long n = sys_readlinkat(CNG_AT_FDCWD, fdn, out->file,
+                                sizeof out->file - 1);
+        out->file[n > 0 ? n : 0] = '\0';
+        out->dev = out->ino = 0;
+        if (CNG_SYS(__NR_fstat, plan->fd, st, 0, 0, 0, 0) == 0) {
+            memcpy(&out->dev, st, 8);
+            memcpy(&out->ino, st + 8, 8);
+        }
     }
     out->elf_brk = out->start_data = out->end_data = 0;
     for (int i = 0; i < eh->e_phnum; i++) {

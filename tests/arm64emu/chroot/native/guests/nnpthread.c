@@ -8,12 +8,8 @@
  * inherits its creator's bit, and fork carries it across.
  *
  * Output is protocol only, so the same source built for the host is the oracle
- * — every line but one has to match it byte for byte. The exception is
- * spawned_by_unset, the one shape an in-process emulation cannot see: knowing
- * which task created a new thread means trapping thread creation, and a
- * thread-creating clone is the call this design cannot trap. It is printed
- * anyway, and the harness asserts both answers, so the divergence is a written
- * fact rather than a silence.
+ * — every line has to match it byte for byte, spawned_by_unset among them,
+ * which takes knowing which task created a new thread.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -102,7 +98,7 @@ int main(void) {
     printf("self_after_sibling_set=%d\n", nnp_get());
     /* A child of a task WITHOUT the bit takes that, not the sibling's. */
     printf("forked_by_unset=%d\n", fork_read());
-    /* ...and the same for a thread, which is the shape that cannot be seen. */
+    /* ...and the same for a thread: its creator's bit, not the process's. */
     printf("spawned_by_unset=%d\n", spawn_read());
     pthread_barrier_wait(&b_seen);
     pthread_join(s, 0);

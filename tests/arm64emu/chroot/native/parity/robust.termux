@@ -1,0 +1,15 @@
+# the robust list calls are ENOSYS: Android's filter refuses them
+1,2c1,2
+< get0 rc=0 len=24
+< set_badlen rc=-1 err=22
+---
+> get0 rc=-1 len=0
+> set_badlen rc=-1 err=38
+4,6c4,6
+< set rc=0
+< get rc=0 head=0x12340 len=24
+< get_nopid rc=-1 err=3
+---
+> set rc=-1
+> get rc=-1 head=0 len=0
+> get_nopid rc=-1 err=38

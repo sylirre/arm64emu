@@ -4,6 +4,7 @@
  * syscalls, cng_dprintf for formatting, no allocator. Every entry point runs
  * inside the SIGSYS handler, so nothing here may block on a lock. */
 #include "cng/loader.h"
+#include "cng/execmap.h"
 #include "cng/monitor.h"
 #include "cng/path.h"
 #include "cng/pin.h"
@@ -649,6 +650,8 @@ static int put_status(int fd, const char *host, int pid) {
     return 0;
 }
 
+static struct cng_procargs g_self_args;
+
 /* ---- maps ---------------------------------------------------------------- */
 
 /* The range a maps line starts with. */
@@ -693,14 +696,72 @@ static void maps_print(int fd, const char *line, size_t head, const char *name) 
     cng_dprintf(fd, "%s\n", out);
 }
 
+/* An address or an offset as the kernel prints one: eight digits at least. */
+static size_t maps_hex(char *out, unsigned long v) {
+    size_t n = 0;
+    for (int sh = 60; sh >= 0; sh -= 4)
+        if (n || sh < 32 || v >> sh)
+            out[n++] = "0123456789abcdef"[(v >> sh) & 15];
+    return n;
+}
+
+/* An anonymous line, lo-hi, with copies of the program's image or its
+ * interpreter's in it: printed in as many as the kernel would have mapped it in.
+ * 0 for a line with none, which is left to the caller. */
+static int maps_image(int fd, const char *line, unsigned long lo,
+                      unsigned long hi) {
+    struct cng_execmap_file f;
+    unsigned long end;
+    if (!cng_execmap_file(lo, &end, &f) && end >= hi)
+        return 0;
+    const char *perms = strchr(line, ' ');
+    if (!perms || strlen(perms) < 5)
+        return 0;
+    for (; lo < hi; lo = end) {
+        int file = cng_execmap_file(lo, &end, &f);
+        if (end > hi)
+            end = hi;
+        if (!file)
+            f.off = f.dev = f.ino = 0;
+        char out[160];
+        size_t n = maps_hex(out, lo);
+        out[n++] = '-';
+        n += maps_hex(out + n, end);
+        memcpy(out + n, perms, 5); /* " rwxp" */
+        n += 5;
+        out[n++] = ' ';
+        n += maps_hex(out + n, f.off);
+        unsigned maj = (unsigned)(f.dev >> 8) & 0xfff,
+                 min = (unsigned)(f.dev & 0xff) | ((unsigned)(f.dev >> 12) & 0xfff00);
+        n += cng_snprintf(out + n, sizeof out - n, " %s%x:%s%x %lu ",
+                          maj < 16 ? "0" : "", maj, min < 16 ? "0" : "", min,
+                          f.ino);
+        if (file && *f.name) {
+            while (n < 73)
+                out[n++] = ' ';
+            out[n] = '\0';
+            cng_dprintf(fd, "%s%s\n", out, f.name);
+        } else {
+            cng_dprintf(fd, "%s\n", out);
+        }
+    }
+    return 1;
+}
+
 /* The guest's mappings ARE this process's mappings — addresses, protections,
  * device and inode are all true — so unlike the emulator this is a rewrite, not
  * a fabrication: a file-backed line naming a path inside the guest view has
  * that path translated back to its guest spelling, a line naming a host path
  * outside the view (arm64emu's own text and data, our memfds) is dropped
- * because it is not part of the guest's image, and anonymous lines — including
- * every segment our loader mapped, plus [stack]/[vdso] — pass through
- * unchanged.
+ * because it is not part of the guest's image, and anonymous lines pass
+ * through unchanged.
+ *
+ * But for what the kernel would have named. The images the loader copied in are
+ * anonymous memory here and mappings of their files after a kernel's exec: such
+ * a line is taken apart where the copies begin and end, and each is given its
+ * file's offset, device, inode and guest name (cng_execmap_file; the copies of
+ * this process are the ones known). And [stack] is the guest's, the mapping its
+ * arguments are in, not arm64emu's own.
  *
  * Except for which of them is [heap]. The kernel's names the break it keeps,
  * which is the host libc's heap (brk.c), so that line is shown as the
@@ -714,7 +775,14 @@ static void maps_print(int fd, const char *line, size_t head, const char *name) 
  * Returns 0, or -1 if the host file cannot be read. */
 static int put_maps(int fd, const char *host, int pid) {
     unsigned long hs = 0, hb = 0;
-    int heap = pid == (int)sys_getpid() && cng_brk_extent(&hs, &hb);
+    int self = pid == (int)sys_getpid();
+    int heap = self && cng_brk_extent(&hs, &hb);
+    struct cng_procargs args;
+    memset(&args, 0, sizeof args);
+    if (self)
+        args = g_self_args;
+    else
+        cng_procreg_args(pid, &args);
     long hf = open_host_ro(host);
     if (hf < 0)
         return -1;
@@ -744,7 +812,7 @@ static int put_maps(int fd, const char *host, int pid) {
                 p++;
             field++;
         }
-        int kheap = !strcmp(p, "[heap]");
+        int kheap = !strcmp(p, "[heap]") || !strcmp(p, "[stack]");
         if (!*p || kheap) { /* anonymous mapping: no pathname column */
             /* The fields and the one space that ends them, which is how the
              * kernel prints a mapping with no name. */
@@ -755,15 +823,30 @@ static int put_maps(int fd, const char *host, int pid) {
                 head++;
             }
             unsigned long lo, hi;
-            int named = heap && maps_range(line, &lo, &hi) && lo <= hb && hi >= hs;
-            if (!kheap && !named)
+            const char *name = 0;
+            if (maps_range(line, &lo, &hi)) {
+                if (heap && lo <= hb && hi >= hs)
+                    name = "[heap]";
+                else if (args.arg_start >= lo && args.arg_start < hi)
+                    name = "[stack]";
+                else if (self && maps_image(fd, line, lo, hi))
+                    continue;
+            }
+            if (!kheap && !name)
                 cng_dprintf(fd, "%s\n", line);
             else
-                maps_print(fd, line, head, named ? "[heap]" : 0);
+                maps_print(fd, line, head, name);
             continue;
         }
         if (*p != '/') { /* [stack], [vdso], anon shmem, ... */
             cng_dprintf(fd, "%s\n", line);
+            continue;
+        }
+        if (!strncmp(p, "/memfd:", 7)) {
+            /* The guest's own memfd, under the name the kernel gives one
+             * whatever the root is. Ours are named apart. */
+            if (strncmp(p + 7, "cng-", 4))
+                cng_dprintf(fd, "%s\n", line);
             continue;
         }
         char guest[CNG_PATH_MAX];
@@ -934,7 +1017,7 @@ static void pf_track(int fd, int kind) {
  * an fd table that is full). */
 static long synth_reopen(int fd, long oflags) {
     char link[40];
-    cng_snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, fd);
     return sys_openat(CNG_AT_FDCWD, link, oflags | CNG_O_CLOEXEC, 0);
 }
 
@@ -1259,7 +1342,7 @@ static unsigned long store_tag(int fd, unsigned long dev) {
     if (dev != g_store_dev || store_on() <= 0)
         return 0;
     char link[40], tgt[CNG_PATH_MAX];
-    cng_snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, fd);
     long n = sys_readlinkat(CNG_AT_FDCWD, link, tgt, sizeof tgt - 1);
     size_t dl = strlen(g_store);
     if (n <= 0 || (size_t)n <= dl + 1 + STORE_HEAD_LEN)
@@ -1337,7 +1420,8 @@ static int noatime_allowed(const char *host, int global) {
 
 /* ---- path classification ------------------------------------------------ */
 
-/* "/proc/<self|thread-self|N>/<leaf>" -> *pid and the leaf; 0 otherwise. */
+/* "/proc/<self|thread-self|N>/<leaf>" -> *pid and the leaf; 0 otherwise. N may
+ * be any task's: *pid is its process, or N where it is no guest's. */
 static const char *pid_tail(const char *canon, int *pid) {
     if (strncmp(canon, "/proc/", 6) != 0)
         return 0;
@@ -1362,7 +1446,8 @@ static const char *pid_tail(const char *canon, int *pid) {
     }
     if (*q != '/')
         return 0;
-    *pid = (int)n;
+    int own = cng_procreg_owner((int)n);
+    *pid = own ? own : (int)n;
     return q + 1;
 }
 
@@ -1428,7 +1513,6 @@ static int task_kind(const char *canon, const char *leaf) {
  * strings. Re-recorded at every emulated execve, which is where a real kernel
  * moves its own arg_start/env_start too. */
 static unsigned long g_self_sp;
-static struct cng_procargs g_self_args;
 
 /* Flatten a NUL-terminated vector into NUL-joined bytes, the way the kernel
  * stores cmdline and environ. Nothing here is dereferenced unchecked: this reads
@@ -1698,6 +1782,14 @@ static int synth_kind(const char *canon, char *host, size_t hsz, int *pid,
          * one is already hidden by the path layer. */
         if (kind && !cng_procreg_has(*pid))
             return 0;
+        /* One that has exited and waits to be reaped has no memory and no
+         * mounts to describe any more, and the kernel refuses each such file in
+         * a way of its own; what the registry still holds is the program that
+         * was. */
+        int zombie = 0;
+        if (kind && kind != PF_STATUS && *pid != (int)sys_getpid() &&
+            cng_proc_starttime(*pid, &zombie) && zombie)
+            return 0;
         /* Where the kernel's own record was pointed at the guest's strings, its
          * cmdline and environ are the guest's — read at read time, under its
          * own rules and permission checks — and nothing synthesized from the
@@ -1748,6 +1840,8 @@ static void synth_link(const char *canon, int kind, const char *leaf, int pid,
         if (!strncmp(canon + 6, "thread-self/", 12))
             cng_snprintf(link, sz, "/proc/%d/task/%ld/%s", pid, sys_gettid(),
                          leaf);
+        else if (canon[6] >= '0' && canon[6] <= '9')
+            cng_strlcpy(link, canon, sz); /* a thread's by its own number */
         else
             cng_snprintf(link, sz, "/proc/%d/%s", pid, leaf);
     } else if (kind == PF_MOUNTS) {
@@ -1960,7 +2054,7 @@ static int synth_name_at(long dirfd, const char *path, char *out, size_t sz) {
 
 static int synth_name_of(int fd, char *out, size_t sz) {
     char link[40];
-    cng_snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, fd);
     return synth_name_at(CNG_AT_FDCWD, link, out, sz);
 }
 
@@ -2165,7 +2259,7 @@ static int owner_pid(long dirfd, const char *path) {
         if (dirfd == CNG_AT_FDCWD && path && path[0])
             cng_strlcpy(link, "/proc/self/cwd", sizeof link);
         else
-            cng_snprintf(link, sizeof link, "/proc/self/fd/%d", (int)dirfd);
+            cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, (int)dirfd);
         long k = sys_readlinkat(CNG_AT_FDCWD, link, tgt, sizeof tgt - 1);
         if (k <= 0)
             return 0;
@@ -2246,7 +2340,7 @@ int cng_procfs_owner_statx(long dirfd, const char *path, void *statx) {
  * name that is the host's own, since an O_PATH open is left to the kernel. */
 static int fd_proc_name(int fd, char *out, size_t sz) {
     char link[40];
-    cng_snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, fd);
     long n = sys_readlinkat(CNG_AT_FDCWD, link, out, sz - 1);
     if (n <= 0)
         return 0;
@@ -2315,18 +2409,19 @@ int cng_procfs_synth_fd_statx(int fd, unsigned flags, unsigned mask,
 #define ACC_X 1
 #define ACC_W 2
 
-int cng_procfs_synth_access(const char *canon, int mode, int follow) {
+int cng_procfs_synth_access(const char *canon, int mode, int follow, int root) {
     char name[CNG_PATH_MAX];
     if (!synth_stat_name(canon, follow, name, sizeof name))
         return 1;
     /* The attributes synth_stat_gone() gives: 0444 (0400, and the owner's, for
      * environ and auxv — the caller is that owner). Reading is always allowed,
      * and nothing here has an execute bit. Write is the one that depends on who
-     * asks: root's DAC bypass is the one the dispatcher applies to every other
-     * file it is denied on. */
+     * asks (`root`: the id the call asks about is fake root's): root's DAC
+     * bypass is the one the dispatcher applies to every other file it is denied
+     * on. */
     if (mode & ACC_X)
         return -EACCES;
-    if ((mode & ACC_W) && !cng_fake_root())
+    if ((mode & ACC_W) && !root)
         return -EACCES;
     return 0;
 }
@@ -2386,15 +2481,14 @@ void cng_procfs_init(void) {
     fd_base_init();
 }
 
-/* comm: the kernel takes it from the exec'd file's basename (15 chars max), and
- * ps/top and /proc/<pid>/{stat,status} report it. We never execve, so without
- * this every guest process would be named "arm64emu". This one is not
+/* comm: the kernel takes it from the last component of the name execve was given
+ * (15 chars max) -- a symlink's own name, a script's and not its interpreter's
+ * -- and ps/top and /proc/<pid>/{stat,status} report it. We never execve, so
+ * without this every guest process would be named "arm64emu". This one is not
  * synthesis — PR_SET_NAME makes the kernel's own record correct. */
-static void set_comm(const char *exe_guest) {
-    if (!exe_guest)
-        return;
-    const char *base = strrchr(exe_guest, '/');
-    base = base ? base + 1 : exe_guest;
+void cng_set_comm(const char *execfn) {
+    const char *base = strrchr(execfn, '/');
+    base = base ? base + 1 : execfn;
     if (!*base)
         return;
     char nm[16];
@@ -2537,5 +2631,4 @@ void cng_procfs_publish_stack(unsigned long guest_sp) {
     else
         cng_strlcpy(cwd, "/", sizeof cwd);
     cng_procreg_publish(argv, envp, auxv, alen, &args, cng_g_exe_guest, cwd);
-    set_comm(cng_g_exe_guest);
 }

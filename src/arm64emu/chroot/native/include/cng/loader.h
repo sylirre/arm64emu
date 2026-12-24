@@ -8,6 +8,7 @@
 #ifndef CNG_LOADER_H
 #define CNG_LOADER_H
 
+#include "cng/path.h"
 #include <stddef.h>
 
 #include "cng/elf.h"
@@ -55,13 +56,16 @@ struct cng_loaded {
     /* The pages the anonymous strategy filled from the file, one range per
      * PT_LOAD with a file part: to the kernel each would be a private mapping
      * of the file, and an mremap(MREMAP_DONTUNMAP) of one has to leave what a
-     * file mapping leaves (cng_execmap_dontunmap). None after the file-backed
+     * file mapping leaves (cng_execmap_dontunmap), and /proc/self/maps to name
+     * the file for it (cng_execmap_file). None after the file-backed
      * strategy, whose mappings are the file's own. A PT_LOAD past the table
      * is not recorded and moves as the anonymous memory it is. */
     struct cng_load_range {
-        unsigned long lo, hi;
+        unsigned long lo, hi, off; /* off: of the file, where lo's page is */
     } copied[CNG_LOAD_COPIED];
     int ncopied;
+    unsigned long dev, ino;   /* the file they are of */
+    char file[CNG_PATH_MAX];  /* its host path; "" for none to be had */
     /* What the kernel's load_elf_binary keeps of the object for the program
      * break, absolute and by its own rules: elf_brk, where the highest
      * segment's memory ends, and start_data/end_data, the highest p_vaddr and
@@ -69,6 +73,7 @@ struct cng_loaded {
      * counts beside the heap (brk.c). */
     unsigned long elf_brk, start_data, end_data;
     int is_dyn;            /* ET_DYN vs ET_EXEC */
+    int exec_stack;        /* PT_GNU_STACK asks for an executable stack */
     int has_interp;        /* PT_INTERP present */
     char interp[256];      /* interpreter path if has_interp */
 };
@@ -89,12 +94,12 @@ struct cng_loaded {
                                * that cannot be file-mapped where that is the
                                * only strategy left */
 
-/* The stack region the last successful cng_build_stack mapped — the whole
- * mapping, guard page run included, not the sp it returned. An emulated execve
- * keeps the address space, so this is what it has to give back for the program
- * it replaces, and at CNG_GUEST_STACK_SIZE plus the guard it is the largest
- * single thing there is to give. */
-extern unsigned long cng_g_stack_lo, cng_g_stack_len;
+/* The stack region of the last cng_build_stack — the slot a stack that grows is
+ * at the top of, or the whole of a fixed mapping, guard included; not the sp it
+ * returned. An emulated execve keeps the address space, so this is what it has
+ * to give back for the program it replaces. A fixed mapping's guard is its first
+ * cng_g_stack_guard bytes; 0 says that the stack is one that grows. */
+extern unsigned long cng_g_stack_lo, cng_g_stack_len, cng_g_stack_guard;
 
 /* ...and where in it that build put the strings, as the kernel records them in
  * mm->arg_start..arg_end (argv, NUL-joined) and env_start..env_end (envp, the
@@ -180,6 +185,10 @@ void cng_elf_plan_release(struct cng_elf_plan *plan);
  * plus the two inherited terminal variables (see cng_run), so a vector holding
  * the result needs CNG_MAX_ENV + 3 slots. */
 #define CNG_MAX_ENV 128
+
+/* Once, before the first cng_build_stack: finds the room for stacks that grow
+ * (stack.c). */
+void cng_stack_room(void);
 
 /* Build the initial process stack (argc/argv/envp/auxv) for the loaded program
  * (and optional interpreter) and return the guest stack pointer, or 0 if

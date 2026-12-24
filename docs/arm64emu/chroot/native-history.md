@@ -5643,6 +5643,50 @@ kernel 3.18 (Galaxy S7).
     goroutines, node, npm --version as the first program and an npm
     install, apt-get update and apt-get install hello in Debian.
 
+- [x] **M125 — the same answers as the emulator**
+  - Until now each tier was held to what its own suite asked of it, and the
+    two suites asked different things. Chroot mode's 163 C tests, run under
+    both on the Zenfone, differed in 20. Now M30 (m30_parity.sh) runs every
+    one of them, and every fixture chroot mode's suite judges by its output,
+    under both tiers, and wants the same text. What has to differ is a file
+    in parity/ with its reason and the exact difference. A test written for
+    one tier is from here on asked of the other.
+  - What it found in this tier, fixed: the main stack grows, up to
+    RLIMIT_STACK, where it was 64 MiB whatever the limit; /proc/self/maps
+    names the images, the stack and the guest's memfds; an exec's argument
+    limits, their order, and #! lines are the kernel's; an exec keeps pending
+    signals and hands robust futexes on, and personality, no_new_privs, comm
+    and AT_SECURE come out as an exec leaves them; a vfork's parent waits, and
+    has what the child wrote (vfork.c); a fork child inherits no descriptor
+    the monitor had open for another thread, and a full descriptor table no
+    longer fails calls that need none; a cwd that is renamed or removed; a
+    zombie's /proc files; /proc/<tid> of a thread; the terminal requests
+    Android's policy refuses (ARM64EMU_TTYIOCTL_FORCE_DENY); the last thread's
+    exit code; a wait for a tracee killed by SIGKILL, which waitid never
+    found and so hung.
+  - And in the emulator, where the kernel sided with this tier: a capset that
+    drops nothing was EPERM to all but a fake root (M103's story, told again),
+    which Bionic's crash handler takes for its end, so a program that crashed
+    on the device exited 1; behind that, a SIGSEGV that handler sends on with
+    the fault's own si_code was taken for a fault of the emulator's own and
+    dropped (signals-and-processes.md, "Queueing a siginfo"); threads made
+    without CLONE_FILES shared the table all the same; a directory of the
+    rootfs was named by a bind the rootfs itself lies in.
+  - A thread with a table of its own had both tiers read the wrong
+    /proc/self/fd, which is the first thread's (cng_g_fd_dir here,
+    self_fd_dir there).
+  - Four rows held the tier to what it did before and want the kernel's
+    answer now: comm is the name a program was started by, not the file a
+    link leads to (m7, m11); no_new_privs is unset in a thread whose creator
+    has not set it, so nnpthread's every line is compared with the reference
+    (m17); 48 MiB of recursion returns under a stack limit of 64 MiB and dies
+    under one of 8 MiB (m3, both asked). m3's program had never recursed that
+    deep on a phone: clang made its 4 KiB frames 32 bytes, and it returned
+    under any limit, on the bare kernel too.
+  - After this: the x86 runner 1412 passed, 0 failed, 11 skipped, the
+    Zenfone 10 (Android 15, 5.15) 1308/2/61, the two being m3's, which pass
+    with its program mended.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

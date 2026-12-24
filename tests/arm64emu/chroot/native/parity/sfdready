@@ -1,0 +1,7 @@
+# a traced child's death is its parent's at once, not when its tracer has reaped it (heldzombie)
+18,19c18,19
+< a traced child: told of before its tracer was 0, wrong after 0
+< a traced clone child: told of before its tracer was 0, wrong after 0
+---
+> a traced child: told of before its tracer was 6, wrong after 0
+> a traced clone child: told of before its tracer was 6, wrong after 0

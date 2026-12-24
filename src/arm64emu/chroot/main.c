@@ -475,8 +475,8 @@ static void help(void) {
                  "ARM64EMU_PROCSTAT_FORCE_SYNTH, ARM64EMU_OVERFLOWID_FORCE_SYNTH, "
                  "ARM64EMU_PROCSYNTH_FORCE_STAT_DENY, ARM64EMU_NETLINK_FORCE_BLOCK, "
                  "ARM64EMU_PROCTAB_FORCE_FILE, ARM64EMU_SHM_FORCE_FILE, "
-                 "ARM64EMU_TERMIOS2_FORCE_DENY, ARM64EMU_TCSETSF_FORCE_DENY and "
-                 "ARM64EMU_TIOCGSID_FORCE_DENY:",
+                 "ARM64EMU_TERMIOS2_FORCE_DENY, ARM64EMU_TCSETSF_FORCE_DENY, "
+                 "ARM64EMU_TIOCGSID_FORCE_DENY and ARM64EMU_TTYIOCTL_FORCE_DENY:",
               w, 2, 0);
     fputc('\n', f);
     help_defs(f, env_native, HELP_N(env_native), w);

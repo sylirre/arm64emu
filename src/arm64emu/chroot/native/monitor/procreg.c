@@ -290,6 +290,17 @@ int cng_procreg_has_task(int tid) {
     return tgid > 0 && tgid != tid && cng_procreg_has(tgid);
 }
 
+int cng_procreg_owner(int id) {
+    if (cng_procreg_has(id))
+        return id;
+    if (id <= 0)
+        return 0;
+    if (CNG_SYS(__NR_tgkill, sys_getpid(), id, 0, 0, 0, 0) == 0)
+        return (int)sys_getpid();
+    int tgid = cng_proc_tgid(id);
+    return tgid > 0 && tgid != id && cng_procreg_has(tgid) ? tgid : 0;
+}
+
 /* Byte size of the shared region, for whoever creates the backing (the broker
  * daemon, or the file / anonymous tiers below). */
 unsigned long cng_procreg_table_size(void) {

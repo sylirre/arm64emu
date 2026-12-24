@@ -1,0 +1,5 @@
+# a guest's own seccomp filter is refused: it would judge the monitor's calls
+22c22
+< seccomp_shift_x: exited=1 code=0
+---
+> seccomp_shift_x: exited=1 code=3

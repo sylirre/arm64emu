@@ -1,0 +1,7 @@
+# FIONREAD and SIOCOUTQ do not trap, and the netlink socket Android refuses is an AF_UNIX one
+31,32c31,32
+< netlink_fionread=-1 errno=25
+< netlink_outq=-1 errno=25
+---
+> netlink_fionread=0 errno=0
+> netlink_outq=0 errno=0

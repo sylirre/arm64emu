@@ -144,12 +144,21 @@ fi
 # into stack_guard_gap; the one cng_build_stack mapped was RW to its last byte,
 # with whatever the kernel had placed below it -- a library, a scratch stack of
 # ours -- next in line for a recursion that ran off the end. The guest recurses
-# 48 MiB deep and returns (the guard took nothing from the stack), then without
-# limit and dies of SIGSEGV where it used to write into the neighbour.
+# 48 MiB deep and returns where RLIMIT_STACK has room for that (the guard took
+# nothing from the stack), dies of SIGSEGV where the limit is the usual 8 MiB,
+# as under a kernel, and recursing without limit dies of it too, where it used
+# to write into the neighbour.
 if guest_cc_report "$GDIR/recurse" tests/arm64emu/chroot/native/guests/recurse.c; then
-    out=$(run_t 120 / "$GDIR/recurse" deep 2>&1); rc=$?
-    check "a guest recursing 48 MiB deep returns (the guard costs no stack)" 0 $rc
-    check_contains "...and did the work" "recurse: deep ok" "$out"
+    if (ulimit -Ss 65536) 2>/dev/null; then
+        out=$(ulimit -Ss 65536; run_t 120 / "$GDIR/recurse" deep 2>&1); rc=$?
+        check "a guest recursing 48 MiB deep returns (the guard costs no stack)" 0 $rc
+        check_contains "...and did the work" "recurse: deep ok" "$out"
+    else
+        skip "48 MiB of recursion: the host allows no 64 MiB stack"
+    fi
+    out=$(ulimit -Ss 8192; run_t 120 / "$GDIR/recurse" deep 2>&1); rc=$?
+    check "...and dies of SIGSEGV under an 8 MiB limit (139)" 139 $rc
+    check_absent "...before the work was done" "recurse: deep ok" "$out"
     out=$(run_t 120 / "$GDIR/recurse" overflow 2>&1); rc=$?
     check "a guest overflowing its stack dies of SIGSEGV (139)" 139 $rc
     check_absent "...and never ran past the guard" "survived the overflow" "$out"

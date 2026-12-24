@@ -185,7 +185,7 @@ static long first_chain(const char *prog, char *host, size_t hsz, char **argv,
         unsigned mode = 0;
         if (CNG_SYS(__NR_fstat, fd, st, 0, 0, 0, 0) == 0)
             mode = *(unsigned *)(st + 16);
-        char hdr[257];
+        char hdr[256];
         long n = 0;
         for (;;) {
             long r = sys_pread64((int)fd, hdr + n, (size_t)(256 - n), n);
@@ -209,7 +209,8 @@ static long first_chain(const char *prog, char *host, size_t hsz, char **argv,
             return sr;
         if (depth == CNG_SHEB_MAX)
             return -ELOOP;
-        int rr = cng_resolve(g_sheb_i[depth], 1, host, hsz);
+        int rr = g_sheb_i[depth][0] ? cng_resolve(g_sheb_i[depth], 1, host, hsz)
+                                    : -EACCES;
         if (rr)
             return rr;
     }
@@ -271,6 +272,9 @@ static void read_knobs(char **envp) {
             cng_g_tiocgsid_deny = 1;
         if (env_switch_on(*e, "ARM64EMU_TCSETSF_FORCE_DENY"))
             cng_g_tcsetsf_deny = 1;
+        /* Every terminal ioctl refused as that policy refuses them. */
+        if (env_switch_on(*e, "ARM64EMU_TTYIOCTL_FORCE_DENY"))
+            cng_g_ttyio_deny = 1;
         /* The uid and gid setters taken as refused by an ambient filter, as
          * Android's refuses them (cred.c). */
         if (env_switch_on(*e, "ARM64EMU_SETID_FORCE_DENY"))
@@ -349,6 +353,7 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
      * filter refuses), and with no SIGSYS handler of ours in yet, one made
      * here is the end of the process. After the knobs, which add marks. */
     cng_probe_blocked();
+    cng_tty_probe();
 
     /* Key the System V shm namespace to this invocation (unless --shared-proc
      * widens it to the rootfs). Seeded here, in the root process while we are
@@ -520,7 +525,9 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
 
     /* setuid/setgid-on-exec for the initial program (e.g. running /bin/su
      * directly), mirroring the emulated-execve path. */
-    cng_cred_exec(host_prog);
+    struct cng_exec_ids setid;
+    cng_cred_judge(host_prog, &setid);
+    cng_cred_exec(&setid);
 
     /* The view is complete: publish it. From here every reader sees it through
      * the sequence protocol and every chdir/chroot replaces it whole rather
@@ -543,7 +550,7 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
      * this stands is the whole of its accuracy — and it has to stand HERE,
      * in front of the first program, not merely in front of the first guest
      * instruction. Taken after the load, the floor would claim that program's
-     * image and its 64 MiB stack, and once those are given back the kernel
+     * image and its stack, and once those are given back the kernel
      * hands the same addresses to the next generation's allocator, which the
      * sweep would then read as ours and keep. Measured that way: the reclaim
      * held on to 16 MB per generation and could not say why.
@@ -551,6 +558,7 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
      * Everything the monitor maps after this point records itself
      * (cng_own_map); everything the loader maps is a generation range. */
     cng_own_floor();
+    cng_stack_room();
 
     struct cng_loaded prog;
     int rc = cng_load_elf(host_prog, 0, &prog);
@@ -604,6 +612,7 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
     cng_held_init(cng_g_fs->rootfs);
     if (!cng_g_no_proc)
         cng_procfs_publish_stack(sp);
+    cng_set_comm(prog_guest);
 
     /* The ptrace link registry: one MAP_SHARED region that every guest process
      * must inherit, so it has to exist before the guest can fork — and before

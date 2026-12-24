@@ -17,6 +17,84 @@
 
 #define PIN_DIR_FLAGS (CNG_O_PATH | CNG_O_DIRECTORY | CNG_O_CLOEXEC)
 
+/* ---- descriptors of ours, and a fork (pin.h) ----------------------------- */
+
+static int g_win;  /* path calls in a window */
+static int g_gate; /* forks waiting for them, or under way */
+static int g_own[64]; /* the list: descriptor plus one, 0 for a free entry */
+#define OWN_N ((int)(sizeof g_own / sizeof g_own[0]))
+
+static void fdwin_sleep(int *w, int v, long ms) {
+    long ts[2] = {0, ms * 1000000};
+    CNG_SYS(__NR_futex, w, 128 /* FUTEX_WAIT_PRIVATE */, v, ts, 0, 0);
+}
+static void fdwin_wake(int *w) {
+    CNG_SYS(__NR_futex, w, 129 /* FUTEX_WAKE_PRIVATE */, 0x7fffffff, 0, 0, 0);
+}
+
+/* The window counts itself in before it looks at the gate, and a fork shuts the
+ * gate before it looks at the count: one of the two sees the other. */
+void cng_fdwin_enter(void) {
+    for (int i = 0;; i++) {
+        __atomic_add_fetch(&g_win, 1, __ATOMIC_SEQ_CST);
+        int g = __atomic_load_n(&g_gate, __ATOMIC_SEQ_CST);
+        if (!g || i == 10)
+            return;
+        cng_fdwin_leave();
+        fdwin_sleep(&g_gate, g, 10);
+    }
+}
+
+void cng_fdwin_leave(void) {
+    if (__atomic_sub_fetch(&g_win, 1, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&g_gate, __ATOMIC_SEQ_CST))
+        fdwin_wake(&g_win);
+}
+
+void cng_fdwin_fork_begin(void) {
+    __atomic_add_fetch(&g_gate, 1, __ATOMIC_SEQ_CST);
+    int w;
+    for (int i = 0; i < 100 && (w = __atomic_load_n(&g_win, __ATOMIC_SEQ_CST));
+         i++)
+        fdwin_sleep(&g_win, w, 1);
+}
+
+void cng_fdwin_fork_end(int child) {
+    if (!child) {
+        if (__atomic_sub_fetch(&g_gate, 1, __ATOMIC_SEQ_CST) == 0)
+            fdwin_wake(&g_gate);
+        return;
+    }
+    g_gate = g_win = 0;
+    for (int i = 0; i < OWN_N; i++) {
+        int fd = g_own[i] - 1;
+        g_own[i] = 0;
+        /* Close-on-exec, as each of ours is: a call that a guest handler's
+         * longjmp abandoned leaves its number here, and by now that can be a
+         * descriptor of the guest's. */
+        if (fd >= 0 && (sys_fcntl(fd, CNG_F_GETFD, 0) & 1) == 1)
+            sys_close(fd);
+    }
+}
+
+void cng_ownfd_add(int fd) {
+    for (int k = 0; k < OWN_N; k++) {
+        int free = 0;
+        if (__atomic_compare_exchange_n(&g_own[(fd + k) % OWN_N], &free, fd + 1,
+                                        0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+void cng_ownfd_del(int fd) {
+    for (int k = 0; k < OWN_N; k++) {
+        int is = fd + 1;
+        if (__atomic_compare_exchange_n(&g_own[(fd + k) % OWN_N], &is, 0, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
 static unsigned fd_mode(int fd) {
     char st[128]; /* AArch64 struct stat */
     if (sys_fstat(fd, st) != 0)
@@ -24,8 +102,16 @@ static unsigned fd_mode(int fd) {
     return *(unsigned *)(st + ST_MODE_OFF);
 }
 
+const char *volatile cng_g_fd_dir = "/proc/self/fd";
+
+void cng_fd_table_split(void) {
+    if (CNG_SYS(__NR_faccessat, CNG_AT_FDCWD, "/proc/thread-self/fd", 0, 0, 0,
+                0) == 0)
+        cng_g_fd_dir = "/proc/thread-self/fd";
+}
+
 static void fd_link(int fd, char *out, size_t sz) {
-    cng_snprintf(out, sz, "/proc/self/fd/%d", fd);
+    cng_snprintf(out, sz, "%s/%d", cng_g_fd_dir, fd);
 }
 
 /* The host's /proc: a zone the guest cannot put a symlink in, and whose magic
@@ -152,7 +238,181 @@ static long walk_dir(const char *dir) {
     return cur;
 }
 
-long cng_pin_at(int dirfd, const char *path, struct cng_pin *p) {
+/* `dir`, opened and verified: see the header. */
+static long pin_dir(const char *dir) {
+    /* The directory, and the kernel's own name for what was opened. A
+     * spelling that agrees is the directory at that path, reached without a
+     * link (the prefixes are stored as the kernel spells them, and below them
+     * the walk's form is symlink-free); one that does not is asked of the
+     * descriptor walk, which decides by inodes and not by names. */
+    long fd = open_dir(dir, PIN_DIR_FLAGS);
+    if (fd < 0)
+        return fd; /* ENOENT, ENOTDIR, EACCES, ELOOP: the directory's own */
+    char lk[32], real[CNG_PATH_MAX];
+    fd_link((int)fd, lk, sizeof lk);
+    long rn = sys_readlinkat(CNG_AT_FDCWD, lk, real, sizeof real - 1);
+    if (rn > 0 && (size_t)rn < sizeof real) {
+        real[rn] = '\0';
+        if (strcmp(real, dir) == 0)
+            return fd;
+    }
+    sys_close((int)fd);
+    return walk_dir(dir);
+}
+
+/* The name `nm` against `dfd`, opened O_PATH: no symlink, and a directory
+ * where one is asked for. */
+static long pin_name(int dfd, const char *nm, int need_dir) {
+    long fd = sys_openat(dfd, nm, CNG_O_PATH | CNG_O_NOFOLLOW | CNG_O_CLOEXEC,
+                         0);
+    if (fd < 0)
+        return fd;
+    unsigned m = fd_mode((int)fd) & CNG_S_IFMT;
+    if (m == CNG_S_IFLNK || (need_dir && m != CNG_S_IFDIR)) {
+        sys_close((int)fd);
+        return m == CNG_S_IFLNK ? -ELOOP : -ENOTDIR;
+    }
+    return fd;
+}
+
+/* ---- a full table ---------------------------------------------------------
+ *
+ * The holder: a fork of ours, whose copy of the descriptor table is its own.
+ * It closes a few numbers there to make room, opens what it is told, and
+ * waits, holding it, until the call is made. It runs nothing but raw system
+ * calls through the gate, with the handler's mask, and sends no signal when it
+ * goes (exit signal 0), so the guest's waits do not see it. The two speak
+ * through a shared page; whoever dies first is noticed by the other. */
+struct cng_pin_hold {
+    int cmd, seq, done; /* done == seq: `ans` answers the last command */
+    int need_dir;
+    long ans;
+    int pid, dfd;
+    char path[CNG_PATH_MAX];
+};
+#define HOLD_DIR  1
+#define HOLD_NAME 2
+#define HOLD_QUIT 3
+#define HOLD_ROOM 4 /* the most a pin opens at a time: two of the walk's, the
+                     * directory, the leaf */
+
+/* Asleep on *w while it is `v`, a tenth of a second at most. */
+static void hold_sleep(int *w, int v) {
+    long ts[2] = {0, 100000000};
+    CNG_SYS(__NR_futex, w, 0 /* FUTEX_WAIT */, v, ts, 0, 0);
+}
+
+__attribute__((noreturn)) static void hold_main(struct cng_pin_hold *h,
+                                                long parent, int keep) {
+    struct cng_rlimit rl;
+    long top = 0;
+    if (sys_prlimit64(0, CNG_RLIMIT_NOFILE, 0, &rl) == 0)
+        top = rl.cur > 0x7fffffff ? 0x7fffffff : (long)rl.cur;
+    for (int room = HOLD_ROOM; room && --top >= 0;)
+        if (top != keep && !cng_held_is(top) && sys_close((int)top) == 0)
+            room--;
+    for (int seen = 0;;) {
+        int seq;
+        while ((seq = __atomic_load_n(&h->seq, __ATOMIC_ACQUIRE)) == seen) {
+            if (CNG_SYS(__NR_getppid, 0, 0, 0, 0, 0, 0) != parent)
+                sys_exit(0);
+            hold_sleep(&h->seq, seen);
+        }
+        seen = seq;
+        if (h->cmd == HOLD_QUIT)
+            sys_exit(0);
+        h->ans = h->cmd == HOLD_DIR ? pin_dir(h->path)
+                                    : pin_name(h->dfd, h->path, h->need_dir);
+        __atomic_store_n(&h->done, seq, __ATOMIC_RELEASE);
+        CNG_SYS(__NR_futex, &h->done, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+    }
+}
+
+static void hold_tell(struct cng_pin_hold *h, int cmd) {
+    h->cmd = cmd;
+    __atomic_add_fetch(&h->seq, 1, __ATOMIC_RELEASE);
+    CNG_SYS(__NR_futex, &h->seq, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+}
+
+static void hold_end(struct cng_pin *p) {
+    struct cng_pin_hold *h = p->hold;
+    if (!h)
+        return;
+    p->hold = 0;
+    if (h->pid > 0) {
+        hold_tell(h, HOLD_QUIT);
+        while (CNG_SYS(__NR_wait4, h->pid, 0, 0x40000000 /* __WALL */, 0, 0,
+                       0) == -EINTR)
+            ;
+    }
+    sys_munmap(h, sizeof *h);
+}
+
+/* `path` pinned by the holder, which is made if there is none: its descriptor
+ * number, or the error. -EMFILE where there can be none. */
+static long hold_open(struct cng_pin *p, int cmd, int dfd, const char *path,
+                      int need_dir) {
+    struct cng_pin_hold *h = p->hold;
+    if (!h) {
+        h = sys_mmap(0, sizeof *h, CNG_PROT_READ | CNG_PROT_WRITE,
+                     CNG_MAP_SHARED | CNG_MAP_ANONYMOUS, -1, 0);
+        if (h == CNG_MAP_FAILED || cng_is_err((long)h))
+            return -EMFILE;
+        long me = sys_getpid();
+        long pid = CNG_SYS(__NR_clone, 0, 0, 0, 0, 0, 0);
+        if (pid == 0)
+            hold_main(h, me, dfd);
+        if (pid < 0) {
+            sys_munmap(h, sizeof *h);
+            return -EMFILE;
+        }
+        h->pid = (int)pid;
+        p->hold = h;
+    }
+    if (cng_strlcpy(h->path, path, sizeof h->path) >= sizeof h->path)
+        return -ENAMETOOLONG;
+    h->dfd = dfd;
+    h->need_dir = need_dir;
+    hold_tell(h, cmd);
+    int seq = h->seq, was;
+    while ((was = __atomic_load_n(&h->done, __ATOMIC_ACQUIRE)) != seq) {
+        hold_sleep(&h->done, was);
+        if (CNG_SYS(__NR_wait4, h->pid, 0, 1 | 0x40000000 /* WNOHANG|__WALL */,
+                    0, 0, 0) == h->pid) {
+            h->pid = 0; /* killed: there is nobody to hold it */
+            hold_end(p);
+            return -EMFILE;
+        }
+    }
+    return h->ans;
+}
+
+/* The directory of a pin whose table has no number for it. */
+static long pin_dir_held(struct cng_pin *p, const char *dir) {
+    long n = hold_open(p, HOLD_DIR, -1, dir, 0);
+    if (n < 0) {
+        hold_end(p);
+        return n;
+    }
+    char nm[CNG_PATH_MAX];
+    cng_strlcpy(nm, p->buf, sizeof nm);
+    if (cng_snprintf(p->buf, sizeof p->buf, "/proc/%d/fd/%d/%s", p->hold->pid,
+                     (int)n, nm) >= sizeof p->buf) {
+        hold_end(p);
+        return -ENAMETOOLONG;
+    }
+    p->dfd = CNG_AT_FDCWD;
+    p->pinned = 1;
+    p->name = p->buf;
+    return 0;
+}
+
+enum pin_how { PIN_ANY, PIN_HERE, PIN_OPEN, PIN_HELD };
+
+static long pin_at(int dirfd, const char *path, struct cng_pin *p,
+                   enum pin_how how) {
+    p->here = how == PIN_HERE;
+    p->hold = 0;
     p->dfd = dirfd;
     p->own = 0;
     p->pinned = 0;
@@ -198,42 +458,41 @@ long cng_pin_at(int dirfd, const char *path, struct cng_pin *p) {
     memcpy(dir, path, dl);
     dir[dl] = '\0';
 
+    if (how == PIN_HELD)
+        return pin_dir_held(p, dir);
     /* The directory the resolver's optimistic route opened for this call,
      * reached without a link and held since (dispatch.c): the one this would
      * open and verify, already verified. */
     long fd = cng_stash_take(dir, dl);
-    if (fd >= 0)
-        goto pinned;
-    /* The directory, and the kernel's own name for what was opened. A
-     * spelling that agrees is the directory at that path, reached without a
-     * link (the prefixes are stored as the kernel spells them, and below them
-     * the walk's form is symlink-free); one that does not is asked of the
-     * descriptor walk, which decides by inodes and not by names. */
-    fd = open_dir(dir, PIN_DIR_FLAGS);
     if (fd < 0)
-        return fd; /* ENOENT, ENOTDIR, EACCES, ELOOP: the directory's own */
-    char lk[32], real[CNG_PATH_MAX];
-    fd_link((int)fd, lk, sizeof lk);
-    long rn = sys_readlinkat(CNG_AT_FDCWD, lk, real, sizeof real - 1);
-    if (rn > 0 && (size_t)rn < sizeof real) {
-        real[rn] = '\0';
-        if (strcmp(real, dir) == 0)
-            goto pinned;
-    }
-    sys_close((int)fd);
-    fd = walk_dir(dir);
+        fd = pin_dir(dir);
+    if (fd == -EMFILE && how == PIN_ANY)
+        return pin_dir_held(p, dir);
     if (fd < 0)
         return fd;
-pinned:
     p->dfd = (int)fd;
     p->own = 1;
+    cng_ownfd_add(p->dfd);
     p->pinned = 1;
     p->name = p->buf;
     return 0;
 }
 
+long cng_pin_at(int dirfd, const char *path, struct cng_pin *p) {
+    return pin_at(dirfd, path, p, PIN_ANY);
+}
+long cng_pin_at_here(int dirfd, const char *path, struct cng_pin *p) {
+    return pin_at(dirfd, path, p, PIN_HERE);
+}
+long cng_pin_at_open(int dirfd, const char *path, struct cng_pin *p) {
+    return pin_at(dirfd, path, p, PIN_OPEN);
+}
+long cng_pin_at_held(int dirfd, const char *path, struct cng_pin *p) {
+    return pin_at(dirfd, path, p, PIN_HELD);
+}
+
 long cng_pin_leaf(struct cng_pin *p, int need_dir) {
-    if (!p->pinned || p->leaf >= 0)
+    if (!p->pinned || p->leaf >= 0 || p->link[0])
         return -EINVAL;
     char nm[CNG_PATH_MAX];
     size_t n = cng_strlcpy(nm, p->name, sizeof nm);
@@ -241,20 +500,20 @@ long cng_pin_leaf(struct cng_pin *p, int need_dir) {
         return -ENAMETOOLONG;
     while (n > 1 && nm[n - 1] == '/')
         nm[--n] = '\0';
-    long fd = sys_openat(p->dfd, nm, CNG_O_PATH | CNG_O_NOFOLLOW | CNG_O_CLOEXEC,
-                         0);
+    need_dir |= p->want_dir;
+    long fd = p->hold ? -EMFILE : pin_name(p->dfd, nm, need_dir);
+    if (fd == -EMFILE && !p->here) {
+        long n = hold_open(p, HOLD_NAME, p->dfd, nm, need_dir);
+        if (n < 0)
+            return n;
+        cng_snprintf(p->link, sizeof p->link, "/proc/%d/fd/%d", p->hold->pid,
+                     (int)n);
+        return 0;
+    }
     if (fd < 0)
         return fd;
-    unsigned m = fd_mode((int)fd) & CNG_S_IFMT;
-    if (m == CNG_S_IFLNK) {
-        sys_close((int)fd);
-        return -ELOOP;
-    }
-    if ((need_dir || p->want_dir) && m != CNG_S_IFDIR) {
-        sys_close((int)fd);
-        return -ENOTDIR;
-    }
     p->leaf = (int)fd;
+    cng_ownfd_add(p->leaf);
     fd_link((int)fd, p->link, sizeof p->link);
     return 0;
 }
@@ -264,17 +523,20 @@ int cng_pin_spell(const struct cng_pin *p, char *out, size_t sz) {
         return cng_strlcpy(out, p->name, sz) < sz ? 0 : -1;
     if (p->dfd < 0) /* the cwd: the name is already relative to it */
         return cng_strlcpy(out, p->name, sz) < sz ? 0 : -1;
-    return cng_snprintf(out, sz, "/proc/self/fd/%d/%s", p->dfd, p->name) < sz
+    return cng_snprintf(out, sz, "%s/%d/%s", cng_g_fd_dir, p->dfd, p->name) < sz
                ? 0
                : -1;
 }
 
 void cng_unpin(struct cng_pin *p) {
+    hold_end(p);
     if (p->leaf >= 0) {
+        cng_ownfd_del(p->leaf);
         sys_close(p->leaf);
         p->leaf = -1;
     }
     if (p->own && p->dfd >= 0) {
+        cng_ownfd_del(p->dfd);
         sys_close(p->dfd);
         p->own = 0;
     }
@@ -296,6 +558,7 @@ long cng_fd_lower(long fd, int *const *ours, int n, int cloexec, int keep) {
         if (moved < 0)
             return fd;
     }
+    cng_ownfd_del(to); /* the guest's from here, or closed unlisted below */
     if (CNG_SYS(__NR_dup3, fd, to, cloexec ? CNG_O_CLOEXEC : 0, 0, 0, 0) < 0) {
         if (moved >= 0)
             sys_close((int)moved);
@@ -308,9 +571,9 @@ long cng_fd_lower(long fd, int *const *ours, int n, int cloexec, int keep) {
 
 /* ---- the whole-path conveniences ---------------------------------------- */
 
-long cng_pin_open(const char *host, long flags, long mode) {
+static long pin_open(const char *host, long flags, long mode, int held) {
     struct cng_pin p;
-    long r = cng_pin_at(CNG_AT_FDCWD, host, &p);
+    long r = (held ? cng_pin_at_held : cng_pin_at_open)(CNG_AT_FDCWD, host, &p);
     if (r == 0) {
         if (!p.pinned)
             r = sys_openat(CNG_AT_FDCWD, p.name, flags, mode);
@@ -328,8 +591,13 @@ long cng_pin_open(const char *host, long flags, long mode) {
         int *ours[2] = {p.own ? &p.dfd : 0, &p.leaf};
         r = cng_fd_lower(r, ours, 2, (flags & CNG_O_CLOEXEC) != 0, 0);
     }
+    held |= !p.own; /* a pin of ours in the way of it, or none */
     cng_unpin(&p);
-    return r;
+    return r == -EMFILE && !held ? pin_open(host, flags, mode, 1) : r;
+}
+
+long cng_pin_open(const char *host, long flags, long mode) {
+    return pin_open(host, flags, mode, 0);
 }
 
 /* The stat family: NOFOLLOW on the pinned pair, or the leaf's own link

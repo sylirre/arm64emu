@@ -23,6 +23,14 @@ typedef struct {
 /* 4.7: the kernel disarms the stack as it delivers onto it, until sigreturn. */
 #define CNG_SS_AUTODISARM ((int)(1U << 31))
 
+/* Is `sp` on `ss`, as the kernel tells it (on_sig_stack)? One that disarms
+ * itself is never stood on: it is no alternate stack while it is in use. */
+static inline int cng_on_altstack(const cng_stack_t *ss, unsigned long sp) {
+    unsigned long lo = (unsigned long)ss->ss_sp;
+    return !(ss->ss_flags & CNG_SS_AUTODISARM) && sp > lo &&
+           sp - lo <= ss->ss_size;
+}
+
 struct cng_sigcontext {
     unsigned long long fault_address;
     unsigned long long regs[31]; /* x0..x30 */

@@ -13,6 +13,7 @@
 #include "cng/l2s.h"
 #include "cng/loader.h"
 #include "cng/monitor.h"
+#include "cng/ownmap.h"
 #include "cng/path.h"
 #include "cng/pin.h"
 #include "cng/procfs.h"
@@ -529,19 +530,24 @@ static long pin_errno_second(long nr, const long *a, const struct cng_pin *x,
  * no NOFOLLOW to set — or where the kernel follows regardless, after a
  * trailing slash — are made through the leaf's own fd link. `spell` and
  * `how` are storage the rewritten arguments may point into for the call.
+ * `held` has an open's pin kept out of the guest's descriptor table.
  * Returns 0, or the errno of a directory that could not be pinned (already
  * put through pin_errno). The caller unpins both, whatever the answer. */
 static long pin_args(long *nr, long *a, struct cng_pin *x, struct cng_pin *y,
-                     char *spell, struct cng_open_how *how) {
+                     char *spell, struct cng_open_how *how, int held) {
     int d1, p1, d2, p2;
     x->pinned = y->pinned = 0;
     x->own = y->own = 0;
     x->leaf = y->leaf = -1;
     x->dfd = y->dfd = -1;
+    x->hold = y->hold = 0;
     if (!reissue_pairs(*nr, &d1, &p1, &d2, &p2))
         return 0;
-    long e = cng_pin_at(d1 >= 0 ? (int)a[d1] : CNG_AT_FDCWD,
-                        (const char *)a[p1], x);
+    int opens = *nr == __NR_openat || *nr == __NR_openat2;
+    long e = (held    ? cng_pin_at_held
+              : opens ? cng_pin_at_open
+                      : cng_pin_at)(d1 >= 0 ? (int)a[d1] : CNG_AT_FDCWD,
+                                    (const char *)a[p1], x);
     if (e)
         return pin_errno(*nr, a, e);
     if (d2 >= 0) {
@@ -578,7 +584,7 @@ static long pin_args(long *nr, long *a, struct cng_pin *x, struct cng_pin *y,
             a[2] &= ~(long)CNG_O_NOFOLLOW;
         } else if (a[2] & CNG_O_NOFOLLOW) {
             ; /* the guest's own, and all the refusal needed */
-        } else if (open_as_openat2(a[2], a[3], how)) {
+        } else if (!x->hold && open_as_openat2(a[2], a[3], how)) {
             *nr = __NR_openat2;
             a[2] = (long)how;
             a[3] = (long)sizeof *how;
@@ -593,7 +599,9 @@ static long pin_args(long *nr, long *a, struct cng_pin *x, struct cng_pin *y,
         if (x->want_dir && !(how->flags & CNG_O_CREAT)) {
             LEAF(1);
             how->flags &= ~(unsigned long)CNG_O_NOFOLLOW;
-        } else if (!(how->flags & CNG_O_NOFOLLOW))
+        } else if (x->hold) /* reached through a link of /proc's own */
+            how->flags |= CNG_O_NOFOLLOW;
+        else if (!(how->flags & CNG_O_NOFOLLOW))
             how->resolve |= CNG_RESOLVE_NO_SYMLINKS;
         break;
     case __NR_mkdirat:
@@ -615,6 +623,12 @@ static long pin_args(long *nr, long *a, struct cng_pin *x, struct cng_pin *y,
             long le = cng_pin_leaf(x, 1);
             if (le)
                 return le;
+            if (x->hold) {
+                a[0] = CNG_AT_FDCWD;
+                a[1] = (long)x->link;
+                a[4] |= CNG_AT_SYMLINK_FOLLOW;
+                break;
+            }
             a[0] = x->leaf;
             a[1] = (long)"";
             a[4] |= CNG_AT_EMPTY_PATH;
@@ -682,6 +696,8 @@ static long pin_args(long *nr, long *a, struct cng_pin *x, struct cng_pin *y,
         break;
     case __NR_chdir:
         LEAF(1);
+        if (x->hold)
+            break; /* by the link */
         *nr = __NR_fchdir;
         a[0] = x->leaf;
         break;
@@ -795,8 +811,8 @@ static long reissue_svc(const long *a, long nr) {
     return r;
 }
 
-static long reissue(long a0, long a1, long a2, long a3, long a4, long a5,
-                    long nr) {
+static long reissue_1(long a0, long a1, long a2, long a3, long a4, long a5,
+                      long nr, int held) {
     char pb[CNG_PATH_MAX];
     /* accept(2) is accept4(2) with no flags, and an ambient filter can allow
      * the one without the other: Android's allows only accept4, because bionic
@@ -821,7 +837,7 @@ static long reissue(long a0, long a1, long a2, long a3, long a4, long a5,
     struct cng_pin x, y;
     char spell[CNG_PATH_MAX];
     struct cng_open_how how;
-    long r = pin_args(&callnr, a, &x, &y, spell, &how);
+    long r = pin_args(&callnr, a, &x, &y, spell, &how, held);
     if (r == 0) {
         r = reissue_svc(a, callnr);
         /* A kernel without the newer form: remembered, and the other form
@@ -837,7 +853,7 @@ static long reissue(long a0, long a1, long a2, long a3, long a4, long a5,
                 g_no_openat2 = 1;
             cng_unpin(&x);
             cng_unpin(&y);
-            return reissue(a0, a1, a2, a3, a4, a5, nr);
+            return reissue_1(a0, a1, a2, a3, a4, a5, nr, held);
         }
         /* The pin's descriptors were open under the guest's open, which
          * landed above them (cng_fd_lower). The close-on-exec bit is the
@@ -852,12 +868,23 @@ static long reissue(long a0, long a1, long a2, long a3, long a4, long a5,
                              0);
         }
     }
+    /* No number for the guest's open, with one of the pin's in the table: the
+     * last there was, it may be, and so the guest's (cng_pin_at_open). */
+    int again = r == -EMFILE && x.own && !held &&
+                (nr == __NR_openat || nr == __NR_openat2);
     cng_unpin(&x);
     cng_unpin(&y);
+    if (again)
+        return reissue_1(a0, a1, a2, a3, a4, a5, nr, 1);
     if (cng_g_debug && r < 0 && r != -ENOENT)
         cng_dprintf(2, "[cng] nr=%ld %s -> errno=%ld\n", nr,
                     dbg_path(a0, a1, pb, sizeof pb), -r);
     return r;
+}
+
+static long reissue(long a0, long a1, long a2, long a3, long a4, long a5,
+                    long nr) {
+    return reissue_1(a0, a1, a2, a3, a4, a5, nr, 0);
 }
 
 /* --- calls that can block, from the SIGSYS handler -------------------------
@@ -979,8 +1006,10 @@ static int tracee_blocks(long nr, long a0, long a1) {
 #define PROC_MAGIC_GUEST 1 /* rewritten to a guest path; keep resolving */
 #define PROC_MAGIC_HOST  2 /* already a host path; resolution is done */
 #define PROC_MAGIC_LONG  3 /* exe/cwd/root, whose expansion does not fit */
+#define PROC_MAGIC_GONE  4 /* our own cwd, removed: the name it had is put back */
 
-static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz);
+static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz,
+                            int *gone);
 
 /* The decimal run at *p, which in every /proc name that matters here is a pid
  * or a descriptor number — both ints. So anything past INT_MAX names neither,
@@ -1051,7 +1080,7 @@ static int proc_pid_visible(const char *canon) {
         return 1; /* self / thread-self */
     const char *q = canon + 6;
     long pid = parse_int_run(&q);
-    return pid < 0 ? 0 : cng_procreg_has((int)pid);
+    return pid < 0 ? 0 : cng_procreg_owner((int)pid) != 0;
 }
 
 /* Is `canon` "/proc/<pid|self|thread-self>/fd/<n>" or ".../fdinfo/<n>" (a
@@ -1076,6 +1105,8 @@ static int proc_fd_held(const char *canon) {
         return 0;
     const char *pp = canon + 6;
     long pid = *pp >= '0' && *pp <= '9' ? parse_int_run(&pp) : sys_getpid();
+    if (pid > 0)
+        pid = cng_procreg_owner((int)pid);
     return pid > 0 && cng_held_hidden((int)pid, fd);
 }
 
@@ -1170,9 +1201,15 @@ static int proc_magic(char *cur, size_t sz) {
         return PROC_MAGIC_NONE;
     memcpy(link, cur, pl + vl);
     link[pl + vl] = '\0';
-    long n = proc_self_fixup(link, tmp, sizeof tmp);
+    int gone;
+    long n = proc_self_fixup(link, tmp, sizeof tmp, &gone);
     if (n < 0)
         return PROC_MAGIC_NONE;
+    if (gone && (size_t)n < sizeof tmp) { /* the walk pushes no more than it */
+        tmp[n] = '\0';
+        cng_strlcpy(cur, tmp, sz);
+        return PROC_MAGIC_GONE;
+    }
     if ((size_t)n >= sizeof tmp ||
         cng_strlcpy(tmp + n, rest + vl, sizeof tmp - (size_t)n) >=
             sizeof tmp - (size_t)n)
@@ -1481,6 +1518,49 @@ static int splice_rest(char *rest, size_t sz, const char *tgt,
 int cng_g_pathfast_off = 0;
 int cng_g_pathfast_verify = 0;
 
+static int host_dir_guest(const char *hdir, char *gdir, size_t sz);
+
+/* The working directory's guest name, as the kernel has it now; its length,
+ * and in *gone whether it has been removed.
+ *
+ * A kernel's cwd is a directory, not a name: rename the one a process sits in
+ * and its relative names keep resolving while getcwd() reports the new one;
+ * remove it and getcwd() is ENOENT, the names in it are gone whatever stands
+ * at the old path since, "." is still it and ".." still climbs out. chdir and
+ * fchdir move the host process's own cwd, so the host's kernel is asked, by
+ * every lookup that starts there: the name in the view (cng_fs_cwd) is only
+ * the last one it was known by. That one stands wherever it still leads to the
+ * directory -- one bound at two names keeps the one the guest went in by --
+ * and where the host's answer is none of the guest's names, which is a cwd
+ * outside a chroot's new root.
+ *
+ * A removed one's name is what /proc has of it: where it was last, under the
+ * name its parent has now. */
+__attribute__((noinline)) static size_t cwd_now(char *out, size_t sz,
+                                                int *gone) {
+    char host[CNG_PATH_MAX], real[CNG_PATH_MAX];
+    size_t n = cng_fs_cwd(out, sz);
+    long r = sys_getcwd(real, sizeof real);
+    *gone = r == -ENOENT;
+    if (n >= sz || (!*gone && (r <= 0 || real[0] != '/')))
+        return n; /* not the host's to say, or "(unreachable)" */
+    if (*gone) {
+        r = sys_readlinkat(CNG_AT_FDCWD, "/proc/self/cwd", real,
+                           sizeof real - 1);
+        if (r <= 10 || memcmp(real + r - 10, " (deleted)", 10))
+            return n;
+        real[r - 10] = '\0';
+    }
+    if (cng_fs_translate(cng_g_fs, out, host, sizeof host) == 0 &&
+        strcmp(host, real) == 0)
+        return n;
+    if (host_dir_guest(real, host, sizeof host) != 0)
+        return n;
+    cng_fs_set_cwd(cng_g_fs, host);
+    cng_procreg_set_cwd(host); /* /proc/<pid>/cwd */
+    return cng_strlcpy(out, host, sz);
+}
+
 static int under_zone(const char *canon, const char *z, size_t zl) {
     return strncmp(canon, z, zl) == 0 && (canon[zl] == '/' || canon[zl] == '\0');
 }
@@ -1514,7 +1594,7 @@ static long open_linkless(const char *dir, size_t dl) {
     if (fd < 0)
         return -1;
     char lk[40], real[CNG_PATH_MAX];
-    cng_snprintf(lk, sizeof lk, "/proc/self/fd/%d", (int)fd);
+    cng_snprintf(lk, sizeof lk, "%s/%d", cng_g_fd_dir, (int)fd);
     long rn = sys_readlinkat(CNG_AT_FDCWD, lk, real, sizeof real - 1);
     if (rn > 0 && (size_t)rn == dl && memcmp(real, dir, dl) == 0)
         return fd;
@@ -1535,9 +1615,10 @@ static long host_reaches(int at, const char *path) {
 static int resolve_fast(const char *path, int deref_final, char *out,
                         size_t outsz, int stash) {
     char canon[CNG_PATH_MAX], host[CNG_PATH_MAX];
+    int gone = 0;
     if (path[0] == '/')
         cng_strlcpy(canon, "/", sizeof canon);
-    else if (cng_fs_cwd(canon, sizeof canon) >= sizeof canon)
+    else if (cwd_now(canon, sizeof canon, &gone) >= sizeof canon || gone)
         return 0;
     int dot = 0; /* the name ends in a "." */
     for (const char *p = path; *p;) {
@@ -1691,11 +1772,10 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
     int scoped = lim && (lim->beneath || lim->in_root) && lim->scope;
     if (scoped && path[0] == '/' && lim->beneath)
         return -EXDEV;
-    /* The cwd is copied out under the view's protocol (a chdir on another
-     * thread replaces the view whole; it never edits the one being read). */
+    int gone = 0; /* the walk stands in a cwd that has been removed */
     size_t bl = scoped            ? cng_strlcpy(canon, lim->scope, sizeof canon)
                 : path[0] == '/'  ? cng_strlcpy(canon, "/", sizeof canon)
-                                  : cng_fs_cwd(canon, sizeof canon);
+                                  : cwd_now(canon, sizeof canon, &gone);
     if (bl >= sizeof canon || cng_strlcpy(rest, path, sizeof rest) >= sizeof rest)
         return -ENAMETOOLONG;
 
@@ -1737,7 +1817,7 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
         p = end;
 
         if (clen == 1 && comp[0] == '.') {
-            if (!only_dots(end))
+            if (gone || !only_dots(end))
                 continue;
             long e = dir_passable(canon, lim);
             if (e)
@@ -1751,11 +1831,12 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
             int top = scoped && strcmp(canon, lim->scope) == 0;
             if (top && lim->beneath)
                 return -EXDEV;
-            long e = dir_passable(canon, lim);
+            long e = gone ? 0 : dir_passable(canon, lim);
             if (e)
                 return (int)e;
             if (top)
                 continue;
+            gone = 0; /* out of it, into a directory that is there */
             canon_pop(canon);
             /* Backing out of a bind leaves its mount as surely as entering one
              * does, and RESOLVE_NO_XDEV forbids the crossing either way. */
@@ -1763,6 +1844,8 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
                 return -EXDEV;
             continue;
         }
+        if (gone)
+            return -ENOENT; /* there is no name in a removed directory */
         if (canon_push(canon, sizeof canon, comp, clen) < 0)
             return -ENAMETOOLONG;
         if (xdev_hit(lim, start, canon))
@@ -1803,6 +1886,7 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
          * still that link, refused as one before its length is the answer),
          * an fd link when it is one rather than the directory they live in. */
         int magic_link = magic == PROC_MAGIC_GUEST || magic == PROC_MAGIC_LONG ||
+                         magic == PROC_MAGIC_GONE ||
                          (magic == PROC_MAGIC_HOST && !proc_fd_dir(canon));
         if (magic_link && lim) {
             if (lim->no_magiclinks || lim->no_symlinks)
@@ -1816,6 +1900,14 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
         }
         if (magic == PROC_MAGIC_LONG)
             return -ENAMETOOLONG;
+        if (magic == PROC_MAGIC_GONE) {
+            /* Our own cwd, removed: the link leads to the directory all the
+             * same, and `canon` is the name it had. */
+            if (++nlinks > 40)
+                return -ELOOP;
+            gone = 1;
+            continue;
+        }
         if (magic == PROC_MAGIC_HOST) {
             /* The magic path IS the host path: the kernel takes it straight to
              * the open file description, anonymous and deleted files included.
@@ -1967,6 +2059,15 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
         return -EXDEV;
     if (lim && lim->canon)
         cng_strlcpy(lim->canon, canon, CNG_PATH_MAX);
+    /* The removed cwd itself: no name leads there any more, and only the
+     * host's own cwd still is it. That is "." to a call asked with a relative
+     * name, whose dirfd is the cwd; an absolute one came by /proc/self/cwd,
+     * and its dirfd may be any. */
+    if (gone)
+        return cng_strlcpy(out, path[0] == '/' ? "/proc/self/cwd/." : ".",
+                           outsz) < outsz
+                   ? 0
+                   : -ENAMETOOLONG;
     /* Hand the requirement to the translation, which puts it on the host path:
      * the walk is done with names, and this is a statement about the file the
      * last name reached. */
@@ -2021,8 +2122,9 @@ int cng_resolve(const char *path, int deref_final, char *out, size_t outsz) {
     return resolve_1(path, deref_final, out, outsz, 0, 0);
 }
 
-/* "/proc/self/fd/<fd>" into out[40]. fd args are 32-bit: glibc passes ints in
- * w-registers and may leave the x-register's top half dirty, so truncate.
+/* "/proc/self/fd/<fd>" (cng_g_fd_dir) into out[40]. fd args are 32-bit: glibc
+ * passes ints in w-registers and may leave the x-register's top half dirty, so
+ * truncate.
  *
  * A negative number is not a descriptor and names no such file, but it has to
  * spell as one: writing the digits of -100 without its sign produced
@@ -2030,7 +2132,8 @@ int cng_resolve(const char *path, int deref_final, char *out, size_t outsz) {
  * makes every negative a path that simply does not exist, which is the only
  * honest answer a caller that reaches here with one can be given. */
 static void proc_fd_path(long fd, char *out) {
-    size_t p = cng_strlcpy(out, "/proc/self/fd/", 40);
+    size_t p = cng_strlcpy(out, cng_g_fd_dir, 40);
+    out[p++] = '/';
     char num[16];
     int ni = 0;
     int v32 = (int)fd;
@@ -2414,12 +2517,26 @@ static long dirfd_verdict(long dirfd, const char *gp) {
                : -ENOTDIR;
 }
 
+/* The cwd as a host path: what AT_EMPTY_PATH is asked of, which looks no name
+ * up and so takes no leave to search it. */
+__attribute__((noinline)) static int resolve_cwd(char *out, size_t sz) {
+    char cwd[CNG_PATH_MAX];
+    int gone;
+    size_t n = cwd_now(cwd, sizeof cwd, &gone);
+    if (gone)
+        return cng_strlcpy(out, ".", sz) < sz ? 0 : -ENAMETOOLONG;
+    return n < sizeof cwd && cng_fs_translate(cng_g_fs, cwd, out, sz) == 0
+               ? 0
+               : -ENAMETOOLONG;
+}
+
 /* A guest name against the root or the cwd, as a host path: the walk's answer,
- * and for a name that does not fit it, or is empty (AT_EMPTY_PATH, the cwd
- * itself), the lexical translation's. */
+ * and for a name that does not fit it the lexical translation's. */
 static int resolve_abs(const char *path, int deref, char *out, size_t sz,
                        struct cng_res_limit *lim) {
-    int r = path[0] ? resolve_1(path, deref, out, sz, lim, 1) : -ENAMETOOLONG;
+    if (!path[0])
+        return resolve_cwd(out, sz);
+    int r = resolve_1(path, deref, out, sz, lim, 1);
     if (r != -ENAMETOOLONG)
         return r;
     return cng_fs_translate(cng_g_fs, path, out, sz) == 0 ? 0 : -ENAMETOOLONG;
@@ -2502,9 +2619,10 @@ static int scope_overlay(const char *gdir) {
 int cng_scope_needs_walk(long dirfd, char *gdir, size_t sz) {
     int dfd = (int)dirfd; /* int arg: the x-register's top half may be dirty */
     if (dfd == CNG_AT_FDCWD) {
-        /* The virtual cwd, which is the guest's own answer — the host cwd is
-         * only its translation and would have to be mapped back. */
-        if (cng_fs_cwd(gdir, sz) >= sz) {
+        /* A removed one has no name to walk from, and nothing in it: the
+         * kernel's own scoping answers for it, or scope_unnamed(). */
+        int gone;
+        if (cwd_now(gdir, sz, &gone) >= sz || gone) {
             gdir[0] = '\0';
             return 0;
         }
@@ -2534,7 +2652,8 @@ int cng_scope_needs_walk(long dirfd, char *gdir, size_t sz) {
  * name under BENEATH is EXDEV before the descriptor is looked at, then a number
  * that is no descriptor is EBADF and one on anything but a directory ENOTDIR.
  * What is left is a directory with no name the guest could have used, which
- * is refused as every other route refuses it. */
+ * is refused as every other route refuses it, or a cwd that has been removed,
+ * where no name is. */
 static long scope_unnamed(long dirfd, const char *gp, unsigned long resolve) {
     int dfd = (int)dirfd;
     if (gp && gp[0] == '/' && (resolve & CNG_RESOLVE_BENEATH))
@@ -2546,8 +2665,9 @@ static long scope_unnamed(long dirfd, const char *gp, unsigned long resolve) {
             return e;
         if ((*(unsigned *)(st + STAT_MODE_OFF) & CNG_S_IFMT) != CNG_S_IFDIR)
             return -ENOTDIR;
+        return -EACCES;
     }
-    return -EACCES;
+    return -ENOENT;
 }
 
 /* Is the directory a scoped openat2 resolves under one of a :ro bind's? Then
@@ -2647,7 +2767,10 @@ static long entry_dir_verdict(long dirfd, const char *host) {
     struct cng_pin p;
     long e = cng_pin_at((int)dirfd, host, &p);
     if (e == 0 && p.pinned) {
-        e = host_reaches(p.dfd, ".");
+        char *b = p.hold ? strrchr(p.buf, '/') : 0;
+        if (b)
+            cng_strlcpy(b + 1, ".", 2);
+        e = host_reaches(p.dfd, b ? p.buf : ".");
         if (e == -EACCES && cng_fake_root())
             e = 0;
     }
@@ -3230,8 +3353,11 @@ static int may_be_mount_point(const char *gp) {
 /* /proc/<pid>/{exe,cwd,root} -> guest-visible link target. Our own process
  * answers from the live view; another guest process from the registry entry it
  * published (a host process never gets here — the path layer hides it). Returns
- * bytes written (no NUL, like readlink) or -1 if `canon` isn't one of these. */
-static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz) {
+ * bytes written (no NUL, like readlink) or -1 if `canon` isn't one of these.
+ * *gone says that it is our own cwd and has been removed, for the caller to
+ * make " (deleted)" of; another process's is the name it last published. */
+static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz,
+                            int *gone) {
     size_t pl = proc_pid_prefix(canon, 0);
     if (!pl)
         return -1;
@@ -3241,16 +3367,25 @@ static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz) {
 
     const char *val = 0;
     char own[CNG_PROCREG_PATH + 1], cwd[CNG_PATH_MAX];
-    if (rest[0] == 'c')
-        cng_fs_cwd(cwd, sizeof cwd);
+    *gone = 0;
     if (proc_pid_prefix(canon, 1)) { /* self / thread-self */
+        if (rest[0] == 'c')
+            cwd_now(cwd, sizeof cwd, gone);
         val = rest[0] == 'e' ? cng_g_exe_guest : rest[0] == 'c' ? cwd : "/";
     } else {
         const char *q = canon + 6;
         long pid = parse_int_run(&q);
         if (pid < 0)
             return -1; /* no process is numbered that high */
+        if (!(pid = cng_procreg_owner((int)pid)))
+            return -1;
+        int zombie = 0;
+        if (pid != sys_getpid() && cng_proc_starttime((int)pid, &zombie) &&
+            zombie)
+            return -1; /* exited: the kernel's links lead nowhere (ENOENT) */
         if (pid == sys_getpid()) {
+            if (rest[0] == 'c')
+                cwd_now(cwd, sizeof cwd, gone);
             val = rest[0] == 'e' ? cng_g_exe_guest : rest[0] == 'c' ? cwd : "/";
         } else if (rest[0] == 'r') {
             val = "/"; /* every guest process shares this session's root */
@@ -3474,6 +3609,20 @@ static long rl_answer(const char *val, long n, long ubuf, int bufsiz) {
                                                                      : n;
 }
 
+/* ...and for one of exe, cwd and root: the name of a removed cwd is followed by
+ * what d_path says of it, or is too long with it. */
+static long rl_target(char *val, long n, size_t sz, int gone, long ubuf,
+                      int bufsiz) {
+    if (gone) {
+        size_t l = (size_t)n;
+        if (l >= sz ||
+            (l += cng_strlcpy(val + l, " (deleted)", sz - l)) >= sz)
+            return -ENAMETOOLONG;
+        n = (long)l;
+    }
+    return rl_answer(val, n, ubuf, bufsiz);
+}
+
 /* readlinkat of a name that is not there (`err`), which may be exe, cwd or root
  * in a /proc that is not the host's: the rootfs's under --no-proc, or a bind's.
  * Opening one of the three, or running it, works there all the same
@@ -3490,8 +3639,9 @@ __attribute__((noinline)) static long rl_viewlink(const char *p, long ubuf,
         cng_fs_untranslate(cng_g_fs, p, guest, sizeof guest) != 0 ||
         !proc_view_link(guest))
         return err;
-    long n = proc_self_fixup(guest, val, sizeof val);
-    return n < 0 ? err : rl_answer(val, n, ubuf, bufsiz);
+    int gone;
+    long n = proc_self_fixup(guest, val, sizeof val, &gone);
+    return n < 0 ? err : rl_target(val, n, sizeof val, gone, ubuf, bufsiz);
 }
 
 /* 1 if the open fd refers to the host's real /proc — the directory whose
@@ -3545,7 +3695,8 @@ static int fd_dir_held(const char *h, int *out) {
     }
     if (strcmp(q, "fd") != 0 && strcmp(q, "fdinfo") != 0)
         return 0;
-    return cng_held_list((int)pid, out);
+    pid = cng_procreg_owner((int)pid);
+    return pid ? cng_held_list((int)pid, out) : 0;
 }
 
 /* Is `nm` the decimal spelling of one of the `n` numbers in `fds`? */
@@ -3626,17 +3777,33 @@ static int fd_is_rootfs_root(long fd) {
 #define DENTS_BOUNCE 32768
 
 /* The final view goes out in one copy. A guest buffer that will not take it
- * is -EFAULT — and the stream is put back where it was before the kernel was
- * asked, since the records it moved past were never delivered: the kernel
- * itself leaves f_pos at the record it could not copy. `pos` is that place
- * (0 for the first read of a stream, which is also where the overlay records
- * are injected, so a retried first read injects them again), or -1 where it
- * could not be read, and then the stream stays where the kernel left it. */
-static long dents_out(long fd, long guest, const char *bnc, long n, long pos) {
+ * whole gets the records it has room for, one at a time as the kernel writes
+ * them, and the stream goes on after the last of those. One that takes none of
+ * the kernel's records (`pre` bytes of ours are ahead of those) is -EFAULT --
+ * and the stream is put back where it was before the kernel was asked, since
+ * the records it moved past were never delivered: the kernel itself leaves
+ * f_pos at the record it could not copy. `pos` is that place (0 for the first
+ * read of a stream, which is also where the overlay records are injected, so a
+ * retried first read injects them again), or -1 where it could not be read, and
+ * then the stream stays where the kernel left it. */
+static long dents_out(long fd, long guest, const char *bnc, long n, long pre,
+                      long pos) {
     if (n <= 0)
         return n;
     if (cng_user_copyout((char *)guest, bnc, (unsigned long)n) == 0)
         return n;
+    long out = 0, off = -1;
+    while (pos >= 0 && out + 19 <= n) {
+        unsigned short reclen;
+        memcpy(&reclen, bnc + out + 16, sizeof reclen);
+        if (!reclen || out + reclen > n ||
+            cng_user_copyout((char *)guest + out, bnc + out, reclen) < 0)
+            break;
+        memcpy(&off, bnc + out + 8, sizeof off); /* d_off: the next one's */
+        out += reclen;
+    }
+    if (out > pre && sys_lseek((int)fd, off, CNG_SEEK_SET) >= 0)
+        return out;
     if (pos >= 0)
         sys_lseek((int)fd, pos, CNG_SEEK_SET);
     return -EFAULT;
@@ -3754,7 +3921,7 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
      * neither "." nor "..", which no filesystem does; the overlay records
      * are the whole answer. */
     if (n == 0)
-        return dents_out(a0, a1, bnc, pre, pos);
+        return dents_out(a0, a1, bnc, pre, pre, pos);
     /* Hidden-process view, listing side: the path layer makes a host
      * process's /proc entry unreachable, but `ls /proc` and `ps` read the
      * directory, so the numeric entries have to go as well (at_proc, decided
@@ -3762,7 +3929,7 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
     if (at_proc && !dents_have_pid(kb, n))
         at_proc = 0;
     if (!cng_g_l2s && !at_proc && !nhide)
-        return dents_out(a0, a1, bnc, pre + n, pos);
+        return dents_out(a0, a1, bnc, pre + n, pre, pos);
     int at_root = cng_g_l2s && fd_is_rootfs_root(a0);
     for (;;) {
         /* linux_dirent64: d_ino u64 @0, d_reclen u16 @16, d_type u8 @18,
@@ -3802,12 +3969,12 @@ __attribute__((noinline)) static long do_getdents64(long a0, long a1, long a2,
             o += reclen;
         }
         if (w > 0)
-            return dents_out(a0, a1, bnc, pre + w, pos);
+            return dents_out(a0, a1, bnc, pre + w, pre, pos);
         /* A whole batch of ours: re-read, so a filtered 0 is not mistaken
          * for end-of-directory. */
         n = reissue(a0, (long)kb, cap, a3, a4, a5, __NR_getdents64);
         if (n <= 0)
-            return pre ? dents_out(a0, a1, bnc, pre, pos) : n;
+            return pre ? dents_out(a0, a1, bnc, pre, pre, pos) : n;
     }
 }
 
@@ -4048,8 +4215,8 @@ static int empty_path_ok(long nr, long a0, long a2, long a3, long a4) {
     case __NR_linkat:
         return ((int)a4 & CNG_AT_EMPTY_PATH) != 0;
     case __NR_fchmodat2:
-        return ((int)a3 & CNG_AT_EMPTY_PATH) != 0;
     case __NR_faccessat2:
+    case __NR_utimensat:
         return ((int)a3 & CNG_AT_EMPTY_PATH) != 0;
     case __NR_name_to_handle_at:
         return ((int)a4 & CNG_AT_EMPTY_PATH) != 0;
@@ -4097,25 +4264,16 @@ static void uts_set(char *field, const char *val) {
  *                    none of them can have inherited anything — each is
  *                    recorded 0. T is recorded 1, and the floor goes up.
  *   get, on task T   T's own entry, or the floor where it has none: a task we
- *                    have never seen was created after the snapshot, and its
- *                    creator therefore held the bit.
+ *                    have no entry for was created after the snapshot, by a
+ *                    creator that held the bit.
+ *   new, thread T    recorded with its creator's bit before it enters the
+ *                    guest (cng_nnp_adopt, from thread.c), where the floor
+ *                    would say otherwise: a task created after the snapshot by
+ *                    a sibling that does NOT hold the bit.
  *
- * The floor is what makes the common shape right without a per-thread hook:
- * set it in main, then spawn workers, and every worker reads 1 as it would on
- * a kernel. The residue is the shape that needs the hook — a task created
- * after the snapshot by a sibling that does NOT hold the bit reads 1 where the
- * kernel says 0 — and there is no honest way to close it here: knowing a new
- * task's creator means trapping thread creation, and a thread-creating clone
- * is the one call this design cannot trap (a re-issued clone comes back into
- * the handler on the new thread's stack, with no frame to sigreturn through;
- * see cng_build_seccomp_traceall). Nothing else about the emulation depends on
- * being told. The other residue is a tid the kernel hands out again after the
- * thread recorded under it has exited, which needs a set, an exit, and the
- * whole pid space to come round before a new task lands on that number.
- *
- * Both leave a task reading a bit it did not ask for either way, which is what
- * a single global did for every task in the process — so neither is a step
- * back from what this replaces.
+ * The floor is what makes the common shape cheap: set the bit in main, then
+ * spawn workers, and every worker reads 1 as it would on a kernel with nothing
+ * recorded for it. The residue is a table that has filled (below).
  *
  * The table is ordinary memory, so it survives our emulated execve exactly as
  * the bit survives a real one. A fork is the one event that has to reset it:
@@ -4129,9 +4287,9 @@ static void uts_set(char *field, const char *val) {
  * catch one without the other. 0 is free, and a tid is never 0, so a free slot
  * cannot be mistaken for an entry. Open addressing from a hash of the tid.
  *
- * Nothing is ever taken back out. A table that fills — 128 tasks recorded, and
- * only a set records any — stops recording, and the tasks that did not fit
- * read the floor, which is exactly where this started. Freeing entries would
+ * Nothing is ever taken back out. A table that fills — 128 tasks recorded, by
+ * a set or as threads whose creator lacks the bit — stops recording, and the
+ * tasks that did not fit read the floor. Freeing entries would
  * buy a little and cost the invariant the probe runs rest on: a hole in the
  * middle of a run ends a later entry's chain, and the task it belonged to
  * would start reading the floor as well. */
@@ -4220,8 +4378,12 @@ static int nnp_tasks(long *out, int max) {
     return got < 0 ? -1 : n;
 }
 
+/* Setters between their snapshot of the tasks and the floor's rise. */
+static int g_nnp_setting;
+
 /* PR_SET_NO_NEW_PRIVS from this task. */
 static void nnp_set(void) {
+    __atomic_add_fetch(&g_nnp_setting, 1, __ATOMIC_SEQ_CST);
     long self = sys_gettid();
     long live[NNP_N];
     int n = nnp_tasks(live, NNP_N);
@@ -4234,7 +4396,27 @@ static void nnp_set(void) {
             nnp_put(live[k], 0, 1);
     /* Last: until it is up, nothing is looked up at all, and a task that has
      * just been recorded 0 must not read 1 on the way there. */
-    __atomic_store_n(&g_nnp_floor, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_nnp_floor, 1, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&g_nnp_setting, 1, __ATOMIC_SEQ_CST);
+}
+
+/* The calling task's bit is `val`: a new thread's, before it enters the guest
+ * -- the bit its creator held, whatever the floor says of a task with no
+ * entry, or the entry a dead thread of the same tid left -- and the leader's
+ * that carries another thread's exec. Recorded only where the two differ, so
+ * that threads made after the whole process has the bit fill no table; and
+ * where nothing has set the bit there is nothing to record. A setter at work
+ * right now either has a new thread in its snapshot, and its 0 is this one's
+ * value (a creator with the bit has the floor up already), or took the
+ * snapshot before the thread was there, and is still counted here. */
+void cng_nnp_adopt(int val) {
+    if (!__atomic_load_n(&g_nnp_setting, __ATOMIC_SEQ_CST) &&
+        !__atomic_load_n(&g_nnp_floor, __ATOMIC_SEQ_CST))
+        return;
+    long tid = sys_gettid();
+    int v = nnp_lookup(tid);
+    if ((v < 0 ? 1 : v) != val)
+        nnp_put(tid, val, 0);
 }
 
 /* PR_GET_NO_NEW_PRIVS for this task. Cheap until something sets the bit: with
@@ -4255,6 +4437,7 @@ int cng_nnp_get(void) {
 void cng_nnp_fork_child(int val) {
     for (unsigned i = 0; i < NNP_N; i++)
         __atomic_store_n(&g_nnp[i], 0L, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_nnp_setting, 0, __ATOMIC_RELAXED); /* the parent's */
     __atomic_store_n(&g_nnp_floor, val, __ATOMIC_RELEASE);
 }
 
@@ -4710,6 +4893,13 @@ static int ctl_may_carry_fds(const struct cng_msghdr *h) {
            h->controllen >= sizeof(struct cng_cmsghdr) + sizeof(int);
 }
 
+/* Does a receive's header ask for the source address? With no room for it too:
+ * its length is reported all the same (move_addr_to_user). Not with a negative
+ * length, which is the kernel's to refuse before anything is received. */
+static int msg_wants_name(const struct cng_msghdr *h) {
+    return h->name && (int)h->namelen >= 0;
+}
+
 /* One recvmsg with the header, and what it points at that this layer has to
  * look at, taken out of the guest's memory: the header is always a copy of
  * ours (the kernel writes msg_namelen, msg_controllen and msg_flags back into
@@ -5012,7 +5202,8 @@ static long mmsg_deadline_report(struct mmsg_deadline *d, long tp,
  * and suspends the parent until the child execs. Our execve is emulated
  * in-process, so a shared-VM child would load the new program over the parent
  * and never issue the real execve that resumes it. Convert it to a plain COW
- * fork, with two stack adjustments:
+ * fork, the parent's wait and the child's writes put back on top (vfork.c),
+ * with two stack adjustments:
  *  - pass child_stack=0 to the real clone so the forked child inherits (COW)
  *    the parent's current SP — which here is the *scratch stack* this runs on.
  *    The child must unwind these frames and leave through the handler's exit;
@@ -5104,6 +5295,11 @@ void cng_clone_convert(struct cng_uregs *ur) {
     /* And the tid the scratch slot this handler stands on is under, which
      * the child takes over (sigsys.c, cng_sig_fork_child). */
     long ftid = sys_gettid();
+    struct cng_vfbox *box =
+        (orig_flags & CNG_CLONE_VFORK)
+            ? cng_vfork_begin((orig_flags & CNG_CLONE_VM) != 0, ur->sp)
+            : 0;
+    cng_fdwin_fork_begin(); /* nothing of ours in the table but what is listed */
     cng_held_fork_prep(); /* the child's copy of the band, whole */
     cng_sig_fork_begin(); /* the child's requests wait for its hooks */
     long ret = plain ? cng_host_fork()
@@ -5115,6 +5311,11 @@ void cng_clone_convert(struct cng_uregs *ur) {
     } else {
         cng_held_fork_parent();
     }
+    cng_fdwin_fork_end(ret == 0);
+    if (ret == 0)
+        cng_vfork_child(box);
+    else if (ret < 0)
+        cng_vfork_drop(box);
     if (plain) {
         u32 id;
         if (ret == 0) {
@@ -5160,13 +5361,69 @@ void cng_clone_convert(struct cng_uregs *ur) {
     if (ret > 0) {
         cng_procreg_fork((int)ret);
         cng_pt_report_event(ur, ev, (u64)ret);
-        /* A real vfork would have suspended us until the child exec'd or
-         * exited; ours does not, so the "vfork done" event is reported as soon
-         * as the child exists. */
-        if (orig_flags & CNG_CLONE_VFORK)
+        /* Suspended until the child has exec'd or exited, and what it wrote
+         * in the space a kernel would have the two share stored (vfork.c). */
+        if (orig_flags & CNG_CLONE_VFORK) {
+            cng_vfork_wait(box, (int)ret);
             cng_pt_report_event(ur, CNG_PTRACE_EVENT_VFORK_DONE, (u64)ret);
+        }
     }
     CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, &mask, 0, 8, 0, 0);
+}
+
+/* Is it fake root that an access check with flags `fl` asks about? access(2)
+ * and faccessat ask for the real uid, whatever the effective one is -- a
+ * set-id program asks it about its caller -- and faccessat2's AT_EACCESS for
+ * the effective one. */
+static int asks_as_root(long fl) {
+    if (!cng_g_fake_id)
+        return 0;
+    struct cng_cred_ids id;
+    cng_cred_ids(&id);
+    return ((fl & CNG_AT_EACCESS) ? id.euid : id.ruid) == 0;
+}
+
+/* mprotect(PROT_GROWSDOWN) on the guest's main stack, how glibc makes a whole
+ * stack executable for a library that needs one (_dl_make_stack_executable).
+ * The kernel takes it for a VM_GROWSDOWN mapping alone, and moves the start of
+ * the range down to that mapping's. loader/stack.c's is one, but for the
+ * mapping of a fixed size it falls back to: there the flag is taken off here
+ * and the start moved to that of the mapping the address is in, a stack the
+ * guest has cut up with mprotect being several. What the kernel refuses
+ * whatever the mapping is (a start that is not a page's, no length, a range
+ * that wraps, PROT_GROWSUP beside it) keeps the flag and has the kernel's own
+ * answer, and so has every other address -- a MAP_GROWSDOWN mapping of the
+ * guest's is one to the kernel too. */
+struct vma_at {
+    unsigned long addr, lo;
+};
+static int vma_at_seen(unsigned long lo, unsigned long hi, const char *path,
+                       void *ctx) {
+    struct vma_at *v = ctx;
+    (void)path;
+    if (v->addr >= hi)
+        return 0;
+    if (v->addr >= lo)
+        v->lo = lo;
+    return 1;
+}
+
+static void stack_growsdown(long *a0, long *a1, long *a2) {
+    unsigned long a = (unsigned long)*a0, len = (unsigned long)*a1, end;
+    unsigned long bottom = cng_g_stack_lo + cng_g_stack_guard;
+    if (!cng_g_stack_guard || (*a2 & CNG_PROT_GROWSUP) ||
+        (a & (cng_page_size - 1)) || !len ||
+        cng_page_end(a, len, &end) != 0 || a < bottom ||
+        a >= cng_g_stack_lo + cng_g_stack_len)
+        return;
+    struct vma_at v = {a, 0};
+    if (cng_maps_walk(vma_at_seen, &v) != 1 || !v.lo)
+        return;
+    if (v.lo < bottom)
+        v.lo = bottom;
+    *a0 = (long)v.lo;
+    *a1 = (long)(end - v.lo);
+    *a2 &= ~(long)CNG_PROT_GROWSDOWN;
 }
 
 /* One syscall, as cng_dispatch makes it the first time: see there for the
@@ -5643,7 +5900,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         if (!cng_g_no_proc && a1 && cng_procfs_refused(r)) {
             char canon[CNG_PATH_MAX];
             if (synth_name(a0, (const char *)a1, p, canon, sizeof canon)) {
-                long v = cng_procfs_synth_access(canon, (int)a2, deref);
+                long v = cng_procfs_synth_access(canon, (int)a2, deref,
+                                                 asks_as_root(fl));
                 if (v <= 0)
                     r = v;
             }
@@ -5664,7 +5922,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
          *    squashfs mount: access(W_OK) = -EROFS, open(O_WRONLY) = -EROFS.
          *  - EINVAL, for a mode word with bits outside R_OK|W_OK|X_OK. Not a
          *    permission question at all; measured faccessat(..., 8) = -EINVAL. */
-        if ((r == -EACCES || r == -EPERM) && cng_fake_root()) {
+        if ((r == -EACCES || r == -EPERM) && asks_as_root(fl)) {
             /* Root's DAC bypass, applied to the file the check asked about:
              * under AT_SYMLINK_NOFOLLOW that is the symlink itself, so the
              * stat has to carry the flag too or the mode it reads — and the
@@ -5834,6 +6092,24 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         if (ro)
             REFUSE(ro == -EROFS && utimes_bad(a2) ? -EINVAL : ro);
         long r = reissue(a0, (long)p, a2, a3, a4, a5, __NR_utimensat);
+        /* AT_EMPTY_PATH came to this call in 5.8, and a kernel before it has
+         * EINVAL for the flag. With a name there it changes nothing; with
+         * none, the descriptor's link names the same file, one opened O_PATH
+         * included, which futimens would refuse. */
+        if (r == -EINVAL && p && ((int)a3 & CNG_AT_EMPTY_PATH) &&
+            !((int)a3 & ~(CNG_AT_SYMLINK_NOFOLLOW | CNG_AT_EMPTY_PATH))) {
+            if (p[0]) {
+                r = reissue(a0, (long)p, a2, a3 & ~(long)CNG_AT_EMPTY_PATH, a4,
+                            a5, __NR_utimensat);
+            } else if (sys_fcntl((int)a0, CNG_F_GETFD, 0) >= 0) {
+                char link[40];
+                proc_fd_path(a0, link);
+                r = CNG_SYS(__NR_utimensat, CNG_AT_FDCWD, (long)link, a2, 0, 0,
+                            0);
+            } else {
+                r = -EBADF;
+            }
+        }
         if (cng_fake_root() && r == -EPERM)
             return 0; /* and EACCES once dac_bypass has had it (dac_faked) */
         return r;
@@ -6006,9 +6282,10 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         if (gp) {
             char canon[CNG_PATH_MAX], val[CNG_PATH_MAX];
             if (rl_canon(a0, gp, p, canon, sizeof canon)) {
-                long fx = proc_self_fixup(canon, val, sizeof val);
+                int gone;
+                long fx = proc_self_fixup(canon, val, sizeof val, &gone);
                 if (fx >= 0)
-                    return rl_answer(val, fx, a2, bufsiz);
+                    return rl_target(val, fx, sizeof val, gone, a2, bufsiz);
             }
         }
         /* A link2symlink entry presents as a regular file: readlink must fail
@@ -7017,7 +7294,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         struct cng_msghdr *g = (struct cng_msghdr *)a1;
         struct cng_msghdr snap; /* our copy of the guest's header, taken once */
         int bad = !a1 || cng_user_copyin(&snap, g, sizeof snap) < 0;
-        int bname = !bad && snap.name && snap.namelen;
+        int bname = !bad && msg_wants_name(&snap);
         int bctl = !bad && ctl_may_carry_fds(&snap);
         long b = sock_bounce(trapped, nr, a0, a2,
                              !fake && (bad || (!bname && !bctl)));
@@ -7148,7 +7425,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                 fl |= CNG_MSG_DONTWAIT;
             unsigned mflags = 0;
             long n = recvmsg_bounced(a0, &m->hdr, &snap, fl,
-                                     snap.name && snap.namelen,
+                                     msg_wants_name(&snap),
                                      ctl_may_carry_fds(&snap), &mflags);
             if (n < 0) {
                 r = n; /* the message is consumed either way, as it is for
@@ -7406,7 +7683,10 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         char *buf = (char *)a0;
         unsigned long size = (unsigned long)a1;
         char cwd[CNG_PATH_MAX];
-        size_t len = cng_fs_cwd(cwd, sizeof cwd) + 1;
+        int gone;
+        size_t len = cwd_now(cwd, sizeof cwd, &gone) + 1;
+        if (gone)
+            return -ENOENT; /* before the size, as the kernel has it */
         /* ERANGE is decided before the buffer is touched, as the kernel does —
          * which also keeps the write probe's zeroing invisible: it only ever
          * runs immediately before the copy that overwrites it. */
@@ -7426,16 +7706,6 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         const char *gp = (const char *)a0;
         if (!gp)
             return -EFAULT;
-        /* chroot(2) needs CAP_SYS_CHROOT, which for us means the guest's
-         * effective uid is 0 under --fake-id. Ungated, an unprivileged guest
-         * could move its own root where a real kernel would have refused —
-         * a privilege check the guest's own code may be relying on (a daemon
-         * that drops privileges and then expects chroot to fail). The /proc
-         * passthrough surviving into the new root is a deliberate divergence:
-         * a real chroot leaves /proc unmounted, but a guest that cannot see
-         * /proc cannot run apk's package scripts, which chroot(".") first. */
-        if (!cng_fake_root())
-            return -EPERM;
         char gc[CNG_PATH_MAX], hp[CNG_PATH_MAX];
         long r = cng_resolve_at(CNG_AT_FDCWD, gp, 1, hp, sizeof hp);
         if (r < 0)
@@ -7446,6 +7716,22 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             return r;
         if ((*(unsigned *)(sb + STAT_MODE_OFF) & 0170000) != 0040000)
             return -ENOTDIR;
+        /* chroot(2) needs CAP_SYS_CHROOT, which for us means the guest's
+         * effective uid is 0 under --fake-id. Ungated, an unprivileged guest
+         * could move its own root where a real kernel would have refused —
+         * a privilege check the guest's own code may be relying on (a daemon
+         * that drops privileges and then expects chroot to fail). Asked last,
+         * in ksys_chroot's order: the name is looked up, and has to be a
+         * directory the caller may search (EACCES), before the capability is.
+         * The /proc passthrough surviving into the new root is a deliberate
+         * divergence: a real chroot leaves /proc unmounted, but a guest that
+         * cannot see /proc cannot run apk's package scripts, which chroot(".")
+         * first. */
+        if (!cng_fake_root())
+            return reissue(CNG_AT_FDCWD, (long)hp, CNG_X_OK, 0, 0, 0,
+                           __NR_faccessat) == -EACCES
+                       ? -EACCES
+                       : -EPERM;
         /* Name the new root by where the symlinks led, so the guest and host
          * sides of the new view describe the same directory: as it was typed
          * only where that has no name in the view. */
@@ -7543,6 +7829,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * a pid of zero or below — and pidfd_send_signal needs a pidfd, which
      * pidfd_open hands out only for a process the view shows. */
     case __NR_kill:
+        cng_vfork_flush(0); /* it may be the end of this vfork child */
         if (cng_pt_signal_route(a0, (int)a1, 0))
             return 0;
         /* INT_MIN negates to no group; the kernel answers it with ESRCH. */
@@ -7550,10 +7837,12 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             return kill_some((int)a0, (int)a1);
         return reissue(sig_target(a0), a1, a2, a3, a4, a5, nr);
     case __NR_tkill:
+        cng_vfork_flush(0);
         if (cng_pt_signal_route(a0, (int)a1, 1))
             return 0;
         return reissue(sig_target(a0), a1, a2, a3, a4, a5, nr);
     case __NR_tgkill:
+        cng_vfork_flush(0);
         if (cng_pt_signal_route(a1, (int)a2, 1))
             return 0;
         return reissue(sig_target(a0), a1, a2, a3, a4, a5, nr);
@@ -7614,11 +7903,16 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     case __NR_exit:
     case __NR_exit_group: {
         int wstatus = ((int)a0 & 0xff) << 8;
+        if (nr == __NR_exit && cng_thread_exits_last())
+            nr = __NR_exit_group;
         struct cng_uregs *ur = cng_pt_cur_regs(); /* either tier's frame */
         if (ur)
             cng_pt_exit_stop(ur, wstatus);
         if (nr == __NR_exit_group)
             cng_pt_group_exit(wstatus);
+        /* A vfork child's writes, to the parent that sleeps until here. */
+        if (nr == __NR_exit_group || sys_gettid() == sys_getpid())
+            cng_vfork_flush(1);
         cng_pt_exit_report(wstatus);
         if (nr == __NR_exit && cng_thread_unwinds())
             cng_thread_exit();
@@ -7678,13 +7972,14 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      *
      * The terminal requests (tty.c) trap for another reason: Android's policy
      * refuses an app some of them on its pty, and a libc's verdict about its
-     * terminal is built on them. They are outside the interface band, which
-     * is all cng_nl_ioctl answers for, so they never reach it. */
+     * terminal is built on them; on a host with that policy the rest of the
+     * terminal's requests trap as well. They are outside the interface band,
+     * which is all cng_nl_ioctl answers for, so they never reach it. */
     case __NR_ioctl: {
         long r = 0;
         unsigned req = (unsigned)a1;
         if (cng_tty_request(req))
-            return cng_tty_ioctl(a0, req, a2);
+            return cng_tty_ioctl(a0, req, a2, trapped);
         if (cng_nl_ioctl((int)a0, req, (void *)a2, &r))
             return r;
         if (req == CNG_FIDEDUPERANGE && fs_has_ro())
@@ -7740,7 +8035,9 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * (sigsys.c's bounce) and reaches here only for a stack it could not use.
      * A set the kernel
      * would refuse is refused as it would: a size that is not its own is
-     * EINVAL before the pointer is looked at, an unreadable set EFAULT. */
+     * EINVAL before the pointer is looked at, an unreadable set EFAULT, and a
+     * timeout that comes before the set has its say first
+     * (cng_wait_refusal). */
     case __NR_rt_sigsuspend:
     case __NR_rt_sigtimedwait:
     case __NR_ppoll:
@@ -7761,24 +8058,25 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         if (!a[mi])
             return reissue(a0, a1, a2, a3, a4, a5, nr);
         if ((unsigned long)a[si_] != sizeof(cng_sigset_t))
-            return -EINVAL;
+            return cng_wait_refusal(nr, a, -EINVAL);
         if (cng_user_copyin(&set, (void *)a[mi], sizeof set) < 0)
-            return -EFAULT;
+            return cng_wait_refusal(nr, a, -EFAULT);
         set &= ~(1UL << (CNG_SIGSYS - 1));
         a[mi] = (long)&set;
         return reissue(a[0], a[1], a[2], a[3], a[4], a[5], nr);
     }
     case __NR_pselect6: {
         unsigned long sel[2], set;
+        const long a[6] = {a0, a1, a2, a3, a4, a5};
         if (!a5)
             return reissue(a0, a1, a2, a3, a4, a5, nr);
         if (cng_user_copyin(sel, (void *)a5, sizeof sel) < 0)
             return -EFAULT;
         if (sel[0]) {
             if (sel[1] != sizeof(cng_sigset_t))
-                return -EINVAL;
+                return cng_wait_refusal(nr, a, -EINVAL);
             if (cng_user_copyin(&set, (void *)sel[0], sizeof set) < 0)
-                return -EFAULT;
+                return cng_wait_refusal(nr, a, -EFAULT);
             set &= ~(1UL << (CNG_SIGSYS - 1));
             sel[0] = (unsigned long)&set;
         }
@@ -7917,9 +8215,14 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * do. Anonymous mappings of equal permissions merge, so a page beside a
      * thread's stack is refused for it — the JVM's startup probe, among others.
      * The scratch stack is bounded by guard pages (scr_mmap) and so is never
-     * in a VMA the guest can reach. The case is spelled out so the reason is
-     * not lost with the default. */
+     * in a VMA the guest can reach.
+     *
+     * PROT_GROWSDOWN is trapped as well: it moves the range's start down to
+     * that of the stack it lies in, and the main stack, which a kernel would
+     * know for one, is a mapping of ours (stack_growsdown). */
     case __NR_mprotect:
+        if (a2 & CNG_PROT_GROWSDOWN)
+            stack_growsdown(&a0, &a1, &a2);
         return reissue(a0, a1, a2, a3, a4, a5, nr);
 
     /* The program break is the guest's own, apart from the kernel's (brk.c). */
@@ -7967,6 +8270,14 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     case __NR_capget:
     case __NR_capset:
         return cng_cred_handle(nr, a0, a1, a2, a3, a4, a5);
+
+    /* The kernel's to do, namespaces and all; what follows from a descriptor
+     * table of one thread's is ours. Marked first: the thread that shares the
+     * table no more must not name a descriptor of ours in the other one. */
+    case __NR_unshare:
+        if (a0 & CNG_CLONE_FILES)
+            cng_fd_table_split();
+        return reissue(a0, a1, a2, a3, a4, a5, nr);
 
     default:
         /* A tracee carries the trap-everything filter, so an unhandled syscall
@@ -8355,12 +8666,22 @@ out:
 
 long cng_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                   int trapped) {
+    /* In the handler a path call does not block, and nothing of the guest's
+     * runs in the middle of it: the descriptors it goes through are kept from
+     * a fork another thread makes by the fork's waiting for it (pin.h). */
+    struct path_args pa;
+    path_args_of(nr, a0, a1, a2, a3, &pa);
+    int win = trapped == CNG_DISP_HANDLER && (pa.p1 || pa.p2);
+    if (win)
+        cng_fdwin_enter();
     long r = dispatch_1(nr, a0, a1, a2, a3, a4, a5, trapped);
     if (r == -EACCES && cng_fake_root())
         r = dac_bypass(nr, a0, a1, a2, a3, a4, a5, trapped);
     /* A directory the resolver kept for a pin that never asked for it: open
      * past the call, it is a descriptor the guest's next one lands above. */
     cng_stash_drop();
+    if (win)
+        cng_fdwin_leave();
     return r;
 }
 
