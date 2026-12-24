@@ -798,7 +798,10 @@ static s64 sqi_read(CPU *c, u64 uinfo, int sig, u8 gsi[48]) {
  * and the code says a guest wrote it all the same (sig_origin_code), so its
  * pid and uid are not taken for a host's. A host that can carry
  * none of this past its own layouts, and an ILP32 host a value wider than its
- * 4-byte sigval, is sent it through the receiver's inbox instead (sqi_carry). */
+ * 4-byte sigval, is sent it through the receiver's inbox instead (sqi_carry),
+ * and so is one dressed as a fault: with no room there it goes as an
+ * SI_QUEUE, which arrives, where its own code would be taken for a fault of
+ * the emulator's (sig_faultlike). */
 static void sqi_host(siginfo_t *si, int hs, const u8 gsi[48], int thread) {
     s32 err, code, pid;
     u32 uid;
@@ -808,6 +811,7 @@ static void sqi_host(siginfo_t *si, int hs, const u8 gsi[48], int thread) {
     memcpy(&pid, gsi + 16, 4);
     memcpy(&uid, gsi + 20, 4);
     memcpy(&value, gsi + 24, 8);
+    if (sig_faultlike(hs, code)) code = SI_QUEUE;
     memset(si, 0, sizeof *si);
     si->si_signo = hs;
     si->si_errno = err;

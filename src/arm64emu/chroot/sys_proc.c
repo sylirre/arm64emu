@@ -930,6 +930,17 @@ static void *thread_entry(void *arg) {
     sig_sync_host_mask(c->m);   /* the creator's mask, as clone gives it -- the
                                  * host thread started with everything held */
     if (t->flags & G_CLONE_SETTLS) c->tpidr[0] = t->tls;
+    /* Without CLONE_FILES its descriptor table is a copy of its creator's, and
+     * what it closes is closed for it alone: Bionic's crash handler starts
+     * such a thread, which closes every descriptor there is before it runs
+     * crash_dump, and with one table for both that closed the process's files
+     * and the emulator's own descriptors under it. What the emulator keeps
+     * about descriptors by number stays the process's. A host that refuses the
+     * call leaves the table shared, as it always was. */
+    if (!(t->flags & G_CLONE_FILES)) {
+        self_fd_split();
+        unshare(CLONE_FILES);
+    }
     /* CLONE_CHILD_SETTID / CLONE_PARENT_SETTID: the kernel stores the new tid
      * before the child runs AND before clone returns in the creator; write
      * both before the handshake wake (the address space is shared, so this
@@ -2086,7 +2097,7 @@ static int host_waitid_pidfd(void) {
 int pidfd_target(int fd, s32 *pid, int procdir_ok) {
     if (fd < 0) return -EBADF;
     char path[64], buf[1024];
-    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+    snprintf(path, sizeof path, "%sinfo/%d", self_fd_dir(), fd);
     fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
     int f = open(path, O_RDONLY | O_CLOEXEC);
     ssize_t n = -1;
@@ -2111,7 +2122,7 @@ int pidfd_target(int fd, s32 *pid, int procdir_ok) {
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0 || (fl & O_PATH)) return -EBADF;
     char link[64], tgt[PATH_MAX];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), fd);
     ssize_t l = readlink(link, tgt, sizeof tgt - 1);
     if (l <= 6) return -EBADF;
     tgt[l] = 0;
@@ -3191,7 +3202,7 @@ int guest_fd_ceiling(void) { return g_fd_ceiling; }
  *
  * --keep-fds opts out, for a caller that is passing a descriptor in on purpose. */
 void guest_fd_close_inherited(void) {
-    DIR *d = opendir("/proc/self/fd");
+    DIR *d = opendir(self_fd_dir());
     if (d) {
         int dfd = dirfd(d);
         int pend[64];
@@ -3221,7 +3232,7 @@ void guest_fd_close_inherited(void) {
 static void exec_close_cloexec(struct Machine *m) {
     int stack[64], *cl = stack;
     size_t n = 0, cap = sizeof stack / sizeof stack[0];
-    DIR *d = opendir("/proc/self/fd");
+    DIR *d = opendir(self_fd_dir());
     int dfd = d ? dirfd(d) : -1;
     int probe = 3;
     for (;;) {
@@ -4433,7 +4444,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
     int sfd = proc_own_fd_path(shown);
     if (sfd >= 0) {
         char lk[64], t[PATH_MAX], opened[PATH_MAX];
-        snprintf(lk, sizeof lk, "/proc/self/fd/%d", sfd);
+        snprintf(lk, sizeof lk, "%s/%d", self_fd_dir(), sfd);
         ssize_t tn = readlink(lk, t, sizeof t - 1);
         if (tn > 0) {
             t[tn] = 0;
@@ -4568,7 +4579,7 @@ SYSDEF(execveat) {
             struct stat st;
             if (fstat((int)(s32)a0, &st) < 0) return (u64)(s64)-EBADF;
             if (S_ISLNK(st.st_mode)) return (u64)(s64)-ELOOP;
-            snprintf(exec_path, sizeof exec_path, "/proc/self/fd/%d", (int)(s32)a0);
+            snprintf(exec_path, sizeof exec_path, "%s/%d", self_fd_dir(), (int)(s32)a0);
         }
     } else {
         PathPin pin;
@@ -5295,9 +5306,18 @@ SYSDEF(getsid)  {
  * value, so pretend they succeeded — the same lie clone() already tells by
  * silently ignoring the CLONE_NEW* flags. CLONE_NEWNET is the one with a
  * consequence: the caller now expects to configure "its" interfaces, so
- * remember it for the rtnetlink ack emulation (sys_netlink.c). */
+ * remember it for the rtnetlink ack emulation (sys_netlink.c).
+ * CLONE_FILES is no namespace and is the host's to do: from there on the
+ * thread has a descriptor table of its own (thread_entry). A process with one
+ * thread shares its table with nobody, and nothing is done for it, as the
+ * kernel does nothing. */
 SYSDEF(unshare) {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    if ((a0 & G_CLONE_FILES) &&
+        __atomic_load_n(&c->m->as.nthreads, __ATOMIC_ACQUIRE) > 1) {
+        self_fd_split();
+        if (unshare(CLONE_FILES) < 0) return host_err();
+    }
     if (a0 & G_CLONE_NEWNS) bindtab_unshare();
     if (a0 & G_CLONE_NEWNET) c->m->fake_netns = 1;
     if (a0 & G_CLONE_NEWUSER) {

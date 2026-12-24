@@ -1004,6 +1004,9 @@ int  sig_sfd_cld(GSignalfdSiginfo *r);
 u8   sig_chldact_bits(void);
 /* Is a siginfo of `sig` with `code` the _sigpoll layout (si_band, si_fd)? */
 int  sig_poll_layout(int sig, int code);
+/* Is a siginfo of `sig` with `code` one a CPU fault would have? Queued by a
+ * guest it must not go through the host as it is (signal.c). */
+int  sig_faultlike(int sig, int code);
 /* On a host that cannot carry a siginfo between processes as it was given
  * (signal.c, "the siginfo carrier"): send guest signal `gsig` on host number
  * `hs` with that siginfo through the receiver's registry inbox, when the host
@@ -1620,6 +1623,16 @@ int procfs_fd_dirname(struct Machine *m, int fd, char *out);
  * Lets exec and open serve the request from the fd itself where the host
  * denies the path re-open (Android refuses it for memfds). */
 int proc_own_fd_path(const char *host);
+
+/* Where a descriptor of the calling thread's is named by path: "/proc/self/fd".
+ * That is the table of the process's main thread, which every guest thread
+ * shares unless it was made without CLONE_FILES or has unshared it: once there
+ * is such a thread (self_fd_split, called before it leaves the table),
+ * "/proc/thread-self/fd", its own, for them all. A link read in the wrong table
+ * would name another file. A kernel before 3.17 has no thread-self, and keeps
+ * the first. */
+const char *self_fd_dir(void);
+void self_fd_split(void);
 int proc_fd_link_path(const char *host);   /* any process's /proc/.../fd/N */
 /* A mount-family operand that is a /proc fd link: the object the descriptor
  * holds, as a namespace-absolute guest path (canon_out) and a host path
@@ -1701,7 +1714,8 @@ int dev_node_get(int i, const char **name, const char **host);
 /* If `hostpath` lies under a -bind host prefix (at a '/' boundary), return the
  * bind index and, when `guest_out` is non-NULL, write the guest-side path
  * (binds[i].guest + remainder); return -1 if no bind matches. Longest host
- * prefix wins. Used for reverse mapping (path.c) and the :ro check (sys_file). */
+ * prefix wins, a rootfs inside the bound directory included: -1 for a path under
+ * it. Used for reverse mapping (path.c) and the :ro check (sys_file). */
 int bind_of_host(const struct Machine *m, const char *hostpath, char *guest_out);
 
 /* Create the process-shared bind table. Called once in chroot_main() before any --bind

@@ -622,6 +622,12 @@ one reported for nothing is taken out, a one-shot armed again
 (`sigfd_epoll_true`). A wait left with nothing goes on for what remains of its
 time. It costs such a process a few microseconds a wait, the watcher's wake and
 its answer, and no other anything.
+
+One thing a signalfd here never reports: a *sent* `SIGSEGV`, `SIGBUS`, `SIGILL`,
+`SIGFPE`, `SIGTRAP` or `SIGSYS` that is blocked. Those numbers are held out of
+the host's mask (*The guest's blocked set is the host thread's*, below), so such
+a signal waits in the thread's ring and not in the kernel's pending set.
+`sigwait` and `sigpending` ask the ring as well and have it.
 `tests/arm64emu/chroot/fixtures/sfdready.c`.
 `tests/arm64emu/chroot/c/sigmaskmirror.c` reads one from a worker while the main thread sits
 in a `read` with the signal blocked.
@@ -1045,7 +1051,19 @@ an `si_code` whose layout the kernel does not know, the compat conversion of
 its own host call keeps only `si_pid` and `si_uid`, so the rest of the union
 does not arrive; a native kernel of either width copies all of it.) A stop
 signal to a traced process, or `SIGCONT` to a listening one,
-takes the ptrace routing `kill(2)` and `tgkill(2)` take. `tests/arm64emu/chroot/c/tgsigqueue.c`
+takes the ptrace routing `kill(2)` and `tgkill(2)` take.
+
+A thread may queue *itself* a fault: `SIGSEGV` with `SEGV_MAPERR` and an
+address, say, which is how a crash handler that has said its piece ends the
+program by the signal it came for, with the siginfo it came with. Bionic's does.
+The nets that own the fault numbers tell a sent signal from a fault of the
+emulator's own by the sign of the code, so one queued as written was taken for
+the latter: dropped, the host's default put back for the next, and the program
+lived on. Such a siginfo goes through the receiver's inbox (`sig_faultlike`),
+which hands it on whole behind an `SI_QUEUE`
+(`tests/arm64emu/chroot/fixtures/faultqueue.c`).
+
+`tests/arm64emu/chroot/c/tgsigqueue.c`
 (differential) and `tests/arm64emu/chroot/fixtures/sqiread.c` (self-checking: qemu-user locks
 all 128 bytes, copies only the fields it knows, and drops `si_errno`).
 
@@ -1911,6 +1929,15 @@ One host thread per guest thread over the shared `Machine`/address space:
   is shown: the `/proc/<pid>/task` listing, `Threads:`, and `execve`'s wait for
   the last sibling to leave. The set is empty on every host we ship on, and one
   entry under `qemu-user`. See `proc_foreign_sample` (`src/arm64emu/chroot/sys_proc.c`);
+- a thread made without `CLONE_FILES`, or that unshares its files, has a
+  descriptor table of its own, the host's `unshare(CLONE_FILES)` made on its
+  host thread: Bionic's crash handler starts one that closes every descriptor
+  there is. The emulator finds things by descriptor number, and names a
+  descriptor of its own through `/proc/self/fd`, which is the *first* thread's
+  table: from the first such thread on it is `/proc/thread-self/fd`
+  (`self_fd_dir`). What the emulator keeps *about* descriptors by number (a
+  netlink stand-in, a signalfd) stays the process's
+  (`tests/arm64emu/chroot/fixtures/threadfiles.c`);
 - exclusives and LSE atomics are SMP-correct host CAS, and guest barriers are host
   fences (see [memory.md](memory.md)) — this is what makes pthread mutexes/condvars
   and lock-free code correct even on weakly-ordered ARM hosts;

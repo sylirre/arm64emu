@@ -517,7 +517,7 @@ static u64 mmap_locked(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
              * looks itself up there (a JIT finding its own library, a
              * monitor its image) found anonymous memory. */
             char lnk[48], tgt[PATH_MAX], gv[PATH_MAX];
-            snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
+            snprintf(lnk, sizeof lnk, "%s/%d", self_fd_dir(), fd);
             ssize_t tn = readlink(lnk, tgt, sizeof tgt - 1);
             const char *name = NULL;
             if (tn > 0) {

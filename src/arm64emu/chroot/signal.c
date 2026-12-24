@@ -1158,6 +1158,15 @@ static int sig_carry_claim(int hs, const siginfo_t *si, int jc, PendSig *p) {
     return 1;
 }
 
+/* Would a siginfo of this number and code read as a fault, to the nets that
+ * own the fault numbers (sync_net, mem.c's bus_catcher)? A thread may queue
+ * itself one -- a crash handler that has said its piece sends the signal on
+ * with the siginfo it was given, code and address, which is how Bionic's ends
+ * a program that crashed -- and the nets, which have the code alone to tell a
+ * fault of the emulator's own by, dropped it and gave the number back its
+ * default: the program lived on, and died of the next one it was sent. */
+int sig_faultlike(int sig, int code) { return code > 0 && is_sync_sig(sig); }
+
 /* Send guest signal `gsig`, on host number `hs`, to `tgid` -- through `pidfd`
  * if it is one (>= 0), or to its thread `tid` when nonzero -- with the siginfo
  * the other arguments say, through the receiver's inbox (`jc`: SIG_CARRY_JC,
@@ -1168,15 +1177,17 @@ static int sig_carry_claim(int hs, const siginfo_t *si, int jc, PendSig *p) {
  * would hand on could not say a guest wrote it (sig_origin_code), whose pid
  * and uid are then not the host's to translate (sig_ident); on every tier, a
  * guest's queued siginfo whose code is of the band ours are drawn from
- * (SIG_CODE_BAND), and a value the host's sigval does not hold -- an ILP32 host's is 4 bytes, the
- * guest's 8, and a real 32-bit device, whose kernel carries everything else,
- * would hand on the low half alone. 1 when it went that way (*ret the send's
- * 0 or -errno), 0 when the caller is to send what the host can carry. */
+ * (SIG_CODE_BAND), one that is dressed as a fault (sig_faultlike), and a value
+ * the host's sigval does not hold -- an ILP32 host's is 4 bytes, the guest's
+ * 8, and a real 32-bit device, whose kernel carries everything else, would
+ * hand on the low half alone. 1 when it went that way (*ret the send's 0 or
+ * -errno), 0 when the caller is to send what the host can carry. */
 int sig_carry_send(s32 tgid, s32 tid, int pidfd, int hs, int gsig, int jc,
                    int code, s32 err, s32 pid, u32 uid, u64 value, s64 *ret) {
     if (hs <= 0) return 0;   /* a null signal carries nothing */
     if ((u64)(uintptr_t)value == value &&
         !(jc == SIG_CARRY_QUEUED && code <= -SIG_CODE_BAND) &&
+        !(jc == SIG_CARRY_QUEUED && sig_faultlike(gsig, code)) &&
         !(jc == SIG_CARRY_QUEUED && code >= 0 && value && g_sig_poscut) &&
         (g_sig_sicode_ok ||
          (jc == SIG_CARRY_PLAIN && !tid && code == SI_QUEUE && !err)))
@@ -2983,7 +2994,9 @@ static void sig_kick_net(int sig, siginfo_t *si, void *uctx) {
  * spot, with none of what its death owes -- the robust futexes it held marked,
  * its registry slot and SEM_UNDO adjustments given back -- since no emulator
  * code ran. si_code tells the two apart: a sent signal carries SI_USER,
- * SI_TKILL or SI_QUEUE (all <= 0), a fault a positive reason. The nets own
+ * SI_TKILL or SI_QUEUE (all <= 0), a fault a positive reason -- and one a
+ * guest queues itself with such a reason comes as an SI_QUEUE that names its
+ * siginfo (sig_faultlike). The nets own
  * these four numbers for the process lifetime (sig_host_update skips them),
  * as the SIGSYS and kick nets own theirs; SIGBUS is the bus-error net's
  * (mem.c), which forwards its sent instances the same way. */

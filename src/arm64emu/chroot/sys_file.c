@@ -170,7 +170,7 @@ static u64 ro_refusal(struct Machine *m, const PathPin *p) {
 static int fd_ro(struct Machine *m, int fd) {
     if (fd < 0 || bind_count() == 0) return 0;
     char link[64], host[PATH_MAX];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), fd);
     ssize_t n = readlink(link, host, sizeof host - 1);
     if (n <= 0 || (size_t)n >= sizeof host) return 0;
     host[n] = 0;
@@ -960,7 +960,7 @@ static int l2s_stat(const PathPin *p, struct stat *st) {
  * if that is a group's data file, its count as st_nlink. */
 static void l2s_fix_fd(int fd, struct stat *st) {
     char link[64], path[PATH_MAX];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), fd);
     ssize_t n = readlink(link, path, sizeof path - 1);
     if (n < 0) return;
     path[n] = '\0';
@@ -1360,7 +1360,7 @@ SYSDEF(openat) {
          * (tests/fixtures/reflinkobj.c). */
         if (proc_fd_link_path(host)) {
             char l[64], t[PATH_MAX];
-            snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+            snprintf(l, sizeof l, "%s/%d", self_fd_dir(), fd);
             ssize_t tn = readlink(l, t, sizeof t - 1);
             if (tn > 0) {
                 t[tn] = 0;
@@ -2048,7 +2048,7 @@ SYSDEF(readlinkat) {
          * state or a host path: it is answered as its name is below, which is
          * the name the kernel gives the descriptor. */
         char self[64], nm[PATH_MAX];
-        snprintf(self, sizeof self, "/proc/self/fd/%d", (int)(s32)a0);
+        snprintf(self, sizeof self, "%s/%d", self_fd_dir(), (int)(s32)a0);
         ssize_t kn = readlink(self, nm, sizeof nm - 1);
         if (kn > 0) nm[kn] = 0;
         if (kn <= 0 || strncmp(nm, "/proc/", 6)) {
@@ -2346,7 +2346,7 @@ SYSDEF(getdents64) {
     int hidefd = 0;
     {
         char link[64], hpath[PATH_MAX];
-        snprintf(link, sizeof link, "/proc/self/fd/%d", (int)a0);
+        snprintf(link, sizeof link, "%s/%d", self_fd_dir(), (int)a0);
         ssize_t ln = readlink(link, hpath, sizeof hpath - 1);
         if (ln > 0) {
             hpath[ln] = 0;
@@ -4431,7 +4431,7 @@ static int proc_pid_dir_eperm(int dfd, const char *name) {
     struct statfs fs;
     if (fstatfs(pd, &fs) == 0 && fs.f_type == 0x9fa0 /* PROC_SUPER_MAGIC */) {
         char link[64], t[PATH_MAX];
-        snprintf(link, sizeof link, "/proc/self/fd/%d", pd);
+        snprintf(link, sizeof link, "%s/%d", self_fd_dir(), pd);
         ssize_t k = readlink(link, t, sizeof t - 1);
         if (k > 0) {
             t[k] = 0;

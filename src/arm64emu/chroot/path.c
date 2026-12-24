@@ -211,7 +211,7 @@ int dirfd_guest_path(struct Machine *m, int dirfd, char *out) {
     /* A directory the emulator serves in a host's place: its backing has no
      * name, and the view's is the one (sys_procfs.c, procfs_fd_dirname). */
     if (procfs_fd_dirname(m, dirfd, out)) return 0;
-    snprintf(link, sizeof link, "/proc/self/fd/%d", dirfd);
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), dirfd);
     ssize_t n = readlink(link, buf, sizeof buf - 1);
     if (n < 0) return -EBADF;
     buf[n] = 0;
@@ -227,7 +227,7 @@ int dirfd_guest_path(struct Machine *m, int dirfd, char *out) {
  * opened under ("/") would name the sandbox's own tmpfs instead. */
 int dirfd_mount_path(struct Machine *m, int dirfd, char *out) {
     char link[64], buf[PATH_MAX];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", dirfd);
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), dirfd);
     ssize_t n = readlink(link, buf, sizeof buf - 1);
     if (n < 0) return -EBADF;
     buf[n] = 0;
@@ -329,7 +329,7 @@ int cwd_current_locked(struct Machine *m, char *canon_out, int *deleted) {
         fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
         int pfd = open("..", O_PATH | O_DIRECTORY | O_CLOEXEC);
         if (pfd >= 0) {
-            snprintf(link, sizeof link, "/proc/self/fd/%d", pfd);
+            snprintf(link, sizeof link, "%s/%d", self_fd_dir(), pfd);
             pl = readlink(link, parent, sizeof parent - 1);
             close(pfd);
         }
@@ -489,6 +489,13 @@ const char *proc_other_tail(const char *canon, s32 *pid) {
      * (sys_procfs.c, "a zombie the host hides"). */
     if (strtol(tail + 5, NULL, 10) == *pid && proctab_zombie_hidden(*pid)) return t + 1;
     return tail;
+}
+
+/* See machine.h. */
+static const char *volatile fd_dir = "/proc/self/fd";
+const char *self_fd_dir(void) { return fd_dir; }
+void self_fd_split(void) {
+    if (access("/proc/thread-self/fd", F_OK) == 0) fd_dir = "/proc/thread-self/fd";
 }
 
 /* The fd number when `host` names one of THIS process's own open fds --
@@ -1381,7 +1388,6 @@ int path_mount_point(struct Machine *m, const char *canon, char *dir) {
 
 /* Reverse of bind_match: a host path back to its guest view. See machine.h. */
 int bind_of_host(const struct Machine *m, const char *hostpath, char *guest_out) {
-    (void)m;
     char guest[PATH_MAX], host[PATH_MAX];
     char bguest[PATH_MAX];             /* the winning slot's guest mount point */
     int best = -1;
@@ -1402,6 +1408,12 @@ int bind_of_host(const struct Machine *m, const char *hostpath, char *guest_out)
         }
     }
     if (best < 0) return -1;
+    /* A rootfs inside a bound directory -- one under $PREFIX/tmp in Termux,
+     * whose programs need $PREFIX bound -- is reached by its own mount, "/",
+     * and by the bind's: the nearer of the two is the one that names the path. */
+    size_t rl = strlen(m->rootfs);
+    if (rl > 1 && rl > bestlen && !strncmp(hostpath, m->rootfs, rl) &&
+        (hostpath[rl] == 0 || hostpath[rl] == '/')) return -1;
     if (guest_out) {
         const char *rem = hostpath + bestlen;
         size_t gl = strlen(bguest), rl = strlen(rem);
@@ -2587,7 +2599,7 @@ int path_pin_spell(const PathPin *p, char *out) {
         strcpy(out, p->host);
         return 0;
     }
-    int n = snprintf(out, PATH_MAX, "/proc/self/fd/%d/%s", p->dfd, p->name);
+    int n = snprintf(out, PATH_MAX, "%s/%d/%s", self_fd_dir(), p->dfd, p->name);
     return (n > 0 && n < PATH_MAX) ? 0 : -ENAMETOOLONG;
 }
 
@@ -2610,7 +2622,7 @@ int path_pin_final(const PathPin *p) {
 void path_unpin_final(int fd) { fdheld_close(fd); }
 
 void path_fd_spell(int fd, char *out) {
-    snprintf(out, PATH_MAX, "/proc/self/fd/%d", fd);
+    snprintf(out, PATH_MAX, "%s/%d", self_fd_dir(), fd);
 }
 
 /* Is this canonical guest path inside one of the special zones? The optimistic

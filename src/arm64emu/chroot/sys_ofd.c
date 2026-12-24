@@ -407,7 +407,7 @@ static int ofd_odirect_ok(void) {
 
 int ofd_reopen(CPU *c, int own, int hflags, int *acc, int *fl) {
     char link[64], tgt[PATH_MAX];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", own);
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), own);
     ssize_t tn = readlink(link, tgt, sizeof tgt - 1);
     if (tn < 8) { errno = EACCES; return -1; }
     tgt[tn] = 0;
@@ -758,7 +758,7 @@ size_t ofd_scm_strip(u8 *fdp, size_t nfd, OfdScm *out) {
         (size_t)st.st_size != sizeof hd + hd.n * sizeof(OfdScmRec))
         return nfd;
     char link[64], tgt[64];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", t);
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), t);
     ssize_t ln = readlink(link, tgt, sizeof tgt - 1);
     if (ln <= 0) return nfd;
     tgt[ln] = 0;

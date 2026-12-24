@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -730,7 +731,7 @@ static int mfd_is_native(int fd, u64 *dev, u64 *ino) {
     }
     if (idx >= 0 && (mfdc_cls[idx] == 0 || mfdc_cls[idx] == 1)) return 0;
     char link[64], tgt[PATH_MAX];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    snprintf(link, sizeof link, "%s/%d", self_fd_dir(), fd);
     ssize_t n = readlink(link, tgt, sizeof tgt - 1);
     if (n <= 0) return 0;
     tgt[n] = 0;
@@ -1081,11 +1082,56 @@ SYSDEF(capget) {
     return 0;
 }
 
+/* The bits of the second data word that name a capability this kernel has:
+ * sys_capset clears the others before the sets are judged (mk_kernel_cap). A
+ * kernel that answers PR_CAPBSET_READ for none of them is taken to end at
+ * CAP_CHECKPOINT_RESTORE (40), where every kernel since 5.9 does. */
+static u32 cap_high_mask(void) {
+    static u32 mask;            /* 0: not asked yet; asking twice is harmless */
+    u32 v = __atomic_load_n(&mask, __ATOMIC_RELAXED);
+    if (v) return v;
+    int last = 63;
+    while (last >= 32 && prctl(PR_CAPBSET_READ, last, 0, 0, 0) < 0) last--;
+    if (last < 32) last = 40;
+    v = (u32)((2ull << (last - 32)) - 1);
+    __atomic_store_n(&mask, v, __ATOMIC_RELAXED);
+    return v;
+}
+
+/* Judged as cap_capset judges it: the new permitted set must lie within the
+ * old one, the effective within the new permitted, the inheritable within the
+ * old inheritable and permitted. The set here is all of them for a fake root
+ * and none for anyone else (capget above), and a change is not recorded: so a
+ * fake root is refused only an effective bit it does not also permit, and
+ * anyone else any capability at all -- but not a set that asks for none, which
+ * is a drop, and dropping is always allowed. It used to be refused whole:
+ * Bionic's crash handler drops its capabilities before crash_dump looks at the
+ * process, and took the EPERM for its end, so a program that crashed exited 1
+ * instead of dying by its signal; Chrome's zygote CHECKs the same call. */
 SYSDEF(capset) {
-    /* Accept capability changes under fake-root; otherwise deny like the host. */
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    if (fake_root(c->m)) return 0;
-    return (u64)(s64)-EPERM;
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct { u32 version; s32 pid; } hdr;
+    if (copy_from_guest(c, &hdr.version, a0, 4) < 0) return (u64)(s64)-EFAULT;
+    int nsets = 2;
+    if (hdr.version == G_CAP_VER_1) nsets = 1;
+    else if (hdr.version != G_CAP_VER_2 && hdr.version != G_CAP_VER_3) {
+        u32 pref = G_CAP_VER_3;
+        if (copy_to_guest(c, a0, &pref, 4) < 0) return (u64)(s64)-EFAULT;
+        return (u64)(s64)-EINVAL;
+    }
+    if (copy_from_guest(c, &hdr.pid, a0 + 4, 4) < 0) return (u64)(s64)-EFAULT;
+    /* The calling thread alone, by its own id (task_pid_vnr(current)). */
+    if (hdr.pid != 0 && hdr.pid != g_tls.tid) return (u64)(s64)-EPERM;
+    struct { u32 eff, perm, inh; } d[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
+    if (copy_from_guest(c, d, a1, sizeof d[0] * (size_t)nsets) < 0)
+        return (u64)(s64)-EFAULT;
+    u32 hi = cap_high_mask();
+    d[1].eff &= hi; d[1].perm &= hi; d[1].inh &= hi;
+    bool root = fake_root(c->m);
+    for (int i = 0; i < nsets; i++)
+        if (root ? (d[i].eff & ~d[i].perm) != 0 : (d[i].eff | d[i].perm | d[i].inh) != 0)
+            return (u64)(s64)-EPERM;
+    return 0;
 }
 
 /* ---- kernel key management.
