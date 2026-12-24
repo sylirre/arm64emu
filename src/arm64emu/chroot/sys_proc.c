@@ -895,6 +895,35 @@ static void cpu_adopt(CPU *c, const CPU *from) {
     c->host_fzmode = HOST_FZMODE_UNKNOWN;
 }
 
+/* Who takes a guest thread's host stack back once it has ended.
+ *
+ * The host libc, of a detached thread: the thread unmaps the stack itself, as
+ * its last act but one, with every signal blocked first -- one that came
+ * after the unmap would have no stack to be put on, and the kernel ends the
+ * process with SIGSEGV. On 32-bit Bionic (Android 7, for one) that block is a
+ * sigset_t of 32 bits: it says nothing of the real-time signals, and setting
+ * it OPENS them, which this thread had blocked (sig_thread_exit). A guest with
+ * a POSIX timer on a real-time signal died that way, now and then, wherever a
+ * thread of it ended.
+ *
+ * So there a guest thread is not detached, and each that ends joins the one
+ * that ended before it: a thread to be joined leaves its stack, and its mask,
+ * as they are. At most one ended thread's stack waits for the next. */
+#if defined(__BIONIC__) && !defined(__LP64__)
+#define GTHREAD_DETACH PTHREAD_CREATE_JOINABLE
+static pthread_t gthread_ended;   /* the last to end, not joined yet; or 0 */
+static void gthread_over(void) {
+    pthread_t prev = __atomic_exchange_n(&gthread_ended, pthread_self(), __ATOMIC_ACQ_REL);
+    if (prev) pthread_join(prev, NULL);
+}
+/* No thread of the parent's is here to be joined. */
+static void gthread_fork_child(void) { __atomic_store_n(&gthread_ended, 0, __ATOMIC_RELAXED); }
+#else
+#define GTHREAD_DETACH PTHREAD_CREATE_DETACHED
+static void gthread_over(void) {}
+static void gthread_fork_child(void) {}
+#endif
+
 static void *thread_entry(void *arg) {
     GThread *t = arg;
     sig_kick_timer_init();   /* the capture kick's timer, aimed at this thread */
@@ -1014,6 +1043,7 @@ static void *thread_entry(void *arg) {
     if (__atomic_load_n(&m->leader_parked, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&m->as.nthreads, __ATOMIC_ACQUIRE) == 0) process_exit(c);
     free(t);
+    gthread_over();
     return NULL;
 }
 
@@ -2564,7 +2594,7 @@ SYSDEF(clone) {
         t->start_tid = &start_tid;
         pthread_attr_t at;
         pthread_attr_init(&at);
-        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setdetachstate(&at, GTHREAD_DETACH);
         /* Count the thread before it can run: the retired-backing quarantine
          * is drained only while this address space has one thread, so the
          * count must never lag behind reality. */
@@ -2578,9 +2608,15 @@ SYSDEF(clone) {
         pthread_attr_destroy(&at);
         if (e) { as_thread_enter_undo(&m->as); free(t); return (u64)(s64)-EAGAIN; }
         s32 tid;
-        while ((tid = __atomic_load_n(&start_tid, __ATOMIC_ACQUIRE)) == 0)
+        while ((tid = __atomic_load_n(&start_tid, __ATOMIC_ACQUIRE)) == 0) {
+            /* Held here for a sibling's fork -- the new thread's own, too: to
+             * publish its personality it may have to start the broker, and
+             * its fork waited its whole two seconds for this thread, which
+             * was waiting for it. */
+            fork_gate_pass(m);
             syscall(SYS_futex, (s32 *)&start_tid, 0 /*FUTEX_WAIT*/, 0,
                     NULL, NULL, 0);
+        }
         /* t may already be freed (thread ran and exited): don't touch it --
          * but for pt_hold when the creation is followed, which keeps the
          * thread, and so t, where it is until ptrace_report_clone clears it.
@@ -2821,6 +2857,7 @@ SYSDEF(clone) {
         m->no_new_privs = g_tls.no_new_privs;   /* ...and its no_new_privs */
         g_tls.pers_pub = 0;
         thr_fork_child();                 /* the thread registry: this thread */
+        gthread_fork_child();
         shm_fork_reattach(m);             /* re-count inherited shm attaches */
         ipc_fork_child(m);                /* close stray parked-IPC sockets;
                                            * a fresh pid holds no SEM_UNDO */

@@ -4377,6 +4377,18 @@ check_fixture regionmerge $'image_lines_few=1\none=1\nsplit=3\nmerged=1\nwhole=1
 # row). Self-checking: qemu-user has no pins and nothing to leak; a kernel's
 # children carry none.
 check_fixture forkfds $'openers: bad=0/200\nfifo_open: bad=0/50\nsemop: bad=0/50\ndone'
+# A thread made with a personality the process did not begin with: at once,
+# though the broker that publishes it has to be started first (the fork for it
+# held the creator, which was waiting for the thread, for two seconds), and
+# /proc/thread-self is there on a host too old to have it. Self-checking:
+# qemu-user hands the personality to its host and keeps no broker.
+check_fixture persthread $'begins with 00000000\nthread: personality 00040000\nthread-self/stat is its own: 1\n...and by its directory: 1\nmade at once: 1\nmain: thread-self/stat is its own: 1' \
+              ARM64EMU_PROCFS_FORCE_OLD=1 "old-procfs tier"
+# Threads that end while a real-time signal they block is pending, or coming:
+# the ending thread's host libc opened it (32-bit Android), so the signal was
+# lost, or found the thread's host stack unmapped and killed the process.
+# Self-checking.
+check_fixture threxitsig $'lost: 0\nalive, threads refused: 0'
 # personality(2) as an arm64 kernel with no AArch32 at EL0 answers it --
 # PER_LINUX32 refused -- and what its flags do: UNAME26's release string,
 # READ_IMPLIES_EXEC's executable mappings (mmap, mprotect, brk, shmat), the
