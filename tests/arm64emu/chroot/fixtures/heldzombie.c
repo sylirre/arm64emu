@@ -69,6 +69,10 @@ static long now_ms(void) {
 
 enum { REAP, LEAVE, KILLED_TRACEE, KILL_TRACER };
 
+/* A pipe that keeps a tracer that has reaped from exiting until the parent
+ * closes its end, or none (-1). */
+static int stay[2] = { -1, -1 };
+
 /* A child `t` that exits 5 when told to (or waits to be killed), and a tracer
  * `r` that seizes it, then -- after `ms` -- reaps it (exiting 0 having seen
  * it exit 5, 1 having seen it killed, 9 otherwise), or leaves (2), or is
@@ -97,6 +101,11 @@ static void setup(int how, int ms, pid_t *tp, pid_t *rp) {
         if (how == LEAVE) _exit(2);
         int st;
         pid_t w = waitpid(t, &st, __WALL);
+        if (stay[0] >= 0) {
+            char e;
+            close(stay[1]);
+            while (read(stay[0], &e, 1) < 0 && errno == EINTR) ;
+        }
         _exit(w != t ? 9 : WIFEXITED(st) && WEXITSTATUS(st) == 5 ? 0 :
               WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL ? 1 : 9);
     }
@@ -211,9 +220,12 @@ static void ignoring(void) {
     printf("SIGCHLD ignored:\n");
     signal(SIGCHLD, SIG_IGN);
     pid_t t, r;
+    /* The tracer is our child as well, and one that exits while SIGCHLD is
+     * ignored is reaped for us, its status lost: it stays until that is over. */
+    if (pipe(stay)) exit(1);
     setup(REAP, 400, &t, &r);
-    /* Only the child to wait for: the tracer first, which the kernel does
-     * not reap for us either -- it is an ordinary child. */
+    close(stay[0]);
+    /* Only the child to wait for. */
     long t0 = now_ms();
     int st = 0;
     pid_t w = waitpid(t, &st, 0);
@@ -221,6 +233,8 @@ static void ignoring(void) {
     printf("  wait(child)=%s, %s\n", wres(w, t, st),
            took >= 120 ? "after the tracer's reap" : "at once");
     signal(SIGCHLD, SIG_DFL);
+    close(stay[1]);
+    stay[0] = stay[1] = -1;
     tracer_status(r);
 }
 
