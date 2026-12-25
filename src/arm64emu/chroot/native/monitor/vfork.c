@@ -21,7 +21,10 @@
  * child has stored to is mapped by the child alone, and /proc/self/pagemap says
  * so (bit 56, Linux 4.2); a page it only read is still its parent's as well.
  * Where that file is refused, the child sends what it has mapped, up to
- * VF_BLIND bytes of it, and the parent's comparison finds the difference.
+ * VF_BLIND bytes of it, and the parent's comparison finds the difference. A
+ * stack the child has grown is grown here too, as far as the parent's own
+ * RLIMIT_STACK lets it: by the parent's look at the page to be stored to, or,
+ * where the child only read there, at the lowest page of the mapping (vf_note).
  *
  * That holds for a parent of one thread. The other threads of one that has
  * more go on running, as they do on a kernel, and what they store meanwhile must
@@ -91,7 +94,7 @@ struct cng_vfbox *cng_vfork_begin(int vm, unsigned long sp) {
     if (vm && b->many) {
         /* As far up as there is a stack to copy. */
         unsigned long n = VF_SNAP - (sp & (cng_page_size - 1));
-        while (n && cng_user_copyin(b->was, (void *)sp, n) < 0)
+        while (n && cng_user_lookin(b->was, (void *)sp, n) < 0)
             n = n > cng_page_size ? n - cng_page_size : 0;
         b->snap = n;
     }
@@ -146,6 +149,18 @@ static void vf_send(struct vf_scan *s, unsigned long at, unsigned long len) {
     b->fill += sizeof r + ((len + 15) & ~15UL);
 }
 
+/* Have the parent look at the page at `at`: a record of no bytes. */
+static void vf_note(struct vf_scan *s, unsigned long at) {
+    struct cng_vfbox *b = s->b;
+    struct vf_rec r = {at, 0};
+    if (b->fill + sizeof r > VF_DATA)
+        vf_hand(s);
+    if (s->gone)
+        return;
+    memcpy(b->data + b->fill, &r, sizeof r);
+    b->fill += sizeof r;
+}
+
 #define PM_PRESENT (1ULL << 63)
 #define PM_SHARED  (1ULL << 61) /* a file's, or shared memory */
 #define PM_ALONE   (1ULL << 56)
@@ -159,6 +174,7 @@ static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
     struct vf_scan *s = ctx;
     if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p')
         return 0;
+    unsigned long bottom = lo;
     if (s->b->sp >= lo && s->b->sp < hi) {
         /* The parent's stack, from its stack pointer: the first page in part. */
         unsigned long next = cng_page_down(s->b->sp) + cng_page_size;
@@ -168,6 +184,11 @@ static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
         return 0;
     }
     unsigned long pg = cng_page_size;
+    u64 e[256];
+    /* The page a stack grew to by a read is there, and nobody's own. */
+    if (s->pm >= 0 && pm_get(s->pm, bottom, e, 1) &&
+        (e[0] & (PM_PRESENT | PM_ALONE | PM_SHARED)) == PM_PRESENT)
+        vf_note(s, bottom);
     if (s->pm < 0) {
         for (unsigned long at = lo;
              at < hi && at - lo < VF_BLIND_ONE && s->left >= pg; at += pg) {
@@ -176,7 +197,6 @@ static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
         }
         return s->gone;
     }
-    u64 e[256];
     for (unsigned long at = lo; at < hi && !s->gone;) {
         unsigned long n = (hi - at) / pg;
         if (n > sizeof e / sizeof *e)
@@ -242,6 +262,11 @@ void cng_vfork_flush(int done) {
 static void vf_store(struct cng_vfbox *b, unsigned long at,
                      const unsigned char *src, unsigned long len) {
     const unsigned char *was = 0;
+    if (!len) {
+        unsigned char c;
+        cng_user_copyin(&c, (void *)at, 1); /* vf_note */
+        return;
+    }
     if (b->many) {
         if (at < b->sp || at + len > b->sp + b->snap)
             return;

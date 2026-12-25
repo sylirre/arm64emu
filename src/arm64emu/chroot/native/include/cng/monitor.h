@@ -623,6 +623,11 @@ long cng_user_veclen(char *const *v, unsigned long max);
  * bytes are actually going to move. */
 long cng_user_copyin(void *dst, const void *src, unsigned long n);
 long cng_user_copyout(void *dst, const void *src, unsigned long n);
+/* The two for memory that is only to be looked at, and for a guest's own
+ * process_vm_readv/writev: the hole under a stack is -EFAULT on a kernel whose
+ * GUP does not grow one, where the copies above grow it as a system call's do. */
+long cng_user_lookin(void *dst, const void *src, unsigned long n);
+long cng_user_lookout(void *dst, const void *src, unsigned long n);
 
 /* The guest's own no_new_privs bit, which is per task and not per process (see
  * dispatch.c). The getter is also how a trapped fork samples the value its

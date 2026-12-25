@@ -927,6 +927,13 @@ handler asks the kernel with a call only the filter in question traps.
   every descriptor of ours is named by `/proc/thread-self/fd` from then on
   (`cng_g_fd_dir`). A link read in the wrong table would name another file, and
   the resolver believes it.
+- The guest's buffers are copied by `process_vm_readv`/`writev` on our own pid,
+  which is GUP, and since 6.5 (6.1.37 of the 6.1 series) that grows no stack →
+  a buffer in the part of its stack a guest has not reached yet would be
+  `EFAULT`, where a system call's own copy grows the stack over it. The byte
+  the pair stopped at is read by a futex call, which faults as any call's
+  argument does, and the rest is asked for again (`monitor/uaccess.c`,
+  `user_touch`).
 - A trap's `SIGSYS` makes the kernel look for a *synchronous* signal queued on
   the thread first, and it goes by the number and a positive `si_code` alone,
   not by the mask (`dequeue_synchronous_signal`) → a `SIGSEGV` a thread has
@@ -954,8 +961,9 @@ exact difference. In short:
   host process's;
 * a synthesized `/proc` file is a memfd to `mmap`, `copy_file_range` and
   `FICLONE`;
-* `process_vm_readv` of a stack's unmapped rest grows it, the caller being the
-  process itself; and a clone child keeps its exit signal over an exec;
+* a `vfork` child's writes below its parent's stack pointer stay its own, and
+  it grows a stack no further than the parent's `RLIMIT_STACK`; and a clone
+  child keeps its exit signal over an exec;
 * on Android, what the app filter and SELinux refuse the process is refused the
   guest where nothing traps it or a libc is meant to fall back: `faccessat2`,
   the robust list calls, a second open of a memfd, a user namespace, two

@@ -36,6 +36,14 @@
  * scratch region is written and never read back, so concurrent probes on
  * different threads cannot disturb each other and no lock is needed.
  *
+ * The second is a system call's own copy and faults as one. The first is not:
+ * the kernel looks the pages up (GUP), and since 6.5, and 6.1.37 of the 6.1
+ * series, that grows no stack. A buffer in the part of its stack a guest has
+ * not reached yet -- a big array in a function that makes the call first thing
+ * -- is nothing GUP can find, where every system call of the kernel's grows the
+ * stack over it. So where the pair stops, the byte it stopped at is touched as
+ * a system call would touch it (user_touch), and the rest is asked for again.
+ *
  * When neither can be had the probes answer "accessible" and the caller
  * dereferences as it did before: no regression, just no protection.
  *
@@ -179,14 +187,42 @@ static int probe_faulted(long r, unsigned long n) {
 static char g_land[UA_CHUNK];
 static char g_zero[UA_CHUNK];
 
-/* One process_vm_readv/writev of [user, user+n) against our own address space.
- * `write` picks the direction: readv copies the guest's bytes into g_land,
- * writev copies our zeros over them. */
-static long pvm(const void *user, unsigned long n, int write) {
-    struct cng_iovec local = {write ? (void *)g_zero : (void *)g_land, n};
+/* One process_vm_readv/writev between [user, user+n) in our own address space
+ * and `own`: out of the guest's, or into it (`write`). */
+static long pvm_once(void *own, const void *user, unsigned long n, int write) {
+    struct cng_iovec local = {own, n};
     struct cng_iovec remote = {(void *)user, n};
     return CNG_SYS(write ? __NR_process_vm_writev : __NR_process_vm_readv,
                    sys_getpid(), &local, 1, &remote, 1, 0);
+}
+
+/* Read the word at `user` in the kernel, as a system call reads its argument:
+ * the fault this takes grows a stack down to it, which GUP does not. 0 where
+ * there is nothing to read. The compare of a private futex's requeue is that
+ * read and no more, with none to wake and none to move; it takes no descriptor,
+ * waits for nothing, and no sandbox can do without the call it is made by. */
+static int user_touch(const void *user) {
+    unsigned long at = (unsigned long)user & ~3UL;
+    return CNG_SYS(__NR_futex, at, 4 | 128 /* CMP_REQUEUE | PRIVATE */, 0, 0, at,
+                   0) != -EFAULT;
+}
+
+/* The same as a system call would copy it: into the hole under a stack, which
+ * grows. Returns how much crossed, or the error where nothing did. */
+static long pvm(void *own, const void *user, unsigned long n, int write) {
+    unsigned long done = 0;
+    for (int touched = 0;;) {
+        long r = pvm_once((char *)own + done, (const char *)user + done, n - done,
+                          write);
+        if (r > 0) {
+            done += (unsigned long)r;
+            touched = 0;
+        }
+        if (done >= n || (r < 0 && r != -EFAULT) || touched ||
+            !user_touch((const char *)user + done))
+            return done ? (long)done : r;
+        touched = 1; /* once for each place: it may be there and read-only */
+    }
 }
 
 /* -1 undecided, 1 the pair works here, 0 it does not. */
@@ -215,7 +251,7 @@ int cng_uaccess_probe_setup(void) {
          * thrown away. It is initialized anyway, so that reading it is not the
          * undefined behaviour the compiler warns it would otherwise be. */
         char here = 0;
-        v = pvm(&here, sizeof here, 0) == (long)sizeof here;
+        v = pvm_once(g_land, &here, sizeof here, 0) == (long)sizeof here;
     }
     __atomic_store_n(&g_pvm, v, __ATOMIC_RELEASE);
     return v;
@@ -230,7 +266,7 @@ static int probe(const void *p, unsigned long n, int nr, long off, int write) {
     if (cng_uaccess_probe_setup()) {
         while (n) {
             unsigned long k = n > UA_CHUNK ? UA_CHUNK : n;
-            if (probe_faulted(pvm(q, k, write), k))
+            if (probe_faulted(pvm(write ? g_zero : g_land, q, k, write), k))
                 return 0;
             q += k;
             n -= k;
@@ -324,13 +360,8 @@ long cng_user_copyin(void *dst, const void *src, unsigned long n) {
         return 0;
     if (!src)
         return -EFAULT;
-    if (cng_uaccess_probe_setup()) {
-        struct cng_iovec local = {dst, n};
-        struct cng_iovec remote = {(void *)src, n};
-        long r = CNG_SYS(__NR_process_vm_readv, sys_getpid(), &local, 1, &remote,
-                         1, 0);
-        return r == (long)n ? 0 : -EFAULT;
-    }
+    if (cng_uaccess_probe_setup())
+        return pvm(dst, src, n, 0) == (long)n ? 0 : -EFAULT;
     long r = fd_copy(dst, src, n);
     if (r != -EAGAIN)
         return r;
@@ -354,13 +385,8 @@ long cng_user_copyout(void *dst, const void *src, unsigned long n) {
         return 0;
     if (!dst)
         return -EFAULT;
-    if (cng_uaccess_probe_setup()) {
-        struct cng_iovec local = {(void *)src, n};
-        struct cng_iovec remote = {dst, n};
-        long r = CNG_SYS(__NR_process_vm_writev, sys_getpid(), &local, 1,
-                         &remote, 1, 0);
-        return r == (long)n ? 0 : -EFAULT;
-    }
+    if (cng_uaccess_probe_setup())
+        return pvm((void *)src, dst, n, 1) == (long)n ? 0 : -EFAULT;
     long r = fd_copy(dst, src, n);
     if (r != -EAGAIN)
         return r;
@@ -368,6 +394,23 @@ long cng_user_copyout(void *dst, const void *src, unsigned long n) {
         return -EFAULT;
     memcpy(dst, src, n);
     return 0;
+}
+
+/* The two as GUP makes them: what is not mapped is a fault, the hole under a
+ * stack too (where the kernel's own does not grow it -- see the top). For the
+ * remote side of a guest's process_vm_readv/writev, which is GUP's, and for
+ * looking at memory that is to stay as it is. Without the pair they are the
+ * copies above. */
+long cng_user_lookin(void *dst, const void *src, unsigned long n) {
+    if (!n || !src || !cng_uaccess_probe_setup())
+        return cng_user_copyin(dst, src, n);
+    return pvm_once(dst, src, n, 0) == (long)n ? 0 : -EFAULT;
+}
+
+long cng_user_lookout(void *dst, const void *src, unsigned long n) {
+    if (!n || !dst || !cng_uaccess_probe_setup())
+        return cng_user_copyout(dst, src, n);
+    return pvm_once((void *)src, dst, n, 1) == (long)n ? 0 : -EFAULT;
 }
 
 /* A string and a pointer vector are read a piece at a time, so they cannot be

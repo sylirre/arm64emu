@@ -1490,23 +1490,24 @@ long cng_pt_poke_text(u64 addr, const void *src, unsigned len) {
 }
 
 /* Copy as much of [addr, addr+len) as is accessible, the way process_vm_readv
- * reports a partial transfer. Returns the byte count. */
+ * reports a partial transfer: with GUP, to which the hole under a stack is not
+ * there (uaccess.c). Returns the byte count. */
 static u32 pt_copy_out(u64 addr, u8 *dst, u32 len) {
-    if (cng_user_copyin(dst, (const void *)addr, len) == 0)
+    if (cng_user_lookin(dst, (const void *)addr, len) == 0)
         return len;
     u32 done = 0;
     while (done < len &&
-           cng_user_copyin(dst + done, (const void *)(addr + done), 1) == 0)
+           cng_user_lookin(dst + done, (const void *)(addr + done), 1) == 0)
         done++;
     return done;
 }
 
 static u32 pt_copy_in(u64 addr, const u8 *src, u32 len) {
-    if (cng_user_copyout((void *)addr, src, len) == 0)
+    if (cng_user_lookout((void *)addr, src, len) == 0)
         return len;
     u32 done = 0;
     while (done < len &&
-           cng_user_copyout((void *)(addr + done), src + done, 1) == 0)
+           cng_user_lookout((void *)(addr + done), src + done, 1) == 0)
         done++;
     return done;
 }
@@ -1651,8 +1652,10 @@ static int pt_service_loop(struct pt_self *s, struct cng_uregs *r,
         int leave = 0;
         switch (e->cmd) {
         case PT_CMD_PEEK: {
+            /* access_remote_vm's, as POKE is: it grows a stack, where the
+             * process_vm_* of READ and WRITE below do not. */
             u64 w = 0;
-            e->result = pt_copy_out(e->addr, (u8 *)&w, 8) == 8 ? 0 : -EIO;
+            e->result = cng_user_copyin(&w, (const void *)e->addr, 8) == 0 ? 0 : -EIO;
             cng_pt_step_mask(e->addr, &w, 8); /* no task's step brk is shown */
             memcpy(e->data, &w, 8);
             e->rlen = 8;
@@ -4438,20 +4441,16 @@ int cng_pt_vm_rw(long nr, long pid, u64 lvec, u64 lcnt, u64 rvec, u64 rcnt,
     unsigned long li = 0, ri = 0, loff = 0, roff = 0, total = 0;
     u64 lent[2] = {0, 0}, rent[2] = {0, 0};
     unsigned long lhave = ~0UL, rhave = ~0UL; /* which entry each copy holds */
-    int gone = 0, dead = 0;
+    int bad = 1, dead = 0; /* unless the walk comes to the end of a list */
     while (li < lc && ri < rc) {
         if (lhave != li) {
-            if (cng_user_copyin(lent, lv + li * 2, sizeof lent) < 0) {
-                gone = 1;
-                break;
-            }
+            if (cng_user_copyin(lent, lv + li * 2, sizeof lent) < 0)
+                goto out;
             lhave = li;
         }
         if (rhave != ri) {
-            if (cng_user_copyin(rent, rv + ri * 2, sizeof rent) < 0) {
-                gone = 1;
-                break;
-            }
+            if (cng_user_copyin(rent, rv + ri * 2, sizeof rent) < 0)
+                goto out;
             rhave = ri;
         }
         u64 lbase = lent[0] + loff, llen = lent[1] - loff;
@@ -4463,38 +4462,29 @@ int cng_pt_vm_rw(long nr, long pid, u64 lvec, u64 lcnt, u64 rvec, u64 rcnt,
             n = PT_MBOX;
         if (write) {
             if (cng_user_copyin(e->data, (void *)lbase, (unsigned long)n) < 0)
-                break;
+                goto out;
             dead = pt_cmd(e, PT_CMD_WRITE, rbase, n) < 0;
         } else {
             dead = pt_cmd(e, PT_CMD_READ, rbase, n) < 0;
         }
-        if (dead)
-            break;
-        if (e->result < 0)
-            break;
+        if (dead || e->result < 0)
+            goto out;
         u64 got = (u64)e->result;
         if (!write && got &&
             cng_user_copyout((void *)lbase, e->data, (unsigned long)got) < 0)
-            break;
+            goto out;
         total += got;
         loff += got;
         roff += got;
         if (got < n)
-            break; /* a fault on the tracee side: short, as the kernel reports */
+            goto out; /* a fault on the tracee's side */
     }
-    /* An array that went away under the walk, with nothing transferred yet: the
-     * -EFAULT the probe would have given had it run a moment later. Once bytes
-     * have moved the count is the answer, as it is for a fault on the tracee's
-     * side. */
-    if (gone && !total) {
-        *out = -EFAULT;
-        return 1;
-    }
-    if (dead && !total) {
-        *out = -ESRCH;
-        return 1;
-    }
-    *out = (long)total;
+    bad = 0;
+out:
+    /* A fault on either side, or in an array that went away under the walk,
+     * is the count of what had crossed before it, and -EFAULT where nothing
+     * had: an answer of 0 is for nothing asked. */
+    *out = total || !bad ? (long)total : dead ? -ESRCH : -EFAULT;
     return 1;
 }
 
