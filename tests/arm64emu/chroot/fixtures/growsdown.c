@@ -40,6 +40,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -487,6 +488,28 @@ int main(void) {
     waitpid(k, &st, 0);
     printf("fork child grows its own: %d, parent's unmoved: %d\n", WEXITSTATUS(st),
            vma_start((unsigned long)fk) == (unsigned long)fk);
+
+    /* A buffer or a name in the part of this stack nothing has reached yet: the
+     * call that copies it grows the stack over it. The process's own
+     * process_vm_readv/writev is GUP as another's is, and does not. */
+    char word[8];
+    char *low = (char *)(vma_start((unsigned long)word) & ~(PG - 1));
+    long r1 = syscall(SYS_getcwd, low - 16 * PG, 4096);
+    long r2 = readlink("/proc/self/exe", low - 32 * PG, 4096);
+    long r3 = syscall(SYS_newfstatat, AT_FDCWD, "/", low - 48 * PG, 0);
+    long r4 = uname((struct utsname *)(low - 64 * PG));
+    errno = 0;
+    long r5 = open(low - 80 * PG, O_RDONLY);
+    int e5 = errno;
+    printf("calls with a buffer in the hole: getcwd %d, readlink %d, stat %d, uname %d, open %s\n",
+           r1 > 0, r2 > 0, r3 == 0, r4 == 0, r5 < 0 ? strerror(e5) : "ok");
+    unsigned long was = vma_start((unsigned long)word);
+    struct iovec il = { word, sizeof word }, ir = { low - 96 * PG, 8 };
+    long p1 = process_vm_readv(getpid(), &il, 1, &ir, 1, 0) < 0 ? errno : 0;
+    long p2 = process_vm_writev(getpid(), &il, 1, &ir, 1, 0) < 0 ? errno : 0;
+    printf("its own process_vm_readv into the hole: %s, writev: %s, start moved: %d\n",
+           p1 == EFAULT ? "EFAULT" : "read", p2 == EFAULT ? "EFAULT" : "written",
+           vma_start((unsigned long)word) != was);
     printf("done\n");
     return 0;
 }

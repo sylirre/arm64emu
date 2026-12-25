@@ -7,6 +7,7 @@
  *   - a pointer a syscall dereferences is EFAULT while the thread has not
  *     enabled the ABI (PR_SET_TAGGED_ADDR_CTRL), and taken untagged once it
  *     has -- one whose bit 55 is set is no user address either way;
+ *   - the remote side of a process_vm_readv/writev is untagged, always;
  *   - the control is the thread's, inherited by a thread it makes and by a
  *     fork, cleared by execve; PR_TAGGED_ADDR_ENABLE is its one bit on a CPU
  *     without MTE, and the unused arguments must be 0.
@@ -98,6 +99,18 @@ int main(int argc, char **argv) {
     waitpid(k2, &st, 0);
     printf("fork: %d\n", WEXITSTATUS(st));
     r = prctl(SET_CTRL, 0, 0, 0, 0); printf("disable: %s, now %ld\n", e(r), (long)prctl(GET_CTRL, 0, 0, 0, 0));
+    /* process_vm_*'s remote address is GUP's, which untags it, ABI or none, and
+     * its own process's no less; the local one is a buffer like any. */
+    char from[2] = "v", to[2] = "";
+    struct iovec li = { to, 2 }, ri = { TAG(from, 0x5a), 2 };
+    r = process_vm_readv(getpid(), &li, 1, &ri, 1, 0);
+    printf("process_vm_readv, own, tagged remote: %s %s\n", e(r), to);
+    li.iov_base = from; ri.iov_base = TAG(to, 0x5a); from[0] = 'w';
+    r = process_vm_writev(getpid(), &li, 1, &ri, 1, 0);
+    printf("process_vm_writev, own, tagged remote: %s %s\n", e(r), to);
+    li.iov_base = TAG(to, 0x5a); ri.iov_base = from;
+    r = process_vm_readv(getpid(), &li, 1, &ri, 1, 0);
+    printf("process_vm_readv, own, tagged local: %s\n", e(r));
     prctl(SET_CTRL, 1, 0, 0, 0);
     execl("/proc/self/exe", argv[0], "x", (char *)NULL);
     printf("exec failed\n");

@@ -126,8 +126,8 @@ there. What a *syscall* makes of one is the kernel's tagged-address ABI
   cleared by execve). The copy helpers, `guest_lend` and `mem_host_ptr` apply
   that while a syscall handler of the calling thread runs (`g_tls.uaccess`,
   set by the dispatcher) — not to the emulator's own accesses, and not to a
-  tracer's `PEEK`/`POKE` or `process_vm_*`, which the kernel's GUP untags
-  whatever the tracee's setting.
+  tracer's `PEEK`/`POKE` or `process_vm_*` (nor the remote side of a process's
+  own), which the kernel's GUP untags whatever the tracee's setting.
 - A transfer checks it as `vfs_read`, `import_single_range` and `import_iovec`
   do, before the file is asked anything (`guest_access_ok`, the kernel's
   `access_ok`: the whole buffer below the top of the user address space): a
@@ -528,8 +528,9 @@ jump below a non-executable one grows it and then faults on the permission
 copy a syscall makes for it (`copy_to_user` faults like an instruction does;
 a signal frame pushed below a stack is one), and a tracer's `PEEK`/`POKE`,
 whose `access_remote_vm` expands the stack itself. Not the kernel's GUP, which
-has grown no stack since 6.1.37: `process_vm_readv`/`writev`'s remote side and
-a shared futex's key lookup run under `g_tls.nogrow` (`thread.h`). Nor the
+has grown no stack since 6.1.37: `process_vm_readv`/`writev`'s remote side (a
+process's own memory named there too, `vm_self`) and a shared futex's key
+lookup run under `g_tls.nogrow` (`thread.h`). Nor the
 emulator's own looks at guest memory — the `--strace-full` decoder, `mem_peek`
 — and nor `rw_room`, the bound a transfer is measured against before the host
 call: it asks `mem_reachable`, which answers "a stack would grow over this"
@@ -621,8 +622,9 @@ initial stack.
 size, a limit raised and lowered after the exec, the guard gap against an
 accessible, a `PROT_NONE` and a growsdown mapping below, `RLIMIT_STACK` and
 `RLIMIT_AS`, a `read` into the hole and the transfers that move nothing there,
-a tracer's `PEEK` against
-`process_vm_readv`, `mincore`, a regrown page, the permission faults, a signal
+the calls whose buffer or name lies in it, a tracer's `PEEK` against
+`process_vm_readv`, a process's own too, `mincore`, a regrown page, the
+permission faults, a signal
 frame, a fork child's copy, and the accounting. `tests/arm64emu/chroot/fixtures/growsnomove.c`
 has the rows a stack moved to grow could not give: another thread growing it,
 an atomic as its first touch, and one transfer the host makes into its pages

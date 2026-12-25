@@ -6165,6 +6165,22 @@ static int vm_refusal(s32 pid, int e) {
                ? EPERM : e;
 }
 
+/* The remote side in the calling process's own memory: the kernel's GUP, as a
+ * tracee's is (ptracetab.c, PT_CMD_READ). The hole under a stack is a fault to
+ * it, not growth, and a tagged address is untagged whatever the thread's
+ * tagged-address ABI says -- where the local side is copied as any call's
+ * buffer is. How much crossed. */
+static long vm_self(CPU *c, u64 va, u8 *buf, size_t n, int is_write) {
+    u8 nogrow = g_tls.nogrow, ua = g_tls.uaccess;
+    g_tls.nogrow = 1;
+    g_tls.uaccess = 0;
+    size_t r = is_write ? copy_to_guest_partial(c, va, buf, n)
+                        : copy_from_guest_partial(c, buf, va, n);
+    g_tls.nogrow = nogrow;
+    g_tls.uaccess = ua;
+    return (long)r;
+}
+
 static u64 do_process_vm(CPU *c, int is_write, u64 pid, u64 liov, u64 liovcnt,
                          u64 riov, u64 riovcnt) {
     /* The two vectors are imported the way process_vm_rw imports them, in that
@@ -6244,7 +6260,7 @@ static u64 do_process_vm(CPU *c, int is_write, u64 pid, u64 liov, u64 liovcnt,
         size_t moved;
         if (!is_write) {
             /* remote (tracee/self) -> bounce -> local (caller) */
-            long rn = is_self ? (long)copy_from_guest_partial(c, bounce, rva, chunk)
+            long rn = is_self ? vm_self(c, rva, bounce, chunk, 0)
                               : ptrace_vm_block((s32)pid, rva, bounce, chunk, 0);
             if (rn < 0) { err = (int)-rn; break; }
             moved = copy_to_guest_partial(c, lva, bounce, (size_t)rn);
@@ -6253,7 +6269,7 @@ static u64 do_process_vm(CPU *c, int is_write, u64 pid, u64 liov, u64 liovcnt,
         } else {
             /* local (caller) -> bounce -> remote (tracee/self) */
             size_t rn = copy_from_guest_partial(c, bounce, lva, chunk);
-            long wn = is_self ? (long)copy_to_guest_partial(c, rva, bounce, rn)
+            long wn = is_self ? vm_self(c, rva, bounce, rn, 1)
                               : ptrace_vm_block((s32)pid, rva, bounce, rn, 1);
             if (wn < 0) { err = (int)-wn; break; }
             moved = (size_t)wn;
