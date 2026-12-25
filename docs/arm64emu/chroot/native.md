@@ -221,7 +221,8 @@ we run the guest in this process and never `execve`, those files are the kernel'
 record of *our* invocation, so this is a correctness requirement, not polish.
 `cmdline` and `environ` are the exception that can be fixed at the source, as
 comm is with `PR_SET_NAME`: where the kernel accepts `PR_SET_MM_MAP` its record
-is pointed at the guest's strings, and where it does not (Android) the ranges
+is pointed at the guest's strings, its code and the start of its stack, and
+where it does not (Android) the ranges
 the loader recorded are read out of guest memory under the kernel's rules, so a
 title written over argv shows either way (M100).
 See `monitor/procfs.c` (synthesis) and `monitor/procreg.c` (the
@@ -958,7 +959,8 @@ exact difference. In short:
   real parent's to reap at once; and a tracee's death by `SIGKILL` is found by
   its tracer's wait, not announced;
 * `VmSize`, `VmData`, `VmStk` and the addresses in `/proc/self/stat` are the
-  host process's;
+  host process's, but for the code span, the stack's start and the strings
+  where the kernel takes `PR_SET_MM_MAP`;
 * a synthesized `/proc` file is a memfd to `mmap`, `copy_file_range` and
   `FICLONE`;
 * a `vfork` child's writes below its parent's stack pointer stay its own, and

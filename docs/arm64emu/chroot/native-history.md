@@ -5687,6 +5687,34 @@ kernel 3.18 (Galaxy S7).
     Zenfone 10 (Android 15, 5.15) 1308/2/61, the two being m3's, which pass
     with its program mended.
 
+- [x] **M126 — a kernel that grows no stack for the monitor**
+  - M30 went red in CI on Ubuntu 26.04's kernel 7.0, five rows of it. Three
+    were that kernel's own answers. The other two were this tier's.
+  - The guest's buffers are copied by process_vm_readv/writev on our own pid.
+    That is GUP, which has grown no stack since 6.5 (6.1.37): a buffer or a
+    name in the part of its stack a guest had not reached yet was EFAULT in
+    every call the monitor makes for it -- getcwd, readlink, stat, uname,
+    open -- and so were a tracer's PEEK and POKE there. The byte the copy
+    stopped at is read by a futex call now, whose fault grows the stack as
+    a system call's own copy does, and the rest is asked for again
+    (uaccess.c, user_touch). A tracer's process_vm_readv/writev stays GUP
+    (cng_user_lookin/lookout).
+  - That had hidden another: a tracer's process_vm_readv/writev of which
+    nothing crossed answered 0, where a fault is EFAULT.
+  - Where the kernel takes PR_SET_MM_MAP, the record that got the guest's
+    strings gets its code span and the start of its stack too: the start of
+    ours was above any stack of the guest's. The kernel's [stack] is the
+    guest's mapping then, so the exec's sweep goes by where our own is, and
+    not by that name.
+  - A stack a vfork child grew by reading there is grown in the parent.
+  - M30 takes the kernel's own answer for a row, asked by running the test on
+    the kernel alone, in place of a list of tests that may have one.
+  - Zenfone 10 (5.15) 1317/0/61. Pixel 5 (4.19) 1308/2/64 and Galaxy S7 (3.18)
+    1266/12/94, all fourteen rows of M30 with its first rule; with the one of
+    today they pass, but clonepidfd on the S7, skipped for want of a pidfd.
+    AArch64 VM on kernel 7.0: no failure. Two rows of M30 need more than their
+    60 s on that emulated machine, and are the same when they get it.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

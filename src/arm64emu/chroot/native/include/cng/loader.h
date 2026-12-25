@@ -72,6 +72,9 @@ struct cng_loaded {
      * the highest end of a file part -- the data the RLIMIT_DATA check of brk
      * counts beside the heap (brk.c). */
     unsigned long elf_brk, start_data, end_data;
+    /* ...and of its code: the lowest p_vaddr and the highest end of a file part
+     * among the executable segments, 0 and 0 where there is none. */
+    unsigned long start_code, end_code;
     int is_dyn;            /* ET_DYN vs ET_EXEC */
     int exec_stack;        /* PT_GNU_STACK asks for an executable stack */
     int has_interp;        /* PT_INTERP present */
@@ -107,6 +110,9 @@ extern unsigned long cng_g_stack_lo, cng_g_stack_len, cng_g_stack_guard;
  * those ranges of live memory, not the vectors that point into them. */
 extern unsigned long cng_g_arg_start, cng_g_arg_end;
 extern unsigned long cng_g_env_start, cng_g_env_end;
+
+/* The code span of the program that stack was built for (cng_loaded). */
+extern unsigned long cng_g_code_start, cng_g_code_end;
 
 /* Force file-backed segment mapping (mmap PROT_EXEC from the file) instead of
  * anon copy+mprotect. Set automatically after the first anon-exec denial (e.g.

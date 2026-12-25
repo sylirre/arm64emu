@@ -568,6 +568,8 @@ int cng_elf_map(const struct cng_elf_plan *plan, unsigned long base_hint,
         }
     }
     out->elf_brk = out->start_data = out->end_data = 0;
+    out->start_code = out->end_code = 0;
+    int code = 0;
     for (int i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD)
             continue;
@@ -578,6 +580,17 @@ int cng_elf_map(const struct cng_elf_plan *plan, unsigned long base_hint,
             out->end_data = v + ph[i].p_filesz;
         if (out->elf_brk < v + ph[i].p_memsz)
             out->elf_brk = v + ph[i].p_memsz;
+        if (!(ph[i].p_flags & PF_X))
+            continue;
+        if (!code || out->start_code > v)
+            out->start_code = v;
+        if (out->end_code < v + ph[i].p_filesz)
+            out->end_code = v + ph[i].p_filesz;
+        code = 1;
+    }
+    if (code) {
+        out->start_code += bias;
+        out->end_code += bias;
     }
     out->elf_brk += bias;
     out->start_data += bias;

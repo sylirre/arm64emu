@@ -45,6 +45,7 @@
 unsigned long cng_g_stack_lo, cng_g_stack_len, cng_g_stack_guard;
 unsigned long cng_g_arg_start, cng_g_arg_end;
 unsigned long cng_g_env_start, cng_g_env_end;
+unsigned long cng_g_code_start, cng_g_code_end;
 
 static unsigned long auxval(unsigned long *av, unsigned long t) {
     if (!av)
@@ -368,5 +369,7 @@ unsigned long cng_build_stack(int argc, char **argv, char **envp,
     cng_g_arg_start = arg_start;
     cng_g_arg_end = cng_g_env_start = arg_end;
     cng_g_env_end = env_end;
+    cng_g_code_start = prog->start_code;
+    cng_g_code_end = prog->end_code;
     return sp;
 }

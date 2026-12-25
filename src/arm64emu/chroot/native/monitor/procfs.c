@@ -2538,10 +2538,16 @@ static int self_stat(unsigned long *f, int nf) {
  * guest's memory itself — and host-side tools see the guest's command line
  * rather than ours, as they already see its comm.
  *
- * The call replaces the whole record, so everything but the four fields being
- * moved goes back as it is: code, data, start_brk and start_stack from
- * /proc/self/stat (start_stack is also what SELinux's execstack check keys
- * on), brk from brk(0). Nothing can move them in between: this runs before the
+ * The code span and start_stack go with them: /proc/<pid>/stat gives both, a
+ * guest's libc or garbage collector takes the end of its stack from the one
+ * beside its own sp, and the kernel's [stack] is the mapping start_stack is in
+ * -- the one SELinux's execstack check is about, too, which is the guest's then
+ * as it is without us. What tells our own stack from the guest's memory is where
+ * it is, never that name (execve.c, sweep_kernel_vma).
+ *
+ * The call replaces the whole record, so what is not moved goes back as it is:
+ * data and start_brk from /proc/self/stat, brk from brk(0), which is the host
+ * libc's heap. Nothing can move them in between: this runs before the
  * program does, at load or at an emulated execve once its other threads are
  * gone. auxv_size 0 and exe_fd -1 leave those two alone, and are what keeps
  * the call unprivileged.
@@ -2550,8 +2556,8 @@ static int self_stat(unsigned long *f, int nf) {
  * call lives under, and answer EPERM (measured on 5.15, Android 15), and
  * qemu-user refuses PR_SET_MM outright. There the record stays ours and procfs
  * reads the guest's memory instead (put_live). Returns 1 if the record now
- * names `a`. */
-static int point_kernel_record(const struct cng_procargs *a) {
+ * names `a`, and `sp` for the stack the program starts on. */
+static int point_kernel_record(const struct cng_procargs *a, unsigned long sp) {
     int v = __atomic_load_n(&g_mm_map, __ATOMIC_RELAXED);
     if (!v)
         return 0;
@@ -2573,9 +2579,10 @@ static int point_kernel_record(const struct cng_procargs *a) {
         return 0;
     struct cng_prctl_mm_map m;
     memset(&m, 0, sizeof m);
-    m.start_code = f[26];
-    m.end_code = f[27];
-    m.start_stack = f[28];
+    int code = cng_g_code_start < cng_g_code_end; /* else refused, all of it */
+    m.start_code = code ? cng_g_code_start : f[26];
+    m.end_code = code ? cng_g_code_end : f[27];
+    m.start_stack = sp;
     m.start_data = f[45];
     m.end_data = f[46];
     m.start_brk = f[47];
@@ -2605,7 +2612,7 @@ void cng_procfs_publish_stack(unsigned long guest_sp) {
         args.arg_end = cng_g_arg_end;
         args.env_start = cng_g_env_start;
         args.env_end = cng_g_env_end;
-        args.kernel = (u32)point_kernel_record(&args);
+        args.kernel = (u32)point_kernel_record(&args, guest_sp);
     }
     g_self_args = args;
     long argc = *(long *)guest_sp;

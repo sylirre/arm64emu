@@ -1441,12 +1441,16 @@ struct sweep_ctx {
  * appeared beside [vvar] in 6.13, and [stack:<tid>] is how older kernels
  * spelled a thread stack.
  *
+ * [stack] is not here. Whose it is depends on the kernel: the guest's where its
+ * record could be pointed at the guest (procfs.c, point_kernel_record), ours
+ * where not. Ours is in the floor, and the guest's is a generation's.
+ *
  * "[anon:" is deliberately NOT here. Android names ordinary anonymous
  * mappings through PR_SET_VMA — [anon:libc_malloc], [anon:scudo:primary],
  * [anon:.bss] — and those are exactly the guest's memory this exists to
  * reclaim. */
 static int sweep_kernel_vma(const char *p) {
-    static const char *const keep[] = {"[heap]",  "[stack",    "[vdso]",
+    static const char *const keep[] = {"[heap]",  "[stack:",   "[vdso]",
                                        "[vvar",   "[sigpage]", "[vectors]",
                                        "[uprobes]"};
     if (*p != '[')
