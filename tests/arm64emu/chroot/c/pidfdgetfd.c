@@ -38,6 +38,11 @@ static long getfd(int pfd, int fd, unsigned flags) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    /* One's own pidfd first, before there is a child to wait for ever: a kernel
+     * without the call refuses it, and Android 8's app filter ends the process. */
+    int self = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    if (self < 0) { printf("pidfd_open: %s\n", en(self)); return 1; }
+
     int p[2], ready[2];
     if (pipe(p) || pipe(ready)) return 1;
     pid_t k = fork();
@@ -53,7 +58,12 @@ int main(void) {
     char b;
     if (read(ready[0], &b, 1) != 1) return 1;
     int pfd = (int)syscall(SYS_pidfd_open, k, 0);
-    if (pfd < 0) { printf("pidfd_open: %s\n", en(pfd)); return 1; }
+    if (pfd < 0) {
+        printf("pidfd_open: %s\n", en(pfd));
+        kill(k, SIGKILL);
+        waitpid(k, NULL, 0);
+        return 1;
+    }
 
     printf("flags: %s\n", en(getfd(pfd, 50, 1)));
     printf("not a pidfd: %s\n", en(getfd(p[0], 50, 0)));
@@ -72,7 +82,6 @@ int main(void) {
     }
 
     /* One's own. */
-    int self = (int)syscall(SYS_pidfd_open, getpid(), 0);
     fd = getfd(self, p[0], 0);
     printf("own: %s same=%d\n", en(fd), fd >= 0 && fd != p[0]);
     if (fd >= 0) close((int)fd);

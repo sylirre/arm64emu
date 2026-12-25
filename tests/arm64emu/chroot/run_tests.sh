@@ -3060,13 +3060,14 @@ fi
 # /proc/<pid>/task/<tid>/<name>, the same per-process files) and races a reader
 # against a child re-exec'ing itself, which is what drives the registry lookup
 # to come up dry. SECRET= marks the emulator's environment so a leak of it is
-# unmistakable in the diff. ----
+# unmistakable in the diff. The limit is for its 200000 reads on the slowest
+# host there is: a Nexus 7 takes five to six minutes over them. ----
 if want fixture/procfs_hostleak; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/procfs_hostleak.bin \
             tests/arm64emu/chroot/fixtures/procfs_hostleak.c 2>/dev/null; then
         expect=$'no_host_view=1\naddrspace_denied=1\ndone'
-        got=$(SECRET=emulator-only timeout -k 5 300 "$EMU" chroot / \
+        got=$(SECRET=emulator-only timeout -k 5 600 "$EMU" chroot / \
               build/tests/arm64emu/chroot/fixtures/procfs_hostleak.bin 2>/dev/null)
         if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS fixture: procfs_hostleak"
         else
@@ -5576,6 +5577,14 @@ fi
 # is not ours (a container's that shares /dev/shm). Then the tier of a host
 # that has no such lock, where the first process stands for the session and the
 # directory waits for the next start. Self-checking.
+#
+# The killed session's row makes that next start again for a few seconds while
+# the files are there. Its lock is kept by a mapping, which goes with the
+# process's memory, and that outlasts the process for as long as anybody is
+# reading it (/proc/PID/mem: a daemon of GitHub's runners does). A start that
+# finds the lock held is right to leave the files. No other row needs this: a
+# process that ends by itself unmaps the lock first, and the old kernel's tier
+# asks for the pid.
 if want fixture/tmpfslife; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/tmpfslife.bin \
@@ -5620,7 +5629,11 @@ if [ -n "$AGCC" ]; then
             echo "at its end: $(tl_left $tl_pids)"
             tl_start ""; kill -9 $tl_pids; wait "$tl_job"
             echo "killed: $(tl_left $tl_pids)"
-            tl_other
+            for _ in $(seq 50); do
+                tl_other
+                [ "$(tl_left $tl_pids)" = removed ] && break
+                sleep 0.1
+            done
             echo "after the next start: $(tl_left $tl_pids)"
             dev=$(stat -c %D /dev/zero)
             mkdir "$tl_base.1.7e57.$dev" "$tl_base.1.7e57.${dev}0"
