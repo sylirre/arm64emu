@@ -950,7 +950,8 @@ A guest is not to notice which tier runs it, and the suite's M30 asks both the
 same: every C test of chroot mode's suite and every self-checking fixture runs
 under each, and the two must print the same. What still differs is listed in
 `tests/arm64emu/chroot/native/parity/`, a file per test: its reason, then the
-exact difference. In short:
+exact difference. (Or it is the host kernel's own answer, which a guest of the
+tier gets: M30 asks the kernel itself.) In short:
 
 * the tier has no mounts of its own (`umount2` is `ENOSYS`), and refuses a
   guest's seccomp filter, which would judge the monitor's calls as well;

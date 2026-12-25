@@ -220,9 +220,14 @@ static void blocked(void) {
     struct signalfd_siginfo ss;
     memset(&ss, 0, sizeof ss);
     ssize_t n = pr == 1 ? read(f2, &ss, sizeof ss) : -1;
-    printf("signalfd for SIGUSR2: %s code=%d pid=%u status=%d band is the pid=%d fd=%d\n",
+    /* A kernel of before 4.19 has the child's pid in ssi_pid, and not in the
+     * band: by its name, as its number is another one in every run. */
+    char pid[16];
+    snprintf(pid, sizeof pid, "%u", ss.ssi_pid);
+    printf("signalfd for SIGUSR2: %s code=%d pid=%s status=%d band is the pid=%d fd=%d\n",
            n == (ssize_t)sizeof ss && ss.ssi_signo == SIGUSR2 ? "read" : "nothing",
-           ss.ssi_code, ss.ssi_pid, ss.ssi_status, ss.ssi_band == (unsigned)k, ss.ssi_fd);
+           ss.ssi_code, ss.ssi_pid == (unsigned)k ? "the child's" : pid, ss.ssi_status,
+           ss.ssi_band == (unsigned)k, ss.ssi_fd);
     pf.fd = fc;
     printf("signalfd for SIGCHLD: %s\n", poll(&pf, 1, 300) == 1 ? "readable" : "nothing");
     close(f2);

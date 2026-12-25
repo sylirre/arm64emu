@@ -1,5 +1,7 @@
 # a vfork child is a fork: it sees WIPEONFORK and DONTFORK
-29c29
-< vfork_child=aa
+29,30c29,30
+< vfork_child_wipe=a
+< vfork_child_dontfork=a
 ---
-> vfork_child=0S
+> vfork_child_wipe=0
+> vfork_child_dontfork=S

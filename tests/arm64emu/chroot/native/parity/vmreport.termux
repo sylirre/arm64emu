@@ -1,0 +1,15 @@
+# VmSize, VmData and the stat fields of the code, the strings and the break are the host process's; before 6.2 a kernel adds a thread's page faults to the resident set 64 at a time, and those of the first reading are still coming in at the second
+1,3c1,3
+< size_agrees=1
+< data_agrees=1
+< rss_adds_up=1
+---
+> size_agrees=0
+> data_agrees=0
+> rss_adds_up=0
+6,7c6,7
+< code_span=1
+< argenv=1
+---
+> code_span=0
+> argenv=0

@@ -183,11 +183,28 @@ A difference is a bug of the tier's until it is shown to be none. One that has
 to stay is a file `tests/arm64emu/chroot/native/parity/NAME`: `# ` and the
 reason, then the exact output of `diff EMULATOR TIER`. `NAME.termux` takes its
 place on Android. A listed row that changes fails, and so does one that agrees
-after all (off Android, whose devices differ among themselves). On an AArch64
-host the tests in `M30_KERNEL`, which ask the kernel for what is its own (an
-errno that came or went with a version, the CPU's id), are run once more on it
-by themselves, and a row may be its answer; those in `M30_STATIC` read their own
-ELF file and are left out where guests are dynamic.
+after all, except on an AArch64 host, whose kernel may do more for the tier than
+the emulator the files are recorded under does (`PR_SET_MM_MAP`). The tests in
+`M30_STATIC` read their own ELF file and are left out where guests are dynamic.
+
+The other thing that differs is the kernel: a guest of the tier gets the
+host's own answers, an errno that came or went with a version among them, where
+the emulator answers as the kernel it advertises. So on an AArch64 host a test
+the two disagree on is run a third time, by itself on that kernel, and passes
+if each row the tier has of its own is the kernel's or one the test's file
+lists; it is reported with `the host kernel's own answer`. Such a row on a
+phone's old kernel can still be one the tier could put right, as the emulator
+does, which is worth a look when a device is run. For that run the test is built
+once more with `guests/aloneguard.c`: nothing contains it there, and a `kill` of
+the -1 that a refused `clone` returned would be one of everything the user runs.
+On a host without a `/tmp` (Android) it gets the scratch directory for the
+`/tmp` it names, and where the app filter would end it at a call, the `ENOSYS` a
+guest gets.
+A kernel of before 4.19 leaves `si_status` unwritten in a siginfo whose
+`si_code` is 0, and what a test prints for it there is not compared.
+A test that differs all the same and says that it needs something of its host
+which this one does not have (`NEEDS-HOST-SYSCALL`, `hostenv.sh`) is skipped, by
+that name.
 
 ## Adding a milestone script
 

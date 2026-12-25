@@ -368,8 +368,8 @@ else
     # prefix is longest. A guest daemon would then be serving on a host-visible
     # name. /tmp is used because it is writable on every host we target, so the
     # escaped bind really does succeed and the check is not passing for free.
-    R3=$(mktemp -d)
-    R3="$R3/$(printf 'd%.0s' $(seq 1 60))/$(printf 'e%.0s' $(seq 1 30))"
+    M15L=$(mktemp -d)
+    R3="$M15L/$(printf 'd%.0s' $(seq 1 60))/$(printf 'e%.0s' $(seq 1 30))"
     mkdir -p "$R3/bin"          # deliberately no "tmp" directory inside
     cp "$M15D/uxsock" "$R3/bin/uxsock"
     M15ESC=/tmp/cng-m15-escape.sock
@@ -385,7 +385,7 @@ else
         pass=$((pass + 1))
         echo "  ok   m15 ...and nothing of it reaches the host filesystem"
     fi
-    rm -rf "$R3"
+    rm -rf "$M15L"
 
     rm -rf "$R1" "$R2"
 fi

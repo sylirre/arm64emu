@@ -181,7 +181,8 @@ int main(void) {
     if (read(pf[0], two, 2) != 2) { two[0] = two[1] = '!'; }
     int st;
     waitpid(k, &st, 0);
-    show("vfork_child", (two[0] << 8) | two[1]);
+    /* A row for each: a kernel may know the one advice and not the other. */
+    printf("vfork_child_wipe=%c\nvfork_child_dontfork=%c\n", two[0], two[1]);
     printf("done\n");
     return 0;
 }
