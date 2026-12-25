@@ -73,13 +73,15 @@ static int stat_ctimes(pid_t pid, long *cut, long *cst) {
     }
     return 0;
 }
+/* Use MS milliseconds of CPU time: a row counts what the child used, and on a
+ * busy host one that ran for so long by the clock on the wall used less. */
 static void spin(int ms) {
     struct timespec t0, t;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
     volatile unsigned long x = 0;
     do {
         for (int i = 0; i < 100000; i++) x += (unsigned long)i * 7;
-        clock_gettime(CLOCK_MONOTONIC, &t);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
     } while ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 < ms);
 }
 

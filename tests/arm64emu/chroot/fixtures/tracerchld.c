@@ -66,9 +66,15 @@ static void burn(void) {
     } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < 300);
 }
 
-/* The tracee: in a read until told to burn, then exit 7. */
-static void tracee(int go) {
+/* The tracee: in a read until told to burn, then exit 7. It says when it is
+ * ready to be traced. Before that the attach may be refused, and SIGUSR1 may
+ * find it with the default action still -- or be pending, unreported, when it
+ * comes to be ignored, and then the kernel throws it away. */
+static void tracee(int go, int up) {
+    signal(SIGUSR1, SIG_IGN);
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);
+    if (write(up, "u", 1) != 1) _exit(1);
+    close(up);
     for (;;) {
         char c;
         if (read(go, &c, 1) == 1) { burn(); _exit(7); }
@@ -116,11 +122,15 @@ static void tracer(pid_t t, int nocldstop) {
 
 static void run(int nocldstop) {
     printf("%s\n", nocldstop ? "tracer with SA_NOCLDSTOP:" : "tracer:");
-    int go[2];
-    if (pipe(go)) exit(1);
+    int go[2], up[2];
+    char c;
+    if (pipe(go) || pipe(up)) exit(1);
     pid_t t = fork();
-    if (t == 0) { close(go[1]); signal(SIGUSR1, SIG_IGN); tracee(go[0]); }
+    if (t == 0) { close(go[1]); close(up[0]); tracee(go[0], up[1]); }
     close(go[0]);
+    close(up[1]);
+    if (read(up[0], &c, 1) != 1) exit(1);
+    close(up[0]);
     pid_t r = fork();
     if (r == 0) tracer(t, nocldstop);
     nap(1000);                        /* the tracer is through the stops */

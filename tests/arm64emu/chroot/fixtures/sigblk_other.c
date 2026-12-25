@@ -150,7 +150,9 @@ int main(int argc, char **argv) {
     kill(k, SIGKILL);
     waitpid(k, NULL, 0);
 
-    /* Threads: a sibling's, and those of another process. */
+    /* Threads: a sibling's, and those of another process. That one's main
+     * thread counts itself in as well, once it has made them: a C library
+     * blocks signals around the clone, so its mask is its own only then. */
     for (int other = 0; other < 2; other++) {
         memset(sh, 0, sizeof *sh);
         k = other ? fork() : getpid();
@@ -162,13 +164,15 @@ int main(int argc, char **argv) {
                 printf("sibling=%016llx %016llx main=%016llx\n", blk_task(k, sh->tid[0]),
                        blk_task(k, sh->tid[1]), blk_pid(k));
                 sh->go = 1;
+            } else {
+                __atomic_add_fetch(&sh->ready, 1, __ATOMIC_SEQ_CST);
             }
             pthread_join(t[0], NULL);
             pthread_join(t[1], NULL);
             if (other) _exit(0);
             continue;
         }
-        while (sh->ready != 2) usleep(1000);
+        while (sh->ready != 3) usleep(1000);
         printf("foreign=%016llx %016llx main=%016llx\n", blk_task(k, sh->tid[0]),
                blk_task(k, sh->tid[1]), blk_pid(k));
         sh->go = 1;

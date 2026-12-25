@@ -6,6 +6,9 @@
  * own included.
  * unshare(CLONE_FILES) in a thread that shares the table does the same.
  *
+ * What is opened is the working directory: any directory does, and Android
+ * refuses an app "/".
+ *
  * Self-checking: qemu-user refuses such a clone. Every line was taken from a
  * native kernel running this program built for the host. */
 #define _GNU_SOURCE
@@ -43,7 +46,7 @@ static int child(void *a) {
     if (how == UNSHARE && unshare(CLONE_FILES) != 0) opened = -2;
     if (how == ALL) {
         for (int i = 0; i < 1024; i++) close(i);
-        opened = open("/", O_RDONLY | O_DIRECTORY);
+        opened = open(".", O_RDONLY | O_DIRECTORY);
     } else {
         close(keep);
     }
@@ -56,7 +59,7 @@ static int child(void *a) {
 
 static void run(const char *name, int flags, int how) {
     static char stack[64 * 1024] __attribute__((aligned(16)));
-    keep = open("/", O_RDONLY | O_DIRECTORY);
+    keep = open(".", O_RDONLY | O_DIRECTORY);
     gone = 1; up = go = 0;
     if (clone(child, stack + sizeof stack, BASE | flags, &how, NULL, NULL, &gone) < 0) {
         printf("%s: no thread\n", name);
