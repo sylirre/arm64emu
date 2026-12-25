@@ -3560,6 +3560,16 @@ fixture_verdict() {   # fixture_verdict <label> <expected> <got>
     fi
 }
 
+# A fixture that leaves its rows of an open file description's lock out where
+# the host's kernel has none (hostenv.sh, ofd-lock) is not asked for them there,
+# and the skip is named. Where the kernel has them they are missed.
+ofd_rows() {   # ofd_rows <fixture> <expected>: into $OFD_EXPECT, what to expect here
+    OFD_EXPECT=$2
+    a64_emu_syscall_ok ofd-lock && return
+    OFD_EXPECT=$(grep -vE '^[a-z_]*ofd_' <<<"$2")
+    skip=$((skip+1)); echo "SKIP fixture: $1, its rows of an OFD lock (the emulator's host cannot: ofd-lock)"
+}
+
 # ---- self-checking fixtures for syscalls qemu-user cannot model (it
 # returns ENOSYS for set/get_robust_list and mlock2) ----
 check_fixture() {   # check_fixture <name> <expected> ["VAR=VAL ..." <tier-label>]...
@@ -4363,7 +4373,10 @@ check_fixture shebangdepth $'4 deep: ran\n5 deep: ran\n6 deep: Too many levels o
 # handler always (sleeps, polls, a timed FUTEX_WAIT, a socket with a timeout
 # of its own). Self-checking: qemu-user has a restart list of its own; the
 # expected block is a real kernel's, taken natively with this same program.
-check_fixture sarestart $'read/plain: errno=4 alarm=1\nwrite/plain: errno=4 alarm=1\nsplice/plain: errno=4 alarm=1\naccept4/plain: errno=4 alarm=1\nconnect/plain: errno=4 alarm=1\nflock/plain: errno=4 alarm=1\nofd_setlkw/plain: errno=4 alarm=1\nsetlkw/plain: errno=4 alarm=1\nopen_fifo/plain: errno=4 alarm=1\nfutex/plain: errno=4 alarm=1\nfutex_timed/plain: errno=4 alarm=1\nfutex_abs/plain: errno=4 alarm=1\nlock_pi/plain: done alarm=1\nrecv/plain: errno=4 alarm=1\nread_sock/plain: errno=4 alarm=1\nrecv_timeo/plain: errno=4 alarm=1\nnanosleep/plain: errno=4 alarm=1\npoll/plain: errno=4 alarm=1\nwaitpid/plain: errno=4 alarm=1\nread/restart: done alarm=1\nwrite/restart: done alarm=1\nsplice/restart: done alarm=1\naccept4/restart: done alarm=1\nconnect/restart: done alarm=1\nflock/restart: done alarm=1\nofd_setlkw/restart: done alarm=1\nsetlkw/restart: done alarm=1\nopen_fifo/restart: done alarm=1\nfutex/restart: done alarm=1\nfutex_timed/restart: errno=4 alarm=1\nfutex_abs/restart: errno=4 alarm=1\nlock_pi/restart: done alarm=1\nrecv/restart: done alarm=1\nread_sock/restart: done alarm=1\nrecv_timeo/restart: errno=4 alarm=1\nnanosleep/restart: errno=4 alarm=1\npoll/restart: errno=4 alarm=1\nwaitpid/restart: done alarm=1\ndone'
+if want fixture/sarestart; then
+    ofd_rows sarestart $'read/plain: errno=4 alarm=1\nwrite/plain: errno=4 alarm=1\nsplice/plain: errno=4 alarm=1\naccept4/plain: errno=4 alarm=1\nconnect/plain: errno=4 alarm=1\nflock/plain: errno=4 alarm=1\nofd_setlkw/plain: errno=4 alarm=1\nsetlkw/plain: errno=4 alarm=1\nopen_fifo/plain: errno=4 alarm=1\nfutex/plain: errno=4 alarm=1\nfutex_timed/plain: errno=4 alarm=1\nfutex_abs/plain: errno=4 alarm=1\nlock_pi/plain: done alarm=1\nrecv/plain: errno=4 alarm=1\nread_sock/plain: errno=4 alarm=1\nrecv_timeo/plain: errno=4 alarm=1\nnanosleep/plain: errno=4 alarm=1\npoll/plain: errno=4 alarm=1\nwaitpid/plain: errno=4 alarm=1\nread/restart: done alarm=1\nwrite/restart: done alarm=1\nsplice/restart: done alarm=1\naccept4/restart: done alarm=1\nconnect/restart: done alarm=1\nflock/restart: done alarm=1\nofd_setlkw/restart: done alarm=1\nsetlkw/restart: done alarm=1\nopen_fifo/restart: done alarm=1\nfutex/restart: done alarm=1\nfutex_timed/restart: errno=4 alarm=1\nfutex_abs/restart: errno=4 alarm=1\nlock_pi/restart: done alarm=1\nrecv/restart: done alarm=1\nread_sock/restart: done alarm=1\nrecv_timeo/restart: errno=4 alarm=1\nnanosleep/restart: errno=4 alarm=1\npoll/restart: errno=4 alarm=1\nwaitpid/restart: done alarm=1\ndone'
+    check_fixture sarestart "$OFD_EXPECT"
+fi
 # The mapping table stays coalesced: an mprotect/madvise that changes part
 # of a mapping splits it, one that makes the parts agree again merges them
 # back, and an ELF image is laid out as a handful of segments rather than a
@@ -5026,7 +5039,7 @@ if [ -n "$AGCC" ]; then
         # Asked of this host directly, as the NEEDS-HOST-READ marker does in
         # the C loop, since the emulator runs as the same user.
         if head -c1 /proc/locks >/dev/null 2>&1; then lkY=1 lkN=0; else lkY=n/a lkN=n/a; fi
-        exp_g=$'posix_getlk=WRLCK pid=guest\nposix_ofd_getlk=WRLCK pid=guest\nposix_in_locks='"$lkY"$'\nwaiter_in_locks='"$lkY"$'\nwaiter_became_holder='"$lkY"$'\nofd_getlk=WRLCK pid=-1\nofd_ofd_getlk=WRLCK pid=-1\nofd_in_locks='"$lkY"
+        ofd_rows lockspid $'posix_getlk=WRLCK pid=guest\nposix_ofd_getlk=WRLCK pid=guest\nposix_in_locks='"$lkY"$'\nwaiter_in_locks='"$lkY"$'\nwaiter_became_holder='"$lkY"$'\nofd_getlk=WRLCK pid=-1\nofd_ofd_getlk=WRLCK pid=-1\nofd_in_locks='"$lkY"$'\nhost_getlk=WRLCK pid=0\nhost_ofd_getlk=WRLCK pid=0\nhost_in_locks='"$lkN"$'\nhost_waiter_in_locks='"$lkN"$'\ndone'
         if [ -n "$HCC" ] && "$HCC" -O2 -o build/tests/arm64emu/chroot/hostlock.bin tests/arm64emu/chroot/hostlock.c 2>/dev/null; then
             lockf=$(mktemp); ready=$(mktemp)
             ./build/tests/arm64emu/chroot/hostlock.bin "$lockf" > "$ready" & hl=$!
@@ -5034,11 +5047,10 @@ if [ -n "$AGCC" ]; then
             got=$(timeout -k 5 60 "$EMU" chroot / build/tests/arm64emu/chroot/fixtures/lockspid.bin "$lockf" "$hl" 2>/dev/null)
             kill "$hl" 2>/dev/null; wait "$hl" 2>/dev/null
             rm -f "$lockf" "$ready" build/tests/arm64emu/chroot/hostlock.bin
-            fixture_verdict "lockspid (host holder)" \
-                "$exp_g"$'\nhost_getlk=WRLCK pid=0\nhost_ofd_getlk=WRLCK pid=0\nhost_in_locks='"$lkN"$'\nhost_waiter_in_locks='"$lkN"$'\ndone' "$got"
+            fixture_verdict "lockspid (host holder)" "$OFD_EXPECT" "$got"
         else
             got=$(timeout -k 5 60 "$EMU" chroot / build/tests/arm64emu/chroot/fixtures/lockspid.bin 2>/dev/null)
-            fixture_verdict "lockspid" "$exp_g"$'\ndone' "$got"
+            fixture_verdict "lockspid" "$(grep -v '^host_' <<<"$OFD_EXPECT")" "$got"
         fi
         fx_rm build/tests/arm64emu/chroot/fixtures/lockspid.bin
     else
@@ -5617,8 +5629,14 @@ if [ -n "$AGCC" ]; then
             for d in "$dev" "${dev}0"; do [ -e "$tl_base.1.7e57.$d/f" ] && echo left || echo removed; done |
                 paste -sd ' ' | sed 's/^/found: /'
             rm -rf "$tl_base.1.7e57.$dev" "$tl_base.1.7e57.${dev}0" 2>/dev/null)
-        fixture_verdict tmpfslife \
-            $'beside another: kept\nat its end: removed\nits first process gone: late kept;early kept\nat its end: removed\nkilled: left\nafter the next start: removed\nfound: removed left' "$got"
+        # Without the lock of an open file description (hostenv.sh) there is no
+        # tier but the old kernel's, whose row is below.
+        if a64_emu_syscall_ok ofd-lock; then
+            fixture_verdict tmpfslife \
+                $'beside another: kept\nat its end: removed\nits first process gone: late kept;early kept\nat its end: removed\nkilled: left\nafter the next start: removed\nfound: removed left' "$got"
+        else
+            skip=$((skip+1)); echo "SKIP fixture: tmpfslife (the emulator's host cannot: ofd-lock)"
+        fi
         # What the guest leaves in it is no reason to leave it: directories
         # their owner may not read, and a tree deeper than the removal goes.
         got=$(tl_start trees; : > "$tl/go"; wait "$tl_job"

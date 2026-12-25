@@ -636,7 +636,7 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   emulator hands its host such an argument as it stands
 #                   (sys_file.c, SYSDEF(ioctl)) for the kernel to decide.
 #
-# Three more name not an interposer's defect but a host kernel's vintage,
+# Seven more name not an interposer's defect but a host kernel's vintage,
 # since the emulator answers the guest by asking the host to do the same
 # thing:
 #
@@ -650,6 +650,22 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #   preadv2         preadv2/pwritev2, a 4.6 kernel's: a Galaxy S7's 3.18 and
 #                   the armv7 rig's 3.1 have neither, and the emulator hands
 #                   the guest's call to the host (ENOSYS there).
+#   ofd-lock        the record locks of an open file description (F_OFD_SETLK),
+#                   a 3.15 kernel's: the armv7 rig's says EINVAL to the guest's.
+#                   The lock that marks a session's tmpfs in use is one, so
+#                   without it the tier for such a host is the only one there
+#                   is. Not a marker: run_tests.sh leaves out the rows.
+#   memfd           memfd_create, a 3.17 kernel's. Without it every memfd of
+#                   the guest's is a file of the emulator's own tier, whose
+#                   registry of seals keeps each one it was ever told of.
+#   epoll-tfd       an epoll set's fdinfo lists what is in it (tfd:), since
+#                   3.8. The emulator reads there which signalfds a guest waits
+#                   on through the set, to keep from it a SIGCHLD it is not to
+#                   see (sys_sig.c, "a signalfd in a wait").
+#   sendfile-self   a sendfile whose source and destination are in one page of
+#                   one file copies the bytes. Before 3.16 it says that it has,
+#                   and has not (pipe_to_file found the page to be the one it
+#                   was to write).
 #
 # And one more names what the host's /proc can tell:
 #
@@ -1187,6 +1203,78 @@ int main(void) {
 #else
     return 0;
 #endif
+}
+EOF
+        ;;
+    ofd-lock) cat <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
+int main(void) {
+    /* A struct flock begins with its type and whence, in every layout. */
+    union { short type; char room[64]; } l = { 0 };
+    int fd = open("/dev/null", O_RDWR);
+    l.type = F_WRLCK;
+    return fd >= 0 && fcntl(fd, 36 /*F_OFD_GETLK*/, &l) < 0 && errno == EINVAL;
+}
+EOF
+        ;;
+    memfd) cat <<'EOF'
+#define _GNU_SOURCE
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(void) {
+#ifdef SYS_memfd_create
+    return syscall(SYS_memfd_create, "a64-probe", 0) < 0;
+#else
+    return 1;
+#endif
+}
+EOF
+        ;;
+    epoll-tfd) cat <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+int main(void) {
+    char path[64], buf[1024];
+    struct epoll_event ev = { .events = EPOLLIN };
+    int p[2], e = epoll_create(1);
+    if (e < 0 || pipe(p) || epoll_ctl(e, EPOLL_CTL_ADD, p[0], &ev)) return 1;
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", e);
+    int f = open(path, O_RDONLY);
+    ssize_t n = f < 0 ? -1 : read(f, buf, sizeof buf - 1);
+    if (n <= 0) return 1;
+    buf[n] = 0;
+    return !strstr(buf, "tfd:");
+}
+EOF
+        ;;
+    sendfile-self) cat <<'EOF'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/sendfile.h>
+#include <unistd.h>
+int main(void) {
+    const char *dirs[] = { getenv("TMPDIR"), "/tmp", "." };
+    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        char t[4096], b[2] = { 0 };
+        if (!dirs[i] || !*dirs[i]) continue;
+        snprintf(t, sizeof t, "%s/a64sf.XXXXXX", dirs[i]);
+        int in = mkstemp(t);
+        if (in < 0) continue;
+        int out = open(t, O_RDWR);
+        unlink(t);
+        if (out < 0 || write(in, "ab", 2) != 2) return 0;
+        lseek(in, 0, SEEK_SET);
+        lseek(out, 1, SEEK_SET);
+        if (sendfile(out, in, NULL, 1) != 1) return 1;
+        return pread(in, b, 2, 0) != 2 || b[1] != 'a';
+    }
+    return 0;   /* no file to ask with */
 }
 EOF
         ;;

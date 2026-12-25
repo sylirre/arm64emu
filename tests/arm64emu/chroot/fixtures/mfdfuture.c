@@ -17,7 +17,9 @@
  * over the tier's files (ARM64EMU_MEMFD_FORCE_FILE, a host with no memfd at
  * all): its seal registry still keeps every memfd it registers for the
  * broker's life, so the churn row runs out there -- c/memfd_seals(memfd-tier)
- * is its seal surface. */
+ * is its seal surface.
+ *
+ * NEEDS-HOST-SYSCALL: memfd */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

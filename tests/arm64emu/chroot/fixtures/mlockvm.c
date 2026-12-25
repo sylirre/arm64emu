@@ -10,7 +10,12 @@
  * row asks whether an earlier mapping is locked rather than print VmLck:
  * what the address space holds depends on the libc. Run as "fakeroot" (under --fake-id) it prints
  * the rows CAP_IPC_LOCK changes, from the kernel's can_do_mlock,
- * mlock_future_ok and user_shm_lock: no limit applies. */
+ * mlock_future_ok and user_shm_lock: no limit applies.
+ *
+ * The limit has to leave room for what the other rows lock, the whole address
+ * space among it (mlockall). Before 5.16 a kernel starts every process with a
+ * hard one of 64 KB, and a system that has not raised it since (Android 7 has
+ * not) refuses them natively as well. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -28,6 +33,7 @@
 #include <unistd.h>
 
 #define PG 4096L
+#define ROOM (2L << 20)   /* of RLIMIT_MEMLOCK: the program is 1.2 MB, static */
 #ifndef MLOCK_ONFAULT
 #define MLOCK_ONFAULT 1
 #endif
@@ -104,6 +110,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     struct rlimit orig; getrlimit(RLIMIT_MEMLOCK, &orig);
+    if (orig.rlim_cur < ROOM) {
+        orig.rlim_cur = ROOM;
+        if (setrlimit(RLIMIT_MEMLOCK, &orig) != 0) {
+            printf("SKIP: the host's RLIMIT_MEMLOCK is %ld KB\n", (long)(orig.rlim_max / 1024));
+            return 0;
+        }
+    }
     char *a = anon(16, PROT_READ | PROT_WRITE);
     ROW("mlock 4 pages", mlock(a, 4 * PG));
     ROW("mlock them again", mlock(a, 4 * PG));

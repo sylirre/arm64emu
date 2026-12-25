@@ -31,7 +31,7 @@
  * refuses it (ARM64EMU_OWNFD_FORCE_DENY), over a host memfd and over the
  * tier's file.
  *
- * NEEDS-HOST-SYSCALL: scm-trunc */
+ * NEEDS-HOST-SYSCALL: scm-trunc sendfile-self */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

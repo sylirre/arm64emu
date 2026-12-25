@@ -15,7 +15,8 @@
  *
  * Every row arms a timer that lands while the call is blocked, and a helper
  * that unblocks the call a little later: a restarted call returns the
- * helper's outcome ("done"), a reported one returns EINTR (errno 4).
+ * helper's outcome ("done"), a reported one returns EINTR (errno 4). A host
+ * kernel without F_OFD_SETLKW (before 3.15) has no row for it.
  * WANTS-SCRATCH: a directory for the fifo, socket and lock file */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -226,9 +227,12 @@ int main(void) {
         flock(lockfd, LOCK_UN);
         {
             struct flock fl; memset(&fl, 0, sizeof fl); fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET;
-            if (fcntl(lockfd2, F_OFD_SETLK, &fl) < 0) return 1;
-            run("ofd_setlkw", restart, h_unofd, c_ofd_setlkw);
-            fl.l_type = F_UNLCK; fcntl(lockfd, F_OFD_SETLK, &fl);
+            if (fcntl(lockfd2, F_OFD_SETLK, &fl) == 0) {
+                run("ofd_setlkw", restart, h_unofd, c_ofd_setlkw);
+                fl.l_type = F_UNLCK; fcntl(lockfd, F_OFD_SETLK, &fl);
+            } else if (errno != EINVAL) {
+                return 1;
+            }
         }
         {
             int ready[2]; if (pipe(ready) < 0) return 1;

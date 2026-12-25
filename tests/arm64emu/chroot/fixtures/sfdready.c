@@ -24,7 +24,9 @@
  *
  * Every line counts the rounds that went wrong. Self-checking: a native kernel
  * running this program built for the host answers 0 to each. qemu-user gives a
- * clone child SIGCHLD, so it is no oracle here. */
+ * clone child SIGCHLD, so it is no oracle here.
+ *
+ * NEEDS-HOST-SYSCALL: epoll-tfd */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>

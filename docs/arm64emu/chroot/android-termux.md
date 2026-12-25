@@ -727,10 +727,22 @@ the path and thread tests, for reasons of its kernel's and its libc's:
 `seccomp_wrap` answers `fchdir` and the empty-path `utimensat` as such a
 kernel does, so `test-arm64emu-chroot-seccomp` covers those two off the device.
 
-What such a kernel does not have, the guest does not get either: open file
-description locks (`F_OFD_SETLK`, 3.15) are `EINVAL`, and an epoll set does not
-say which descriptors it holds before 3.8, so a signalfd in one is reported
-readable for a clone child's death, which it is not (`sfdready`).
+What such a kernel does not have, the guest does not get either, and the tests
+of it are skipped there by name (`hostenv.sh`'s probes, in parentheses):
+
+* Open file description locks (`F_OFD_SETLK`, 3.15) are `EINVAL` (`ofd-lock`).
+  `sarestart` and `lockspid` leave out the rows of one. The lock that says a
+  session's tmpfs is in use is one too, so what `tmpfslife` finds there is the
+  old kernel's tier, in the row it has for it.
+* An epoll set does not say which descriptors it holds before 3.8, so a signalfd
+  in one is reported readable for a clone child's death, which it is not
+  (`epoll-tfd`; `sfdready`).
+* Every memfd is a file of the memfd tier's without `memfd_create`, 3.17's
+  (`memfd`; `mfdfuture`, whose churn row that tier's registry has no room for).
+* A `sendfile` within one page of one file says that it has copied and has not,
+  before 3.16 (`sendfile-self`; `mfdreopen`).
+* The hard `RLIMIT_MEMLOCK` is 64 KB, as every kernel's before 5.16 unless the
+  system raises it, and `mlockvm` steps aside for want of room.
 
 ### Scratch files: `$TMPDIR` first, `/tmp` after it
 

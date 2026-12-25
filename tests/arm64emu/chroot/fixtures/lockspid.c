@@ -15,7 +15,8 @@
  * with its pid), and -- with a file a host process holds locked named on the
  * command line, plus that process's pid -- the host's lock (l_pid 0, absent
  * from /proc/locks, its guest waiter absent with it) -- the /proc/locks rows
- * "n/a" on a host that denies the file (see locks_visible). Self-checking:
+ * "n/a" on a host that denies the file (see locks_visible), and no row of an
+ * OFD lock on a kernel that has none (before 3.15). Self-checking:
  * qemu-user forwards the raw answer, and the host block is what the kernel
  * prints for a caller in a child pid namespace. Run as
  *   arm64emu chroot / build/tests/arm64emu/chroot/fixtures/lockspid.bin [<host-locked file> <host pid>] */
@@ -100,8 +101,10 @@ static int poll_locks(int pid, int arrow, int want) {   /* up to 5 s */
 static const char *type(short t) {
     return t == F_WRLCK ? "WRLCK" : t == F_RDLCK ? "RDLCK" : t == F_UNLCK ? "UNLCK" : "?";
 }
+static int no_ofd;   /* the kernel has no F_OFD_* */
 static void query(const char *label, int fd, int cmd) {
     struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0, .l_pid = 0 };
+    if (cmd == F_OFD_GETLK && no_ofd) return;
     int r = fcntl(fd, cmd, &fl);
     printf("%s=%s pid=%s\n", label, r < 0 ? strerror(errno) : type(fl.l_type),
            r < 0 ? "?" : fl.l_pid == -1 ? "-1" : fl.l_pid == 0 ? "0" : "guest");
@@ -153,6 +156,9 @@ int main(int argc, char **argv) {
     unlink(ta); unlink(tb);
     if (a2 < 0) return 1;
 
+    { struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+      no_ofd = fcntl(a, F_OFD_GETLK, &fl) < 0 && errno == EINVAL; }
+
     /* A guest child's POSIX lock: seen, and its owner named, by both forms. */
     int rdy;
     pid_t k1 = holder(a, F_SETLK, &rdy);
@@ -169,15 +175,17 @@ int main(int argc, char **argv) {
            lk(poll_locks((int)k2, 0, 1) && poll_locks((int)k2, 1, 0)));
     release(k2, rdy2);
     /* A guest child's OFD lock: -1 for an owner, both forms. */
-    pid_t k3 = holder(b, F_OFD_SETLK, &rdy);
-    query("ofd_getlk", b, F_GETLK);
-    char lb[64];                                /* a second description of b */
-    snprintf(lb, sizeof lb, "/proc/self/fd/%d", b);
-    int b2 = open(lb, O_RDWR);
-    query("ofd_ofd_getlk", b2 >= 0 ? b2 : b, F_OFD_GETLK);
-    locks_read();
-    printf("ofd_in_locks=%s\n", lk(locks_count(-1, 0) > 0));
-    release(k3, rdy);
+    if (!no_ofd) {
+        pid_t k3 = holder(b, F_OFD_SETLK, &rdy);
+        query("ofd_getlk", b, F_GETLK);
+        char lb[64];                            /* a second description of b */
+        snprintf(lb, sizeof lb, "/proc/self/fd/%d", b);
+        int b2 = open(lb, O_RDWR);
+        query("ofd_ofd_getlk", b2 >= 0 ? b2 : b, F_OFD_GETLK);
+        locks_read();
+        printf("ofd_in_locks=%s\n", lk(locks_count(-1, 0) > 0));
+        release(k3, rdy);
+    }
 
     if (argc >= 3) {
         /* A file a HOST process holds locked. */
