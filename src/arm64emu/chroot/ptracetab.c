@@ -631,6 +631,37 @@ static void pt_si_signal(u8 *si, int sig, int code, s32 pid, u64 addr) {
 static int pt_task_zombie(s32 t);
 static int pt_task_dead(s32 t);
 
+/* The end of this process, once ptrace_report_exit_group has begun to publish
+ * it: 0x10000 | the wait status, every thread's from there on (do_group_exit).
+ * The threads the end is another's doing of run on until the process is gone,
+ * where a kernel's are killed at once; nothing they come to in between is the
+ * tracer's to hear of, and their links are no longer theirs -- the tracer may
+ * have collected the end already, and the slot be another task's. */
+static u32 pt_group_end;
+
+/* Move the calling thread's link to `st`: 1, or 0 where its end is published
+ * already, or about to be -- which is final. A stop, or the way out of one,
+ * used to be written over it, and the tracer, finding a dead thread that had
+ * published no end, reported it killed by SIGKILL (ptrace_reap_dead). */
+static int pt_state_set(PtLink *e, u32 st) {
+    if (st != PT_ST_EXITED && __atomic_load_n(&pt_group_end, __ATOMIC_ACQUIRE)) return 0;
+    u32 o = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
+    while (o != PT_ST_EXITED)
+        if (__atomic_compare_exchange_n(&e->state, &o, st, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 1;
+    return 0;
+}
+
+/* ...and such a thread goes no further: it waits here for the process to go,
+ * held for a sibling's fork as in any wait, or the fork would wait for it. */
+static __attribute__((noreturn)) void pt_group_end_wait(void) {
+    for (;;) {
+        fork_gate_pass(&g_machine);
+        usleep(10000);
+    }
+}
+
 static void pt_self_detach(void) {
     PtLink *e = g_self_link;
     int was = g_ptrace_active;
@@ -702,6 +733,7 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
              * tracer posts meanwhile served after the copy -- it touches
              * guest memory, under the locks the fork's prepare takes. */
             fork_gate_pass(c->m);
+            if (__atomic_load_n(&pt_group_end, __ATOMIC_ACQUIRE)) pt_group_end_wait();
             if (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) != seen) break;
             /* Listening (PTRACE_LISTEN): no stop to its tracer any more, and
              * one a trap_notify or an interrupt ends -- the tracee traps
@@ -711,7 +743,7 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
                 (__atomic_load_n(&e->interrupt_pending, __ATOMIC_ACQUIRE) ||
                  __atomic_load_n(&e->trap_notify, __ATOMIC_ACQUIRE))) {
                 __atomic_store_n(&e->listening, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&e->state, PT_ST_RUNNING, __ATOMIC_RELEASE);
+                if (!pt_state_set(e, PT_ST_RUNNING)) pt_group_end_wait();
                 return PT_RETRAP;
             }
             /* Tracer vanished while we were parked: auto-detach and run free, as
@@ -743,7 +775,7 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
              * of it there, as the exit or the exec a kernel reports. The kick
              * that called us out ends the wait above at once. */
             if (dethread_callout(c->m)) {
-                __atomic_store_n(&e->state, PT_ST_RUNNING, __ATOMIC_RELEASE);
+                if (!pt_state_set(e, PT_ST_RUNNING)) pt_group_end_wait();
                 return 0;
             }
             /* Our stop still unreaped after 500ms: the publish-time wake may
@@ -753,6 +785,9 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
             if (!__atomic_load_n(&e->reported, __ATOMIC_ACQUIRE))
                 pt_wake_tracer(tr);
         }
+        /* A request that comes after the end is a dead tracee's: ESRCH, which
+         * the tracer finds by itself (pt_cmd). */
+        if (__atomic_load_n(&pt_group_end, __ATOMIC_ACQUIRE)) pt_group_end_wait();
         seen = __atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE);
         int leave = 0;
         switch (e->cmd) {
@@ -846,13 +881,14 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
             inject = (int)e->addr;
             if (si) memcpy(si, e->siginfo, 128);   /* as a SETSIGINFO left it */
             e->result = 0;
-            __atomic_store_n(&e->state, PT_ST_RUNNING, __ATOMIC_RELEASE);
+            if (!pt_state_set(e, PT_ST_RUNNING)) pt_group_end_wait();
             leave = 1;
             break;
         case PT_CMD_DETACH:
             inject = (int)e->addr;
             if (si) memcpy(si, e->siginfo, 128);   /* before the link is freed */
             e->result = 0;
+            if (!pt_state_set(e, PT_ST_RUNNING)) pt_group_end_wait();
             /* Answer *before* releasing the link: pt_self_detach frees the
              * registry slot, which a tracer still waiting on the mailbox would
              * read as "the tracee vanished" and report as ESRCH. */
@@ -914,7 +950,7 @@ static int pt_stop(CPU *c, int stop_sig, int event, int syscall_stop, u8 *si) {
     if (own) g_ptrace_scno = -1;
     pt_ru_stamp(e);
     __atomic_store_n(&e->reported, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->state, PT_ST_STOPPED, __ATOMIC_RELEASE);
+    if (!pt_state_set(e, PT_ST_STOPPED)) pt_group_end_wait();
     /* Wake the tracer's wait4/waitid: the poll-mode futex, plus the SIGCHLD +
      * wake-kick pair (pt_wake_tracer) that knocks a tracer out of a blocking
      * host wait or a gdb-style SIGCHLD event loop. */
@@ -1305,6 +1341,8 @@ void ptrace_report_exit(CPU *c, int wstatus) {
     g_ptrace_skip_syscall_stop = 0;
     if (was) pt_traced_dec(&g_machine);
     if (!e) return;
+    /* The group's end is being published: ours is in it, with its status. */
+    if (__atomic_load_n(&pt_group_end, __ATOMIC_ACQUIRE)) return;
     /* Publish a synthetic exit for the tracer to collect (it frees the link)
      * whenever it cannot reap this death through the host wait: always for a
      * secondary thread (a thread death is never a host-waitable event), and
@@ -1320,7 +1358,7 @@ void ptrace_report_exit(CPU *c, int wstatus) {
          * ("a traced child's death"). */
         if ((s32)g_tls.tid == (s32)getpid())
             proctab_jc_art_mark((s32)getpid(), JCA_DEATH_HELD);
-        __atomic_store_n(&e->state, PT_ST_EXITED, __ATOMIC_RELEASE);
+        if (!pt_state_set(e, PT_ST_EXITED)) return;   /* the group's was first */
         __atomic_add_fetch(&g_tab->global_gen, 1, __ATOMIC_SEQ_CST);
         fx_wake(&g_tab->global_gen);
         /* SIGCHLD event loop + blocked-wait kick */
@@ -1333,7 +1371,11 @@ void ptrace_report_exit(CPU *c, int wstatus) {
 /* Whole-process death: exit_group(2) or a terminating signal. The sibling
  * threads die with the process without running their own exit paths (a parked
  * one dies inside its service loop), so the exiting thread publishes the
- * synthetic exit for every live tracee link of its thread group. The
+ * synthetic exit for every live tracee link of its thread group. They run on
+ * until the process is gone: pt_group_end, set before any link is looked at,
+ * keeps them from publishing anything of their own after it (pt_state_set),
+ * and a thread that claims its link too late for the scan from being anybody's
+ * tracee (ptrace_thread_child_claim). The
  * host-reap exception mirrors ptrace_report_exit: a main-thread link whose
  * tracer is the host parent is reaped through the host wait (the process
  * death IS host-visible), so that link is left for ptrace_note_reaped. */
@@ -1349,6 +1391,13 @@ void ptrace_report_exit_group(int wstatus) {
     /* Links exist only once someone traces; skip the scan in the common
      * untraced exit. */
     if (!__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE)) return;
+    /* The first end is the group's: a second one, of another thread's at the
+     * same time, leaves the status as it is. */
+    u32 none = 0;
+    if (!__atomic_compare_exchange_n(&pt_group_end, &none, 0x10000u | ((u32)wstatus & 0xffff),
+                                     false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        wstatus = (int)(none & 0xffff);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* with the late claim's */
     s32 me = (s32)getpid(), ppid = (s32)getppid();
     int published = 0;
     for (int i = 0; i < PTRACE_MAX; i++) {
@@ -1365,7 +1414,8 @@ void ptrace_report_exit_group(int wstatus) {
         /* Group-wide accounting, so the dying thread's own sample is equally
          * true of the siblings it is publishing on behalf of. */
         pt_ru_stamp(e);
-        __atomic_store_n(&e->state, PT_ST_EXITED, __ATOMIC_RELEASE);
+        if (!pt_state_set(e, PT_ST_EXITED)) continue;   /* its own exit was first */
+        fx_wake(&e->done_seq);   /* a request it will not answer: ESRCH (pt_cmd) */
         pt_notify_exit(tr, wstatus, t, t == me);   /* SIGCHLD loop + wait kick */
         published = 1;
     }
@@ -1526,6 +1576,8 @@ void ptrace_fork_child(CPU *c, void *slot) {
      * this one. */
     __atomic_store_n(&pt_wd_on, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&pt_wd_made, 0, __ATOMIC_SEQ_CST);
+    /* ...and so is an end another thread of it had begun to publish. */
+    __atomic_store_n(&pt_group_end, 0, __ATOMIC_SEQ_CST);
     g_self_link = NULL;
     g_ptrace_active = 0;
     g_ptrace_syscall_armed = 0;
@@ -1597,6 +1649,17 @@ void ptrace_thread_child_claim(s32 tracer, s32 tracer_tid, u32 options, u32 seiz
     if (tracer <= 0 || !g_tab) return;
     PtLink *e = pt_claim((s32)g_tls.tid, (s32)getpid());
     if (!e) return;                        /* registry full: degrade to untraced */
+    /* The process is ending meanwhile, and the scan that publishes its
+     * threads' ends may be past this slot (ptrace_report_exit_group): the
+     * thread is not made then, as a kernel's clone fails under a pending
+     * SIGKILL. Looked at while the link names no tracer yet, so that none
+     * hears of a thread whose end nobody would publish; a scan that comes
+     * later finds the link, with its tracer or, before that, to free. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&pt_group_end, __ATOMIC_SEQ_CST)) {
+        pt_free(e);
+        pt_group_end_wait();
+    }
     __atomic_store_n(&e->options, options, __ATOMIC_RELAXED);
     e->seize = seize;
     e->tracer_start = proctab_starttime(tracer);

@@ -2188,7 +2188,18 @@ thread-local `g_ptrace_*` int gates the hot paths):
   death out to every live link of the group (`ptrace_report_exit_group`), since the sibling
   threads die without running their own exit paths (a parked one dies inside
   its service loop; the tracer-side mailbox wait also bails to `-ESRCH` when a
-  link flips to exited under it). A tracee `SIGKILL`ed *while parked in a stop*
+  link flips to exited under it). That end is final. The siblings run on until
+  the process is gone, where a kernel's are killed at once, and one that came
+  to a stop in between, or was resumed from one, used to write its own state
+  over it: the tracer then found a dead thread with no end published and took
+  it for `SIGKILL`ed (below). So the exiting thread first marks the process as
+  ended, with the status (`pt_group_end`); from there on a sibling's link
+  changes only to exited (`pt_state_set`), a sibling that comes to a stop or
+  leaves one waits for the process to go (`pt_group_end_wait`), and a thread
+  just being made, whose link came too late for the scan, gives it back before
+  it names a tracer (`ptrace_thread_child_claim`) -- the tracer never hears of
+  it, as of a clone a kernel refuses under a pending `SIGKILL`
+  (`tests/arm64emu/chroot/ptrace/groupend.c`). A tracee `SIGKILL`ed *while parked in a stop*
   publishes nothing at all — nothing of it runs — so the mailbox wait also
   checks the host task itself after a slice with no answer, and reports
   `-ESRCH` for a task that is gone or a zombie; every request that needs a
