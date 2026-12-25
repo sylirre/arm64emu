@@ -3241,7 +3241,7 @@ static struct {
 } g_ct[CT_MAX];
 static pid_t g_ct_kids[CT_MAX];
 static int g_ct_nkids;
-static int g_ct_hold[2], g_ct_ready[2];
+static int g_ct_hold[2], g_ct_ready[2], g_ct_gone[2];
 
 static void *ct_quick(void *a) {
     (void)a;
@@ -3289,11 +3289,13 @@ static void ct_leg(const char *name, int seize, int sys, int how,
     memset(g_ct, 0, sizeof g_ct);
     g_ct_nkids = 0;
     int go[2];
-    if (pipe(go) != 0 || pipe(g_ct_hold) != 0 || pipe(g_ct_ready) != 0)
+    if (pipe(go) != 0 || pipe(g_ct_hold) != 0 || pipe(g_ct_ready) != 0 ||
+        pipe(g_ct_gone) != 0)
         return;
     pid_t pid = fork();
     if (pid == 0) {
         close(go[1]);
+        close(g_ct_gone[1]);
         char c;
         while (read(go[0], &c, 1) < 0 && errno == EINTR)
             ;
@@ -3301,6 +3303,12 @@ static void ct_leg(const char *name, int seize, int sys, int how,
         if (pthread_create(&a, 0, ct_quick, 0) != 0)
             _exit(3);
         pthread_join(a, 0);
+        /* Joined is not collected: a thread the tracer's wait comes to only
+         * after the group's exit is reported with the group's status, not
+         * its own (the kernel's wait_task_zombie). So the tracer has thread
+         * 1's exit before anything here can end the group. */
+        while (read(g_ct_gone[0], &c, 1) < 0 && errno == EINTR)
+            ;
         if (pthread_create(&b, 0, ct_hold, 0) != 0)
             _exit(4);
         /* Once thread 2 runs -- past its first stop, which a SIGKILL
@@ -3350,6 +3358,8 @@ static void ct_leg(const char *name, int seize, int sys, int how,
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
             ct_note(k, WIFEXITED(st) ? "exited %ld" : "killed by %ld",
                     WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st), 0);
+            if (t != pid && write(g_ct_gone[1], "g", 1) != 1)
+                ct_note(k, "gone: failed %ld", errno, 0);
             continue;
         }
         if (!WIFSTOPPED(st))
@@ -3435,6 +3445,8 @@ static void ct_leg(const char *name, int seize, int sys, int how,
     close(g_ct_hold[1]);
     close(g_ct_ready[0]);
     close(g_ct_ready[1]);
+    close(g_ct_gone[0]);
+    close(g_ct_gone[1]);
 }
 
 /* A SEIZE of a child blocked in a call leaves the call where it is: an
