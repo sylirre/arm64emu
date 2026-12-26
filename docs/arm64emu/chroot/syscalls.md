@@ -1961,14 +1961,16 @@ then make the consequences the caller depends on true:
   from the parent have no order between them, and either landing last is wrong
   for a different reason. The registry therefore hands out a slot *before* the
   fork (`proctab_reserve`): the parent clears it, seeds the child's namespace
-  into it — fresh for `CLONE_NEWUSER`, a copy of its own otherwise — and only
-  then forks. Both sides inherit the slot index as an ordinary local, so the
-  child can reach its own entry the instant it starts, without waiting for the
-  parent to publish it and without racing the parent for a free slot (which
-  would leave two entries for one pid). After the fork the child is the only
-  writer of its own record. A reserved slot carries a pid sentinel no scan
-  matches, so the entry stays invisible until it is built; the same trick covers
-  the searched-out claims that `execve` and the initial exec use.
+  into it — fresh for `CLONE_NEWUSER`, a copy of its own otherwise — with
+  everything else of the entry, and only then forks. Both sides inherit the
+  slot index as an ordinary local, so the child can reach its own entry the
+  instant it starts, without waiting for the parent and without racing it for a
+  free slot (which would leave two entries for one pid). After the fork the
+  child is the only writer of its entry, and the parent's part is to publish it
+  under the child's pid, unless the child has already: a compare-and-swap from
+  the reservation's number, which is no pid a scan matches, so the entry stays
+  invisible until then. The searched-out claims of `execve` and the initial
+  exec are kept invisible the same way.
 - `CLONE_NEWPID` and the rest change nothing beyond the return value: the
   guest's pids stay the host's.
 
@@ -2201,7 +2203,7 @@ then make the consequences the caller depends on true:
   cannot read another's guest state. A shared-memory PID registry (`proctab.c`,
   a `MAP_SHARED` region set up in `main()` before the first `fork`) carries it:
   each process publishes its NUL-joined argv, guest exe path, cwd, NUL-joined
-  environ and raw auxv block keyed by PID at `load_elf` and in the `fork` child
+  environ and raw auxv block keyed by PID at `load_elf`
   (and refreshes cwd on `chdir`/`fchdir`), with the `/proc/<pid>/stat` starttime
   as a stale-slot guard against host PID reuse — re-read not only before a
   payload snapshot is trusted but by the **membership** answers themselves
@@ -2212,10 +2214,16 @@ then make the consequences the caller depends on true:
   recycled the number onto an unrelated same-uid process the guest could read
   its `/proc` and signal it. It is read through the entry's seqlock, since a
   64-bit field is two stores on a 32-bit host and a torn one would call a
-  running guest process stale. A fork child's slot is reserved
-  by its parent *before* the fork, so both know it without searching (see
-  `CLONE_NEWUSER` above), and a slot stays invisible — a pid sentinel no scan
-  matches — until its entry is built. Free slots are taken first-fit and
+  running guest process stale. A fork child's entry is a copy of its parent's
+  that the parent writes *before* the fork, its siblings held, into a slot it
+  reserves, so that `/proc` shows the child whole from its first moment and what
+  the child changes from then on stands (`proctab.c`, *"a slot from the fork to
+  the child"*; `CLONE_NEWUSER` above). It used to be written after the fork, the
+  child running meanwhile: a `chdir` the child made first was overwritten with
+  the directory it had begun in, and `/proc/<pid>/cwd` kept that for as long as
+  the child stayed where it was; and one a sibling thread of the parent made in
+  between left the entry naming a directory the child had never been in
+  (`tests/arm64emu/chroot/fixtures/forkcwd.c`). Free slots are taken first-fit and
   the table keeps a high-water mark of the ones ever used, counted before a
   pid is published in one, and every search for a pid stops there: an entry
   is some 19 KB, so each slot's pid is on a page of its own, and a search
@@ -2697,9 +2705,9 @@ called `personality()` or was created by one that had, publishes its value in
 the IPC broker (`REQ_PERS`, unbounded, validated against the start times of
 the process and the thread), and the slot counts how many do, so a reader of a
 process that has none asks nobody. A process's slot is known to all its threads
-from its first instruction (`proctab.c`, `g_own_slot`), while the parent has
-yet to publish it under the process's pid: a thread that looked for the pid
-found nothing there and was never counted
+from its first instruction (`proctab.c`, `g_own_slot`), whether or not its
+parent is back from the fork: a thread that looked for the pid used to find
+nothing there, and was never counted
 (`tests/arm64emu/chroot/fixtures/lateentry.c`). Reading the file takes
 `PTRACE_MODE_ATTACH` rights over the task, which yama's `ptrace_scope`
 restricts to a descendant: the host's own copy of the file is read first, and

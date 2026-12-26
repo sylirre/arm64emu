@@ -748,7 +748,7 @@ int load_elf(struct Machine *m, int fd, int interp_fd, const char *canon,
      * reads from now on is nothing (sys_procfs.c), the registration below
      * telling the others so. */
     proctab_image_new();
-    proctab_register((s32)getpid(), m->cmdline, m->cmdline_len,
+    proctab_register(m->cmdline, m->cmdline_len,
                      m->exec_path, cwd, m->environ, m->environ_len,
                      m->auxv, m->auxv_len);
     /* ...and the address-space figures, which the mappings above published

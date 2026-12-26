@@ -50,6 +50,7 @@
 #define DT_COMMIT  1
 
 static int fork_publish_delay_ms(void);
+static int fork_child_delay_ms(void);
 
 /* futex(2) opcodes used directly here (the guest's own futex calls go through
  * sys_misc.c). Machine is per-process memory, so the private forms apply. */
@@ -87,7 +88,7 @@ static __attribute__((noreturn)) void process_exit(CPU *c) {
                                  * killed under PTRACE_O_EXITKILL */
     shm_detach_all(m);          /* drop this process's shm attaches (nattch--) */
     sembroker_exit(m);          /* apply this process's SEM_UNDO adjustments */
-    proctab_unregister((s32)getpid());
+    proctab_unregister();
     ptrace_wake_waiters();      /* wake a parent polling in wait4 */
     diag_prof_flush(m);         /* ARM64EMU_PROF: the program's profile */
     jit_stats_flush();
@@ -2545,6 +2546,35 @@ static void clone_pidfd_install(CPU *c, s32 child, int slot, u64 ptid, int share
     }
 }
 
+/* A fork child's registry entry, written into its reserved slot before the
+ * fork makes it (proctab.c, "a slot from the fork to the child"): the image,
+ * the directory, the namespace, the filters, the address space and the
+ * personality it is about to inherit, which are ours. A kernel answers for
+ * all of them from the moment the child has a pid -- its parent, or ps, may
+ * ask before it has run an instruction -- and what the child changes then is
+ * its own to write.
+ *
+ * With the siblings held (fork_quiesce), so that what is written is what the
+ * host's fork copies: read before that, or after the fork, one of them could
+ * change directory in between, and the child's entry went on naming a
+ * directory it had never been in. `cwd` (PATH_MAX) takes the one written, for
+ * the child to look at. */
+static void fork_seed(struct Machine *m, int rsv, u64 flags, char *cwd) {
+    cwd_get(m, cwd);
+    proctab_seed(rsv, m->cmdline, m->cmdline_len, m->exec_path, cwd,
+                 m->environ, m->environ_len, m->auxv, m->auxv_len);
+    if (flags & G_CLONE_NEWUSER) proctab_userns_seed(rsv, 1);
+    else if (m->fake_userns)     proctab_userns_seed(rsv, 0);
+    if (__atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED)) {
+        u32 nf = 0;
+        u8 md = (u8)seccomp_status(m, &nf);
+        proctab_seccomp_seed(rsv, md, nf);
+    }
+    ProcMem pm;
+    if (proctab_mem_get((s32)getpid(), &pm)) proctab_mem_seed(rsv, &pm);
+    proctab_pers_seed(rsv, g_tls.personality);
+}
+
 SYSDEF(clone) {
     u64 flags = a0, child_stack = a1, ptid = a2, ctid = a4, tls = a3;
     struct Machine *m = c->m;
@@ -2666,48 +2696,12 @@ SYSDEF(clone) {
         pt_seize = ptrace_self_seize();
     }
 
-    /* The child's registry slot, taken before it exists so that both sides know
-     * it: the parent fills it in below, and the child -- which runs from here
-     * on concurrently with the parent -- can reach its own entry straight away
-     * rather than wait for that, or race the parent for a free slot and end up
-     * with two. It matters for a child that unshares a user namespace at once:
-     * that has to be recorded where its parent will look to write its maps. */
+    /* The child's registry slot, taken before it exists: all of its entry is
+     * written before the fork (fork_seed, below), and both sides know where
+     * it is after it (proctab.c, "a slot from the fork to the child"). */
     int rsv = proctab_reserve();
-    /* Its user namespace goes in now, while the slot is reserved and the child
-     * does not exist: after the fork the child is the only writer of its own
-     * record, and we have no ordering with it -- seeding late would hand a
-     * child that had just unshared the namespace it left. */
-    if (flags & G_CLONE_NEWUSER) proctab_userns_seed(rsv, 1);
-    else if (m->fake_userns)     proctab_userns_seed(rsv, 0);
-    /* The cwd the child inherits is this process's at the fork, and its
-     * published copy is read here, before the fork, under the lock every
-     * chdir takes: read afterwards, a sibling's chdir could be half-written
-     * into it. (A chdir between here and the fork leaves the child's copy one
-     * step behind, which its first relative path refreshes -- the kernel's
-     * cwd the child inherits is always the right one.) */
-    char cwd_at_fork[PATH_MAX];
-    cwd_get(m, cwd_at_fork);
-    /* Seccomp is inherited across fork and the timing argument is the same:
-     * the child republishes it below, but the parent can return from fork(2)
-     * and read /proc/<child>/status before the child has run a single
-     * instruction, and a real kernel answers that read with the inherited
-     * state, never a blank. */
-    if (__atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED)) {
-        u32 nf = 0;
-        u8 md = (u8)seccomp_status(m, &nf);
-        proctab_seccomp_seed(rsv, md, nf);
-    }
-    /* The address space is inherited whole, so the child's figures are this
-     * process's -- and the same timing argument again: ps can reach the child
-     * before it has run an instruction, and must not be told it holds no
-     * memory. The child republishes on its first mapping change. */
-    {
-        ProcMem pm;
-        if (proctab_mem_get((s32)getpid(), &pm)) proctab_mem_seed(rsv, &pm);
-    }
-    /* ...and so is the forking thread's personality, which becomes the
-     * child's main thread's and its base. */
-    proctab_pers_seed(rsv, g_tls.personality);
+    s32 self = g_tls.tid;               /* the thread that reserved it */
+    int child_delay = fork_child_delay_ms();
 
     /* vfork's exchange page, before there are two of us to share it. */
     struct VforkBox *box = NULL;
@@ -2759,8 +2753,10 @@ SYSDEF(clone) {
      * (an execve dismantling the group, a fatal signal) goes the way of a
      * failed one, with an EINTR the dispatcher restarts. */
     pid_t pid = -1;
+    char cwd_at_fork[PATH_MAX];
     int e = -fork_quiesce(m);
     if (e == 0) {
+        fork_seed(m, rsv, flags, cwd_at_fork);
         emu_fork_check("the guest fork/clone syscall");
         u64 held = sig_hold_all();    /* until sig_fork_child, in the child */
         if (ck) __atomic_add_fetch(&ck->nmade, 1, __ATOMIC_ACQ_REL);
@@ -2786,12 +2782,14 @@ SYSDEF(clone) {
     if (pid == 0) {
         clonekids_child_start(m, ck_slot);   /* before anything can end us */
         if (pidfd_slot >= 0) fdheld_close(pidfd_slot);   /* the parent's */
-        proctab_slot_adopt(rsv);          /* the slot our parent reserved */
-        /* seccomp survives fork, but the reservation was zeroed before it, so
-         * republish the inherited chain into our own record. Skipped for the
-         * unfiltered fork, which is nearly every fork. */
+        if (child_delay) usleep((useconds_t)child_delay * 1000);
+        proctab_slot_adopt(rsv, self);    /* the slot our parent reserved */
+        /* A fork that went ahead without a sibling (fork_quiesce's notice)
+         * may have copied a chdir, or a filter's install, that the sibling
+         * was in the middle of when the slot was seeded. */
+        if (strcmp(m->cwd, cwd_at_fork)) proctab_set_cwd(m->cwd);
         if (__atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED)) seccomp_publish(m);
-        g_fork_parent_tid = (s32)g_tls.tid;   /* the parent's forking thread */
+        g_fork_parent_tid = self;         /* the parent's forking thread */
         g_tls.tid = getpid();             /* new process: tid == pid */
         fork_gate_child(m);               /* the parent's hold is not ours */
         /* Only our own thread came across, so anything else the host lists in
@@ -2893,9 +2891,8 @@ SYSDEF(clone) {
         } else if (m->fake_userns) {
             /* Otherwise we keep the parent's namespace -- and its maps, which
              * may live only in the shared registry (whoever wrote them for the
-             * parent had nowhere else to put them). Take a copy now, so this
-             * does not depend on our own slot, which our parent publishes
-             * concurrently with us running. */
+             * parent had nowhere else to put them). Take a copy now, for a
+             * child the registry had no slot for. */
             procfs_idmap_inherit(m, (s32)getppid());
         }
         m->nl_ack_pending = 0;
@@ -2923,20 +2920,10 @@ SYSDEF(clone) {
         sig_chld_watch();
         sig_host_update(m, SIGCHLD);
     }
-    /* A plain fork does not re-run load_elf, so the child needs publishing (with
-     * the inherited cmdline/exe/cwd/environ/auxv and its own fresh starttime) or
-     * it stays invisible in the hidden /proc view until it execve's. The PARENT
-     * does it, not the child: the kernel guarantees /proc/<child> exists the
-     * moment clone(2) returns, and a caller that immediately looks the child up
-     * -- bubblewrap opens /proc/<pid>/ns right after cloning -- beat the child
-     * to its own registration and got ENOENT. Everything registered here is
-     * fork-inherited state, identical to what the child would have written, and
-     * the single writer keeps the slot's seqlock uncontended. The child may
-     * be asked about before: proctab.c, kid_has. */
+    /* The kernel guarantees /proc/<child> exists the moment clone(2) returns:
+     * its entry, written before the fork, is published by now or here. */
     if (fork_publish_delay_ms()) usleep((useconds_t)fork_publish_delay_ms() * 1000);
-    proctab_register_at(rsv, (s32)pid, m->cmdline, m->cmdline_len,
-                        m->exec_path, cwd_at_fork, m->environ, m->environ_len,
-                        m->auxv, m->auxv_len);
+    proctab_publish(rsv, (s32)pid);
     if (pidfd_slot >= 0)
         clone_pidfd_install(c, (s32)pid, pidfd_slot, ptid, (flags & G_CLONE_VM) != 0);
     if (flags & G_CLONE_PARENT_SETTID) {
@@ -3452,7 +3439,7 @@ void proc_foreign_sample(void) {
     }
     fdwin_leave();
     /* Into the registry for everyone else. A no-op from chroot_main(), where this
-     * process has no entry yet -- proctab_register_at publishes it there. */
+     * process has no entry yet -- proctab_register publishes it there. */
     proctab_foreign_publish(g_foreign, g_nforeign);
 }
 
@@ -3890,11 +3877,17 @@ static int fork_delay_ms(void) {
     return delay_env_ms(&ms, "ARM64EMU_FORK_DELAY");
 }
 
-/* ARM64EMU_FORK_PUBLISH_DELAY: how long after a fork the parent leaves its
- * child without a registry entry, as a busy host does now and then. */
+/* ARM64EMU_FORK_PUBLISH_DELAY: how long after a fork the parent is held
+ * before it comes to publish its child's registry entry, as a busy host does
+ * now and then; ARM64EMU_FORK_CHILD_DELAY: how long the child is held before
+ * it takes that entry over. */
 static int fork_publish_delay_ms(void) {
     static int ms = -1;
     return delay_env_ms(&ms, "ARM64EMU_FORK_PUBLISH_DELAY");
+}
+static int fork_child_delay_ms(void) {
+    static int ms = -1;
+    return delay_env_ms(&ms, "ARM64EMU_FORK_CHILD_DELAY");
 }
 
 static void fork_gate_open(struct Machine *m) {

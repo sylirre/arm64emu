@@ -145,7 +145,8 @@ void cng_procreg_fork(int child);
  * invisible for good, refused by PTRACE_ATTACH and hidden from kill. Waits a
  * bounded time for the parent, then copies `forker`'s entry (the pid the clone
  * was issued from, sampled before it) itself, and republishes the ids and
- * groups it inherited over the copy's. */
+ * groups it inherited over the copy's. The directory it inherited is the
+ * caller's to republish the same way (cng_procreg_set_cwd). */
 void cng_procreg_fork_child(int forker);
 
 /* Update just our own cwd (chdir/fchdir), so another process reading

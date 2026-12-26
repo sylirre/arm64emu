@@ -1561,6 +1561,18 @@ __attribute__((noinline)) static size_t cwd_now(char *out, size_t sz,
     return cng_strlcpy(out, host, sz);
 }
 
+/* A fork child's own word on the directory it is in, for /proc/<pid>/cwd: its
+ * registry entry is a copy of the forker's as that one stood after the fork,
+ * and another thread of the forker may have changed directory in between. The
+ * host's kernel is asked, not the view alone, since a chdir moves the one and
+ * then the other, and the fork may have been made between the two. */
+__attribute__((noinline)) static void fork_child_cwd(void) {
+    char cwd[CNG_PATH_MAX];
+    int gone;
+    cwd_now(cwd, sizeof cwd, &gone);
+    cng_procreg_set_cwd(cwd);
+}
+
 static int under_zone(const char *canon, const char *z, size_t zl) {
     return strncmp(canon, z, zl) == 0 && (canon[zl] == '/' || canon[zl] == '\0');
 }
@@ -5338,6 +5350,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
         cng_thread_fork_child(); /* first: whose host context this is */
         cng_sig_in_handler(1);
         cng_procreg_fork_child(forker); /* registered before any guest code */
+        fork_child_cwd();
         cng_procreg_set_held(cng_held_published()); /* its own copy's */
         cng_nnp_fork_child(nnp); /* one task, holding what we held */
         cng_rseq_fork_child(rseq_keep);

@@ -37,12 +37,15 @@
  *
  * Concurrency: a slot is claimed with an atomic CAS on `pid`;
  * the mutable bytes are guarded by a per-entry seqlock so a reader in another
- * process never tears a half-written cmdline. `start` (the /proc/<pid>/stat
- * starttime) lets a reader reject a stale slot left by a process the host
- * SIGKILL'd (no unregister ran) whose PID was later reused. With the persistent
- * shared backing such stale slots accumulate, so a full-table register reclaims
- * slots whose process is gone before giving up — resetting the seqlock as it
- * does, since the dead owner may have been killed mid-write and left it odd. */
+ * process never tears a half-written cmdline, and are written by the entry's
+ * own process alone -- a fork child's by its parent only while the child does
+ * not exist yet ("a slot from the fork to the child"). `start` (the
+ * /proc/<pid>/stat starttime) lets a reader reject a stale slot left by a
+ * process the host SIGKILL'd (no unregister ran) whose PID was later reused.
+ * With the persistent shared backing such stale slots accumulate, so a claim
+ * that finds the table full takes back one whose process is gone (slot_claim)
+ * -- and its seqlock with it, which a process killed in the middle of a write
+ * leaves odd (ent_write_first). */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -72,7 +75,9 @@
 struct ProcEnt {
     u32 seq;                     /* seqlock: odd = write in progress */
     s32 pid;                     /* 0 = free, claimed via __atomic CAS */
-    u64 start;                   /* /proc/<pid>/stat starttime (stale guard) */
+    u64 start;                   /* /proc/<pid>/stat starttime (stale guard);
+                                  * 0 while a fork child has yet to run and
+                                  * write it (slot_current) */
     u32 image;                   /* the owner's image generation (proctab_image_new):
                                   * with `start`, the address space a descriptor
                                   * of its /proc/<pid>/mem was opened on, which an
@@ -177,11 +182,6 @@ struct ProcEnt {
      * its parent (the child's are its parent's at the fork), then the
      * owner's to write: one word, stored and loaded atomically. */
     u32 ruid;
-    /* A reservation's child, once it runs: its pid, stored by the child
-     * before its first guest instruction, while the parent may not have
-     * published the slot under it yet -- a signal the child sends at once
-     * is still known for a guest's. Cleared with the reservation. */
-    s32 kid;
     /* The blocked set of the owner's main thread, for another task's read of
      * its /proc status ("blocked sets", below); SIGBLK_UNKNOWN until someone
      * who knows it says. Seeded into a fork child's reservation (the forking
@@ -269,6 +269,37 @@ static void jc_clear(struct ProcEnt *e) {
     __atomic_store_n(&e->jc_hcons, 0, __ATOMIC_RELAXED);
 }
 
+/* An entry's seqlocked bytes, taken for a write and let go. Its writers are
+ * threads of one process -- a chdir under the task lock, a mapping change
+ * under as_lock -- so they take turns, by a CAS from even to odd: two that
+ * only counted themselves in and out made an even count of two writers at
+ * work, which a reader takes for a payload at rest. Whoever has it holds it
+ * for a copy, asking for no lock meanwhile; nobody but a process's own
+ * threads ever waits, and a fork leaves it with nobody (fork_quiesce). */
+static void ent_write_begin(struct ProcEnt *e) {
+    for (unsigned t = 1;; t++) {
+        u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+        if (!(s & 1) && __atomic_compare_exchange_n(&e->seq, &s, s + 1, false,
+                                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
+        if (t % 64 == 0) sched_yield();
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);   /* odd before what is written */
+}
+static void ent_write_end(struct ProcEnt *e) {
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELEASE);   /* even: write done */
+}
+/* The first write into a slot just claimed, whose last owner may have been
+ * killed inside one of its own and left the count odd: on from there, never
+ * back to a count the slot has had -- a reader that began on the last owner's
+ * bytes must find it changed. */
+static void ent_write_first(struct ProcEnt *e) {
+    u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, (s | 1) + 2, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
 static void carry_clear(struct ProcEnt *e) {
     for (int i = 0; i < PROCTAB_CARRY; i++) {
         __atomic_store_n(&e->carry[i].idle_word, 0, __ATOMIC_RELAXED);
@@ -288,12 +319,38 @@ static void foreign_write(struct ProcEnt *e, const s32 *tids, int n) {
     __atomic_store_n(&e->nforeign, (u8)n, __ATOMIC_RELEASE);
 }
 
-/* A slot claimed for a process that does not exist yet (proctab_reserve): not a
- * pid and not 0, so no scan matches it and the free-slot CAS will not take it.
- * A registrar SIGKILL'd between reserving and registering -- a window that
- * spans one fork(2) -- leaves the slot reserved for good, which costs one entry
- * of a persistent --shared-proc table and nothing at all otherwise. */
-#define PT_RESERVED ((s32)0x80000000)
+/* ---- a slot from the fork to the child ----------------------------------
+ *
+ * A kernel's fork makes the whole of the child before anyone can ask about
+ * it: its /proc shows the parent's command line, exe and cwd from the moment
+ * it has a pid, and what the child changes then is there from then on. The
+ * child's entry here is made the same way. The parent reserves a slot for it
+ * (proctab_reserve) and writes all of it before the fork (the proctab_*_seed
+ * functions), while there is no child and nobody can be looking; what the
+ * fork decides is the pid alone, and whichever of the two gets there first
+ * publishes the slot under it: the parent before its fork returns to the
+ * guest (proctab_publish), the child before its first guest instruction
+ * (proctab_slot_adopt). From the fork on the entry is the child's to write,
+ * and the parent touches none of it.
+ *
+ * It used to be written by the parent after the fork, once it had the pid,
+ * and the child ran meanwhile. What the child said about itself first -- the
+ * directory it changed to, that it had exited -- found no entry under its
+ * pid to be written to, and was written over by the fork's own copy when the
+ * parent got there: /proc/<pid>/cwd went on naming the directory it had left,
+ * for as long as it stayed in the new one.
+ *
+ * A reserved slot's number is no pid and not 0, so that no scan matches it
+ * and the free-slot CAS will not take it, and it names the thread that made
+ * the reservation, which makes no other until this one is published or given
+ * back. Both publish by a CAS from that very number. One that comes to it
+ * late -- the parent, held up while the child ran, exited and was reaped, and
+ * the slot was reserved for another fork since -- finds another number there
+ * and has nothing to do. And a reservation whose thread was killed over it is
+ * known for one: a full table takes it back (slot_dead). */
+#define PT_RESERVED(tid) ((s32)(0x80000000u | (u32)(tid)))
+#define PT_IS_RESERVED(p) ((p) < -0x3fffffff)
+#define PT_RESERVED_BY(p) ((s32)((u32)(p) & 0x3fffffffu))
 
 static struct ProcEnt *g_tab;    /* MAP_SHARED, or NULL if unavailable */
 static int g_tab_n;              /* PROCTAB_MAX, or 0 */
@@ -436,7 +493,7 @@ _Static_assert((sizeof(struct SunName) * SUN_NAMES) % 8 == 0 && sizeof(struct Mf
 
 /* The table's layout, as a version both of its shared backings are named by
  * (proctab_open_shared, broker_addr): the history is at the first. */
-#define PROCTAB_LAYOUT "23"
+#define PROCTAB_LAYOUT "24"
 
 static void tab_adopt(void *p) {
     g_tab = p;
@@ -448,15 +505,14 @@ static void tab_adopt(void *p) {
 }
 
 /* How many slots a search for a pid has to look at: all ever used. A slot
- * is counted (slot_used) before a pid is published in it -- by
- * proctab_reserve before it returns the slot, by proctab_register_at before
- * it builds the entry -- so a pid a reader can know of is always below the
- * mark it reads. Stopping there is what keeps the table cheap: each slot's
- * pid is on a page of its own (an entry is some 19 KB), and a read of a
- * page of the shared table brings the page in, so a walk of all
- * PROCTAB_MAX of them -- every search that did not find its pid made one --
- * was 16 MB of memory brought in, in each process, the first time, and a
- * TLB miss a slot every time after (tests/arm64emu/chroot/fixtures/pidmiss.c). */
+ * is counted (slot_used) before it is claimed (slot_take), so a pid a reader
+ * can know of is always below the mark it reads. Stopping there is what keeps
+ * the table cheap: each slot's pid is on a page of its own (an entry is some
+ * 19 KB), and a read of a page of the shared table brings the page in, so a
+ * walk of all PROCTAB_MAX of them -- every search that did not find its pid
+ * made one -- was 16 MB of memory brought in, in each process, the first
+ * time, and a TLB miss a slot every time after
+ * (tests/arm64emu/chroot/fixtures/pidmiss.c). */
 static int slots_used(void) {
     if (!g_grave) return g_tab_n;
     u32 h = __atomic_load_n(&g_grave->hw, __ATOMIC_ACQUIRE);
@@ -590,7 +646,8 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * bindings' directories; v20 the names they were bound as, past the
      * blocked sets; v21 its image generation; v22 its comm, parent and CPU
      * time, for a zombie the host hides; v23 the future-write seals of
-     * memfds on a host that has none, past the names.) */
+     * memfds on a host that has none, past the names; v24 a reservation's
+     * number, in the place of its child's.) */
     snprintf(path, sizeof path, "%s/arm64emu-proctab.v" PROCTAB_LAYOUT ".%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
@@ -774,18 +831,18 @@ static int broker_recv(int sock, void *data, size_t len, int *fd_out) {
  * SIGKILL, so an all-dead scan means the session is truly over. A slot claimed
  * as -pid is mid-registration and counts for its process just the same: a
  * session must not be declared over on the strength of a window a few
- * instructions wide. PT_RESERVED names no process and says nothing either way
- * -- whoever reserved it has a live entry of its own. Only the slots ever
- * used can name anyone, a -pid included (slots_used, and the claim in
- * proctab_register_at), and they are all the broker reads: a walk of the
- * rest would bring 16 MB of the table into its memfd for nothing. */
+ * instructions wide. A reserved slot names no process and says nothing either
+ * way -- whoever reserved it has a live entry of its own. Only the slots ever
+ * used can name anyone, a -pid included (slots_used, slot_take), and they are
+ * all the broker reads: a walk of the rest would bring 16 MB of the table into
+ * its memfd for nothing. */
 static int broker_table_live(struct ProcEnt *tab) {
     u32 n = __atomic_load_n(&((struct ProcGrave *)(void *)(tab + PROCTAB_MAX))->hw,
                             __ATOMIC_ACQUIRE);
     if (n > PROCTAB_MAX) n = PROCTAB_MAX;
     for (u32 i = 0; i < n; i++) {
         s32 pid = __atomic_load_n(&tab[i].pid, __ATOMIC_ACQUIRE);
-        if (pid == PT_RESERVED) continue;
+        if (PT_IS_RESERVED(pid)) continue;
         if (pid < 0) pid = -pid;
         if (pid > 0 && proc_starttime(pid) != 0) return 1;
     }
@@ -2955,15 +3012,12 @@ void proctab_init(const char *rootfs_key) {
 }
 
 /* This process's slot, when we know it: set when we register ourselves, or
- * adopted from the reservation our parent made for us (proctab_slot_adopt).
+ * taken over from the reservation our parent made for us (proctab_slot_adopt).
  * -1 = unknown, fall back to searching. The process's, not a thread's:
- * registration is per process, and a fork child's threads are as early as its
- * main one. While the slot was known to the thread that adopted it alone, a
- * second thread of a new process looked for its entry by pid, found none until
- * the parent had published it, and what it had to say was lost -- the count of
- * its personality (proctab_pers_npub_adj), a filter it had installed for every
- * thread (proctab_seccomp_set). Cleared at a fork (proctab_fork_child): what
- * the child inherits names its parent's. */
+ * registration is per process, and so is what its threads have to say in it --
+ * the count of its personalities (proctab_pers_npub_adj), a filter installed
+ * for every thread (proctab_seccomp_set). Cleared at a fork
+ * (proctab_fork_child): what the child inherits names its parent's. */
 static int g_own_slot = -1;
 
 static int own_slot(void) { return __atomic_load_n(&g_own_slot, __ATOMIC_ACQUIRE); }
@@ -2981,15 +3035,6 @@ static void own_slot_set(int slot) {
     g_mem_ent = NULL;
 }
 
-/* A free slot, claimed for a process that does not exist yet. The pid field
- * takes a sentinel that no scan will match, and the entry is cleared here --
- * before the fork, where nothing else can be looking at it. The point is that
- * the CHILD then knows its slot the instant it starts: its entry is published
- * by its parent, which runs concurrently with it, and a child that needs the
- * entry first (unshare(CLONE_NEWUSER), whose namespace has to be recorded
- * somewhere its parent can write to) would otherwise have to guess how long to
- * wait, or race the parent for a free slot and end up with two. Returns a slot
- * index, or -1 when the table is full (callers fall back to searching). */
 /* The calling thread's comm, as two words for a slot (PR_GET_NAME: 16
  * bytes, NUL-terminated). */
 static void comm_words(u64 w[2]) {
@@ -3005,91 +3050,163 @@ static void comm_store(struct ProcEnt *e, const u64 w[2]) {
     __atomic_store_n(&e->comm[1], w[1], __ATOMIC_RELEASE);
 }
 
+static int slot_current(struct ProcEnt *e, s32 pid);
+
+/* Does nobody own slot `i` any more, whose pid field read `cur`? A process
+ * that is gone from the host, or whose number is another's by now, and a
+ * reservation or a claim (-pid) whose maker was killed over it. A zombie is
+ * there until it is reaped, one the host hides as well (slot_current). */
+static int slot_dead(int i, s32 cur) {
+    if (cur > 0) return !slot_current(&g_tab[i], cur);
+    s32 by = PT_IS_RESERVED(cur) ? PT_RESERVED_BY(cur) : -cur;
+    return kill((pid_t)by, 0) < 0 && errno == ESRCH;
+}
+
+/* Take slot `i`, found to read `cur`, by storing `want` there: 1, and nobody
+ * else's from here on. Counted as used first, so that no claim is ever above
+ * the mark (slots_used): counting one that somebody else then takes costs
+ * nothing, since they count it too. */
+static int slot_take(int i, s32 cur, s32 want) {
+    u32 was = __atomic_load_n(&g_tab[i].ruid, __ATOMIC_ACQUIRE);
+    slot_used(i);
+    if (!__atomic_compare_exchange_n(&g_tab[i].pid, &cur, want, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return 0;
+    if (cur > 0) grave_push(cur, was);   /* reaped unseen: remembered */
+    return 1;
+}
+
+/* A slot for one more process, its pid field given `want`; -1 when every one
+ * is somebody's.
+ *
+ * The first slot that is free -- or that an exited process left whose zombie
+ * is gone, reaped by someone who does not free it: the kernel at a SIG_IGN'd
+ * SIGCHLD, a host parent. Left for a full table to reclaim, those piled up
+ * below the free slots of every parent that ignores SIGCHLD, one per child,
+ * lengthening every scan of the table; and each still names a pid the host is
+ * free to hand out again. An exited slot costs a look at the host's /proc;
+ * there are only ever as many as there are zombies, and the gone ones are
+ * taken here. A full table is looked through once more for what processes
+ * that said nothing at their end have left in it (slot_dead): common with
+ * the persistent shared backing. */
+static int slot_claim(s32 want) {
+    for (int full = 0; full < 2; full++)
+        for (int i = 0; i < g_tab_n; i++) {
+            s32 cur = __atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE);
+            if (cur != 0 &&
+                ((!full && (cur < 0 ||
+                            !__atomic_load_n(&g_tab[i].exited, __ATOMIC_ACQUIRE))) ||
+                 !slot_dead(i, cur)))
+                continue;
+            if (slot_take(i, cur, want)) return i;
+        }
+    return -1;
+}
+
+/* A slot just claimed, with nothing left in it of its last owner's: no image,
+ * no namespace, no filter, no job control, an empty inbox. */
+static void slot_clear(struct ProcEnt *e) {
+    ent_write_first(e);
+    e->start = 0;
+    e->image = 0;
+    e->len = e->env_len = e->auxv_len = 0;
+    e->exe_len = e->cwd_len = 0;
+    memset(&e->mem, 0, sizeof e->mem);
+    ent_write_end(e);
+    __atomic_store_n(&e->exited, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->userns, 0, __ATOMIC_RELAXED);
+    e->sg_deny = e->uid_claim = e->gid_claim = 0;
+    __atomic_store_n(&e->uid_n, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->gid_n, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seccomp, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->nforeign, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->ctime_net, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->zutime_us, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->zstime_us, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->pers_main, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->pers_base, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->pers_npub, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->sigblk, SIGBLK_UNKNOWN, __ATOMIC_RELAXED);
+    jc_clear(e);
+    carry_clear(e);
+}
+
+/* A slot for a process that does not exist yet, before the fork that makes it
+ * ("a slot from the fork to the child"): claimed and cleared, for the seeds to
+ * fill. Returns a slot index, or -1 when the table is full (the child then
+ * goes without an entry, as one whose table is not there). */
 int proctab_reserve(void) {
     if (!g_tab) return -1;
-    /* The first slot that is free -- or that an exited process left whose
-     * zombie is gone, reaped by someone who does not free it: the kernel at a
-     * SIG_IGN'd SIGCHLD, a host parent. Left for a full table to reclaim,
-     * those piled up below the free slots of every parent that ignores
-     * SIGCHLD, one per child, lengthening every scan of the table; and each
-     * still names a pid the host is free to hand out again. An exited slot
-     * costs a look at the host's /proc; there are only ever as many as there
-     * are zombies, and the gone ones are taken here. */
-    for (int i = 0; i < g_tab_n; i++) {
-        s32 expect = __atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE);
-        if (expect != 0 &&
-            (expect < 0 || !__atomic_load_n(&g_tab[i].exited, __ATOMIC_ACQUIRE) ||
-             proc_starttime(expect) != 0))
-            continue;
-        u32 was = __atomic_load_n(&g_tab[i].ruid, __ATOMIC_ACQUIRE);
-        if (!__atomic_compare_exchange_n(&g_tab[i].pid, &expect, PT_RESERVED,
-                                         false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            continue;
-        if (expect) grave_push(expect, was);   /* reaped unseen: remembered */
-        struct ProcEnt *e = &g_tab[i];
-        /* The child's ids are ours at the fork; the child itself says when
-         * it runs (proctab_slot_adopt). */
-        __atomic_store_n(&e->ruid, own_ruid(), __ATOMIC_RELEASE);
-        __atomic_store_n(&e->kid, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&e->chldact, sig_chldact_bits(), __ATOMIC_RELEASE);
-        __atomic_store_n(&e->sigblk, g_tls.sigmask, __ATOMIC_RELEASE);
-        held_store(e);
-        __atomic_store_n(&e->exited, 0, __ATOMIC_RELAXED);
-        /* A previous owner SIGKILL'd mid-write may have left the seqlock odd,
-         * which would invert its parity for the whole life of the new entry. */
-        __atomic_store_n(&e->seq, 0, __ATOMIC_RELAXED);
-        e->start = 0;
-        __atomic_store_n(&e->userns, 0, __ATOMIC_RELAXED);
-        e->sg_deny = e->uid_claim = e->gid_claim = 0;
-        __atomic_store_n(&e->uid_n, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->gid_n, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->seccomp, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->nforeign, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->pers_main, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->pers_base, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->pers_npub, 0, __ATOMIC_RELAXED);
-        /* The child's comm is the forking thread's, and its parent us: a
-         * CLONE_PARENT is not given a forked child (sys_proc.c). */
-        {
-            u64 w[2];
-            comm_words(w);
-            comm_store(e, w);
-        }
-        __atomic_store_n(&e->zppid, (s32)getpid(), __ATOMIC_RELAXED);
-        __atomic_store_n(&e->zutime_us, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->zstime_us, 0, __ATOMIC_RELAXED);
-        jc_clear(e);
-        carry_clear(e);
-        slot_used(i);
-        return i;
-    }
-    return -1;
+    int i = slot_claim(PT_RESERVED(g_tls.tid));
+    if (i >= 0) slot_clear(&g_tab[i]);
+    return i;
 }
 
 /* Give a reservation back (the fork it was made for failed). */
 void proctab_release(int slot) {
     if (!g_tab || slot < 0 || slot >= g_tab_n) return;
-    s32 expect = PT_RESERVED;
+    s32 expect = PT_RESERVED(g_tls.tid);
     __atomic_compare_exchange_n(&g_tab[slot].pid, &expect, 0, false,
                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
-/* In the fork child: the slot our parent reserved for us is ours -- and,
- * before we run a guest instruction, it names us, for the signals we send
- * before our parent has published it (proctab_ident). */
-void proctab_slot_adopt(int slot) {
-    own_slot_set(slot);
-    /* Our blocked set is ours to publish from here, in our slot -- the
-     * thread's inherited place is its parent's. */
-    g_tls.sigmask_pub = g_tab && slot >= 0 && slot < g_tab_n ? &g_tab[slot].sigblk : NULL;
-    if (g_tab && slot >= 0 && slot < g_tab_n &&
-        __atomic_load_n(&g_tab[slot].pid, __ATOMIC_ACQUIRE) == PT_RESERVED)
-        __atomic_store_n(&g_tab[slot].kid, (s32)getpid(), __ATOMIC_RELEASE);
+/* Publish reservation `slot`, made by thread `by`, under `pid`: 1 when this
+ * is what published it. */
+static int slot_publish(int slot, s32 by, s32 pid) {
+    s32 expect = PT_RESERVED(by);
+    if (__atomic_load_n(&g_tab[slot].pid, __ATOMIC_ACQUIRE) != expect) return 0;
+    /* A slot below this one that still names the pid is a previous process's
+     * -- one that died without a word (SIGKILL), or whose zombie someone who
+     * does not free it reaped -- and the number has come round again. Every
+     * lookup by pid takes the first slot that names it: left there, it would
+     * hide this process behind a stale entry (ESRCH, no /proc). The slots
+     * above need nothing: a lookup reaches this one first. */
+    for (int i = 0; i < slot; i++) {
+        s32 old = pid;
+        if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_RELAXED) == pid)
+            __atomic_compare_exchange_n(&g_tab[i].pid, &old, 0, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+    return __atomic_compare_exchange_n(&g_tab[slot].pid, &expect, pid, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
-/* Register/refresh this process's entry: use the slot reserved for it, reuse
- * its own (execve), or CAS-claim a free one. `start` is sampled before the
- * seqlock so the critical section is syscall-free (a tiny, kill-safe window). */
+/* The parent's half, once it has the child's pid and before its fork returns
+ * to the guest: a kernel's /proc has the child from that moment on --
+ * bubblewrap opens /proc/<pid>/ns right after its clone. The child has done
+ * it already where it was the quicker of the two. */
+void proctab_publish(int slot, s32 pid) {
+    if (!g_tab || slot < 0 || slot >= g_tab_n || pid <= 0) return;
+    if (!slot_publish(slot, g_tls.tid, pid)) return;
+    /* A child killed before it ran an instruction, and reaped by a sibling of
+     * ours, was reaped while no slot named it: the slot goes with it now. A
+     * reap that comes after this look finds it. */
+    if (kill((pid_t)pid, 0) < 0 && errno == ESRCH) proctab_reaped(pid);
+}
+
+/* The child's half, before its first guest instruction: the slot our parent's
+ * thread `by` reserved for us is ours from here -- published by us if our
+ * parent has yet to come back from its fork, so that the signals we send, a
+ * child of ours that asks for us, a file of our /proc find us -- and signed
+ * with our starttime. That is ours to write as everything else in it is now;
+ * until then the slot goes by the pid alone, for as long as it is a live
+ * process's (slot_current). */
+void proctab_slot_adopt(int slot, s32 by) {
+    s32 me = (s32)getpid();
+    g_tls.sigmask_pub = NULL;   /* what we inherited is our parent's place */
+    if (!g_tab || slot < 0 || slot >= g_tab_n) return;
+    struct ProcEnt *e = &g_tab[slot];
+    if (!slot_publish(slot, by, me) && __atomic_load_n(&e->pid, __ATOMIC_ACQUIRE) != me)
+        return;
+    own_slot_set(slot);
+    u64 start = proc_starttime(me);
+    ent_write_begin(e);
+    e->start = start;
+    ent_write_end(e);
+    /* Our blocked set is ours to publish from here, in our slot. */
+    g_tls.sigmask_pub = &e->sigblk;
+}
+
 /* The image generation: how many images this process has loaded, the first
  * included -- a fork child goes on with its parent's count, the address space
  * it starts with being a copy of the parent's image. Each exec (elf.c) counts
@@ -3102,223 +3219,147 @@ static u32 g_image_gen;
 void proctab_image_new(void) { __atomic_add_fetch(&g_image_gen, 1, __ATOMIC_RELAXED); }
 u32  proctab_image_gen(void) { return __atomic_load_n(&g_image_gen, __ATOMIC_RELAXED); }
 
-void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
-                         const char *exe, const char *cwd,
-                         const char *env, u32 env_len,
-                         const char *auxv, u32 auxv_len) {
-    if (!g_tab || pid <= 0) return;
+/* Write an image into an entry -- its argv, exe, cwd, environ and auxv, and
+ * the generation it is of. The caller has the entry for the write. */
+static void image_put(struct ProcEnt *e, const char *cmd, u32 len,
+                      const char *exe, const char *cwd,
+                      const char *env, u32 env_len,
+                      const char *auxv, u32 auxv_len) {
+    if (!cmd) len = 0;
+    if (!env) env_len = 0;
+    if (!auxv) auxv_len = 0;
     if (len > PROCTAB_CMDLINE) len = PROCTAB_CMDLINE;
     if (env_len > PROCTAB_ENVIRON) env_len = PROCTAB_ENVIRON;
     if (auxv_len > PROCTAB_AUXV) auxv_len = PROCTAB_AUXV;
-    u32 exe_len = exe ? (u32)strlen(exe) : 0;
+    size_t exe_len = exe ? strlen(exe) : 0, cwd_len = cwd ? strlen(cwd) : 0;
     if (exe_len > PROCTAB_PATH) exe_len = PROCTAB_PATH;
-    u32 cwd_len = cwd ? (u32)strlen(cwd) : 0;
     if (cwd_len > PROCTAB_PATH) cwd_len = PROCTAB_PATH;
-    /* Our child's, by its reservation, which the child has already built and
-     * published itself -- an execve quick enough to beat us here: its entry
-     * is newer than the fork-time one we were about to write over it, the
-     * command line it runs and the ids it may have changed first. */
-    if (rsv >= 0 && rsv < g_tab_n && pid != (s32)getpid() &&
-        __atomic_load_n(&g_tab[rsv].pid, __ATOMIC_ACQUIRE) == pid)
-        return;
-    u64 start = proc_starttime(pid);
-    int slot = -1, claimed = 0, reserved = 0;
-    /* The slot reserved for this pid before it was forked, if there is one:
-     * already cleared, already exclusively ours, and possibly already carrying
-     * a namespace the child recorded in it -- so nothing below may clear it. */
-    if (rsv >= 0 && rsv < g_tab_n &&
-        __atomic_load_n(&g_tab[rsv].pid, __ATOMIC_ACQUIRE) == PT_RESERVED) {
-        slot = rsv; reserved = 1;
-    }
-    /* Registering ourselves (execve) while our own slot is still the
-     * reservation our parent made -- it publishes that, concurrently with us --
-     * must use it, or the search below would miss it and claim a second slot
-     * for the same pid. */
-    int mine = own_slot();
-    if (slot < 0 && pid == (s32)getpid() && mine >= 0 && mine < g_tab_n) {
-        s32 cur = __atomic_load_n(&g_tab[mine].pid, __ATOMIC_ACQUIRE);
-        if (cur == pid)              slot = mine;
-        else if (cur == PT_RESERVED) { slot = mine; reserved = 1; }
-    }
-    if (slot < 0)
-        for (int i = 0, n = slots_used(); i < n; i++)
-            if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) { slot = i; break; }
-    /* A searched-out slot is claimed as -pid, not pid: negative matches no scan
-     * (they all want a positive pid, and the free-slot CAS wants 0), so the
-     * entry stays invisible until it is built. Published straight away, it
-     * would be visible for the few instructions up to the clear below -- long
-     * enough for the process it is FOR to find it, record a namespace in it,
-     * and have that clear wipe it out again. A free slot is counted as used
-     * before it is claimed, so that the claim is never above the mark: the
-     * broker's liveness check (broker_table_live) reads no further, and a
-     * -pid counts there. Counting one a racing claim then takes first costs
-     * nothing -- that claim counts it too. */
-    if (slot < 0)
-        for (int i = 0; i < g_tab_n; i++) {
-            s32 expect = 0;
-            if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_RELAXED) != 0) continue;
-            slot_used(i);
-            if (__atomic_compare_exchange_n(&g_tab[i].pid, &expect, -pid, false,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                slot = i; claimed = 1; break;
-            }
-        }
-    if (slot < 0)   /* full: reclaim a slot whose process is gone (stale after a
-                     * missed unregister — common with the persistent shared
-                     * backing) by CAS'ing its dead pid straight to ours. A slot
-                     * left reserved by a registrar killed mid-write is dead in
-                     * the same way, and is reclaimed on the same terms. */
-        for (int i = 0; i < g_tab_n; i++) {
-            s32 dead = __atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE);
-            if (dead == 0 || dead == PT_RESERVED) continue;
-            if (proc_starttime(dead < 0 ? -dead : dead) != 0) continue;
-            u32 was = __atomic_load_n(&g_tab[i].ruid, __ATOMIC_ACQUIRE);
-            if (__atomic_compare_exchange_n(&g_tab[i].pid, &dead, -pid, false,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                grave_push(dead, was);
-                slot = i; claimed = 1; break;
-            }
-        }
-    if (slot < 0) return;   /* table full: falls back to host cmdline / hidden */
-    slot_used(slot);
-    struct ProcEnt *e = &g_tab[slot];
-    /* A slot we just claimed starts from a clean seqlock. Its previous owner
-     * may have been SIGKILL'd inside the critical section below (which copies
-     * up to ~6 KB), leaving the counter odd with nobody left to close it — and
-     * an odd start inverts the parity for the whole life of the new entry, so
-     * every reader either spins out on a permanently odd counter or takes a
-     * half-written payload for a stable one. */
-    if (claimed) __atomic_store_n(&e->seq, 0, __ATOMIC_RELAXED);
-    /* Likewise the id-map sub-record, which lives outside the seqlock: a new
-     * process must not inherit the previous owner's namespace. The slot is the
-     * same process only when its starttime still matches -- an execve
-     * re-registering, which keeps the user namespace, and which is also how a
-     * parent's already-seeded maps for a child survive the child's own exec. A
-     * slot left by a dead process (a missed unregister, then PID reuse) is as
-     * fresh as one just claimed. So is the siginfo inbox, which an execve
-     * keeps, as the kernel keeps what is pending across one. */
-    /* Whose signals it sends: ours, registering ourselves; registering a
-     * child, the ids it forked with -- which a reservation already holds,
-     * and which the child may have changed since it began to run. */
-    if (pid == (s32)getpid() || !reserved) {
-        /* Ours: the comm the exec is about to set is published after it
-         * (proctab_comm_publish), the parent stands. A child registered
-         * without a reservation: the forking thread's, and us. */
-        u64 w[2];
-        comm_words(w);
-        comm_store(e, w);
-        __atomic_store_n(&e->zppid, pid == (s32)getpid() ? (s32)getppid() : (s32)getpid(),
-                         __ATOMIC_RELAXED);
-        if (pid != (s32)getpid() || claimed) {
-            __atomic_store_n(&e->zutime_us, 0, __ATOMIC_RELAXED);
-            __atomic_store_n(&e->zstime_us, 0, __ATOMIC_RELAXED);
-        }
-        __atomic_store_n(&e->ruid, own_ruid(), __ATOMIC_RELEASE);
-        __atomic_store_n(&e->kid, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&e->chldact, sig_chldact_bits(), __ATOMIC_RELEASE);
-        held_store(e);
-    }
-    if (claimed || (!reserved && e->start != start)) {
-        carry_clear(e);
-        jc_clear(e);
-        __atomic_store_n(&e->sigblk, SIGBLK_UNKNOWN, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->userns, 0, __ATOMIC_RELAXED);
-        e->sg_deny = e->uid_claim = e->gid_claim = 0;
-        __atomic_store_n(&e->uid_n, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->gid_n, 0, __ATOMIC_RELAXED);
-    }
-    /* fetch_add, not load+store: two threads of one guest process can reach a
-     * writer at once (a concurrent chdir via proctab_set_cwd), and a lost
-     * update there would invert the parity the same way. Two adds per writer
-     * keep it right however they interleave; which payload wins is still the
-     * guest's own race. */
-    __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* odd: write begins */
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    e->start = start;
-    /* Ours after an exec, or -- a parent registering its child -- the one the
-     * child forked with, which is ours too. */
     e->image = __atomic_load_n(&g_image_gen, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->exited, 0, __ATOMIC_RELEASE);   /* a live process's */
     e->len = len;
     e->env_len = env_len;
     e->auxv_len = auxv_len;
     e->exe_len = (u16)exe_len;
     e->cwd_len = (u16)cwd_len;
-    if (cmd && len)        memcpy(e->cmd, cmd, len);
-    if (env && env_len)    memcpy(e->env, env, env_len);
-    if (auxv && auxv_len)  memcpy(e->auxv, auxv, auxv_len);
-    if (exe_len)           memcpy(e->exe, exe, exe_len);
-    if (cwd_len)           memcpy(e->cwd, cwd, cwd_len);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* even: write done */
-    /* Our non-guest host tasks: sampled in chroot_main() before we had a slot to put
-     * them in, and unchanged by an execve (they belong to whatever is running
-     * the emulator, not to the program). Written before the pid below, so no
-     * reader ever pairs this pid with the set of whoever held the slot last. A
-     * parent registering its CHILD's slot leaves the field alone -- that set is
-     * the child's own, and the child publishes it itself. */
-    if (pid == (s32)getpid()) {
-        const s32 *ft;
-        int nft = proc_foreign_self(&ft);   /* sequenced: ft is set by the call */
-        foreign_write(e, ft, nft);
-        /* The image just loaded runs on the main thread alone, with the
-         * personality its exec left it (do_execve), and that is every thread's
-         * base from here on: nothing is published in the broker for it yet.
-         * Same order and reason as the set above. A parent registering its
-         * child's slot seeded these before the fork (proctab_pers_seed). */
-        __atomic_store_n(&e->pers_npub, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&e->pers_main, g_tls.personality, __ATOMIC_RELEASE);
-        __atomic_store_n(&e->pers_base, g_tls.personality, __ATOMIC_RELEASE);
-        /* The image runs on the main thread, which is this one. */
-        g_tls.sigmask_pub = &e->sigblk;
-        guest_sigmask_set(g_tls.sigmask);
-    }
-    /* A slot below this one that still names the pid is a previous process's
-     * -- one that died without a word (SIGKILL), or whose zombie someone who
-     * does not free it reaped -- and the number has come round again. Every
-     * lookup by pid takes the first slot that names it: left there, it would
-     * hide this process behind a stale entry (ESRCH, no /proc). The slots
-     * above need nothing: a lookup reaches this one first. And the scan is
-     * no longer than the one that found this slot: free slots are taken
-     * first-fit. */
-    if (claimed || reserved)
-        for (int i = 0; i < slot; i++) {
-            s32 old = pid;
-            __atomic_compare_exchange_n(&g_tab[i].pid, &old, 0, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-        }
-    /* Built: publish the slot under its real pid (see the claim above). */
-    if (claimed || reserved) __atomic_store_n(&e->pid, pid, __ATOMIC_RELEASE);
-    if (pid == (s32)getpid()) own_slot_set(slot);
+    if (len)      memcpy(e->cmd, cmd, len);
+    if (env_len)  memcpy(e->env, env, env_len);
+    if (auxv_len) memcpy(e->auxv, auxv, auxv_len);
+    if (exe_len)  memcpy(e->exe, exe, exe_len);
+    if (cwd_len)  memcpy(e->cwd, cwd, cwd_len);
 }
 
-void proctab_register(s32 pid, const char *cmd, u32 len,
+/* Seed a reservation with what a fork child has of its parent's: the ids, the
+ * SIGCHLD disposition and the held descriptors of the process, the comm and
+ * the blocked set of the thread that forks, us for its parent (a CLONE_PARENT
+ * is not given a forked child, sys_proc.c), the image, generation and all,
+ * and the directory it starts in. Before the fork, like the other seeds ("a
+ * slot from the fork to the child"), and with the siblings held, so that
+ * nothing they do -- a chdir, a setuid -- comes between the copy made here and
+ * the one the host's fork makes. */
+void proctab_seed(int slot, const char *cmd, u32 len,
+                  const char *exe, const char *cwd,
+                  const char *env, u32 env_len,
+                  const char *auxv, u32 auxv_len) {
+    if (!g_tab || slot < 0 || slot >= g_tab_n) return;
+    struct ProcEnt *e = &g_tab[slot];
+    __atomic_store_n(&e->ruid, own_ruid(), __ATOMIC_RELEASE);
+    __atomic_store_n(&e->chldact, sig_chldact_bits(), __ATOMIC_RELEASE);
+    __atomic_store_n(&e->sigblk, g_tls.sigmask, __ATOMIC_RELEASE);
+    held_store(e);
+    u64 w[2];
+    comm_words(w);
+    comm_store(e, w);
+    __atomic_store_n(&e->zppid, (s32)getpid(), __ATOMIC_RELAXED);
+    ent_write_begin(e);
+    image_put(e, cmd, len, exe, cwd, env, env_len, auxv, auxv_len);
+    ent_write_end(e);
+}
+
+/* Register this process, or, after an execve, refresh what its entry says of
+ * the image it runs: into its own slot, else the one that names it, else one
+ * claimed. `start` is sampled before the seqlock is taken, so that the
+ * critical section makes no system call (a tiny, kill-safe window). */
+void proctab_register(const char *cmd, u32 len,
                       const char *exe, const char *cwd,
                       const char *env, u32 env_len,
                       const char *auxv, u32 auxv_len) {
-    proctab_register_at(-1, pid, cmd, len, exe, cwd, env, env_len, auxv, auxv_len);
+    s32 pid = (s32)getpid();
+    if (!g_tab) return;
+    u64 start = proc_starttime(pid);
+    int slot = own_slot(), claimed = 0, known = 0;
+    if (slot >= 0 && slot < g_tab_n &&
+        __atomic_load_n(&g_tab[slot].pid, __ATOMIC_ACQUIRE) == pid)
+        known = 1;
+    else {
+        slot = -1;
+        for (int i = 0, n = slots_used(); i < n; i++)
+            if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) { slot = i; break; }
+    }
+    /* A slot is claimed as -pid, not pid: negative matches no scan (they all
+     * want a positive pid, and the free-slot CAS wants 0), so the entry stays
+     * invisible until it is built. */
+    if (slot < 0) {
+        slot = slot_claim(-pid);
+        if (slot < 0) return;   /* table full: falls back to host cmdline / hidden */
+        claimed = 1;
+    }
+    struct ProcEnt *e = &g_tab[slot];
+    /* A slot we just claimed starts with none of its last owner's record, and
+     * neither does one that names our pid from a process before us -- one
+     * that died without a word, its number ours since -- which its starttime
+     * tells from our own. Our own keeps it all across an execve, as a kernel
+     * keeps the user namespace, the filters and what is pending. */
+    if (claimed || (!known && e->start != start)) slot_clear(e);
+    /* Ours: the comm the exec is about to set is published after it
+     * (proctab_comm_publish), the parent stands. */
+    u64 w[2];
+    comm_words(w);
+    comm_store(e, w);
+    __atomic_store_n(&e->zppid, (s32)getppid(), __ATOMIC_RELAXED);
+    __atomic_store_n(&e->ruid, own_ruid(), __ATOMIC_RELEASE);
+    __atomic_store_n(&e->chldact, sig_chldact_bits(), __ATOMIC_RELEASE);
+    held_store(e);
+    ent_write_begin(e);
+    e->start = start;
+    __atomic_store_n(&e->exited, 0, __ATOMIC_RELEASE);   /* a live process's */
+    image_put(e, cmd, len, exe, cwd, env, env_len, auxv, auxv_len);
+    ent_write_end(e);
+    /* Our non-guest host tasks: sampled in chroot_main() before we had a slot to put
+     * them in, and unchanged by an execve (they belong to whatever is running
+     * the emulator, not to the program). Written before the pid below, so no
+     * reader ever pairs this pid with the set of whoever held the slot last. */
+    const s32 *ft;
+    int nft = proc_foreign_self(&ft);   /* sequenced: ft is set by the call */
+    foreign_write(e, ft, nft);
+    /* The image just loaded runs on the main thread alone, with the
+     * personality its exec left it (do_execve), and that is every thread's
+     * base from here on: nothing is published in the broker for it yet.
+     * Same order and reason as the set above. */
+    __atomic_store_n(&e->pers_npub, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->pers_main, g_tls.personality, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->pers_base, g_tls.personality, __ATOMIC_RELEASE);
+    /* The image runs on the main thread, which is this one. */
+    g_tls.sigmask_pub = &e->sigblk;
+    guest_sigmask_set(g_tls.sigmask);
+    /* Built: publish the slot under its pid (see the claim above). A slot of a
+     * previous process's below it, naming the same pid, would have been the
+     * one found by the search. */
+    if (claimed) __atomic_store_n(&e->pid, pid, __ATOMIC_RELEASE);
+    own_slot_set(slot);
 }
 
-/* Update just this process's own cwd slot (called from chdir/fchdir) so another
- * process reading /proc/<pid>/cwd sees the live value. Two threads chdir'ing at
- * once is a guest-level race on the shared cwd, so which value wins is
- * undefined -- but the seqlock counter must survive it (see proctab_register).
- * No-op if we hold no slot. */
-void proctab_set_cwd(s32 pid, const char *cwd) {
-    if (!g_tab || pid <= 0) return;
-    u32 cwd_len = cwd ? (u32)strlen(cwd) : 0;
+/* Update this process's own cwd (called from chdir/fchdir) so another process
+ * reading /proc/<pid>/cwd sees the live value. Two threads chdir'ing at once
+ * is a guest-level race on the shared cwd, which the task lock both hold
+ * settles here as the host's own move is. No-op if we hold no slot. */
+void proctab_set_cwd(const char *cwd) {
+    struct ProcEnt *e = g_tab ? own_entry() : NULL;
+    if (!e) return;
+    size_t cwd_len = cwd ? strlen(cwd) : 0;
     if (cwd_len > PROCTAB_PATH) cwd_len = PROCTAB_PATH;
-    for (int i = 0, n = slots_used(); i < n; i++) {
-        if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) != pid) continue;
-        struct ProcEnt *e = &g_tab[i];
-        __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* odd: write begins */
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        e->cwd_len = (u16)cwd_len;
-        if (cwd_len) memcpy(e->cwd, cwd, cwd_len);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* even: write done */
-        return;
-    }
+    ent_write_begin(e);
+    e->cwd_len = (u16)cwd_len;
+    if (cwd_len) memcpy(e->cwd, cwd, cwd_len);
+    ent_write_end(e);
 }
 
 /* What the zombie we are about to be will be told by, where the host hides
@@ -3358,25 +3399,20 @@ static void zombie_final(struct ProcEnt *e) {
  * hidden, its si_pid a stranger's. The reaper frees it (proctab_reaped); one
  * reaped by someone else -- the kernel at a SIG_IGN'd SIGCHLD, a host parent
  * -- is gone from the host, which slot_current sees, and its slot is taken
- * back by the full-table reclaim. */
-void proctab_unregister(s32 pid) {
-    if (!g_tab || pid <= 0) return;
-    int own = pid == (s32)getpid();
-    if (own) own_slot_set(-1);
-    for (int i = 0, n = slots_used(); i < n; i++)
-        if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
-            if (own) zombie_final(&g_tab[i]);
-            __atomic_store_n(&g_tab[i].exited, 1, __ATOMIC_RELEASE);
-            return;
-        }
+ * back by the next one claimed (slot_claim). */
+void proctab_unregister(void) {
+    struct ProcEnt *e = g_tab ? own_entry() : NULL;
+    if (!e) return;
+    zombie_final(e);
+    __atomic_store_n(&e->exited, 1, __ATOMIC_RELEASE);
 }
 
 /* The reaper's half: the zombie is gone, and its slot with it -- marked
  * exited, or not, for a process that died without a word (SIGKILL). The
  * slot naming the pid is the reaped process's: a new one under the same
- * number would have cleared it (proctab_register_at), and the number cannot
- * have come round since the reap, a few instructions ago -- the kernel hands
- * pids out cyclically. Memory alone: the capture handler reaps too. */
+ * number would have cleared it (slot_publish), and the number cannot have
+ * come round since the reap, a few instructions ago -- the kernel hands pids
+ * out cyclically. Memory alone: the capture handler reaps too. */
 void proctab_reaped(s32 pid) {
     if (!g_tab || pid <= 0) return;
     for (int i = 0, n = slots_used(); i < n; i++) {
@@ -3392,28 +3428,25 @@ void proctab_reaped(s32 pid) {
 }
 
 /* Is `pid` a guest process, as the siginfo of a signal it sent or the
- * notice of its death names it -- one running, a zombie, a fork child its
- * parent has yet to publish, or one reaped lately -- and its real uid as the
- * guest knows it (*ruid)? A kernel fills both in when the signal is sent:
- * si_pid as the receiver's pid namespace numbers the sender, 0 for one
- * outside it, and si_uid its real uid. The host filled them in as the host
- * knows them -- a pid outside the guest's namespace, and the uid the
- * emulator runs as rather than the fake one the sender had. Memory alone,
- * no lock and no system call: the capture handler asks. A slot is taken as
- * it stands, with no look at the host (slot_current): a stale one is a
- * process gone without a word whose number the host has handed to one of
- * its own, which then signals the guest -- and the registry clears such a
- * slot as soon as a guest process takes the number (proctab_register_at). */
+ * notice of its death names it -- one running, a zombie, or one reaped
+ * lately -- and its real uid as the guest knows it (*ruid)? A kernel fills
+ * both in when the signal is sent: si_pid as the receiver's pid namespace
+ * numbers the sender, 0 for one outside it, and si_uid its real uid. The host
+ * filled them in as the host knows them -- a pid outside the guest's
+ * namespace, and the uid the emulator runs as rather than the fake one the
+ * sender had. Memory alone, no lock and no system call: the capture handler
+ * asks. A slot is taken as it stands, with no look at the host
+ * (slot_current): a stale one is a process gone without a word whose number
+ * the host has handed to one of its own, which then signals the guest -- and
+ * the registry clears such a slot as soon as a guest process takes the number
+ * (slot_publish). */
 int proctab_ident(s32 pid, u32 *ruid) {
     if (!g_tab || pid <= 0) return 0;
-    for (int i = 0, n = slots_used(); i < n; i++) {
-        s32 p = __atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE);
-        if (p == pid ||
-            (p == PT_RESERVED && __atomic_load_n(&g_tab[i].kid, __ATOMIC_ACQUIRE) == pid)) {
+    for (int i = 0, n = slots_used(); i < n; i++)
+        if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
             *ruid = __atomic_load_n(&g_tab[i].ruid, __ATOMIC_ACQUIRE);
             return 1;
         }
-    }
     if (!g_grave) return 0;
     u32 h = __atomic_load_n(&g_grave->head, __ATOMIC_ACQUIRE);
     for (u32 n = 0; n < PROCTAB_GRAVE; n++) {   /* newest first */
@@ -3426,8 +3459,6 @@ int proctab_ident(s32 pid, u32 *ruid) {
     }
     return 0;
 }
-
-static int slot_current(struct ProcEnt *e, s32 pid);
 
 /* Is host task `pid` there, ours to signal, and yet hidden from us by the
  * host's /proc? A /proc mounted hidepid=1 or 2 -- Android's, since 7 --
@@ -3446,6 +3477,19 @@ static int task_hidden(s32 pid) {
     struct stat st;
     snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
     return stat(path, &st) != 0 && kill(pid, 0) == 0;
+}
+
+/* Is there a host task `pid` at all, whatever /proc says of it? */
+static int task_there(s32 pid) {
+    return kill((pid_t)pid, 0) == 0 || errno != ESRCH;
+}
+
+/* Is process `pid` still the one whose entry says it started at `start`
+ * (slot_current)? */
+static int start_current(u64 start, s32 pid) {
+    if (!start) return task_there(pid);   /* unsigned: by the pid alone */
+    u64 now = proc_starttime(pid);
+    return start == now || (!now && task_hidden(pid));
 }
 
 /* The single-letter state of host task `pid` (its /proc stat): 0 when it
@@ -3550,22 +3594,25 @@ void proctab_comm_publish(void) {
  * Read through the entry's seqlock: a 64-bit field is two stores on a 32-bit
  * host, and a torn one compared against the live value would call a running
  * guest process stale. A read that will not settle means a writer is inside
- * this very entry, and an entry whose pid is already published and positive is
- * only ever rewritten by its own process (a register that claims a slot for
- * someone else publishes the pid last, and negative until then) -- so that is
- * the same process, and it is current.
+ * this very entry, and an entry whose pid is published is only ever written
+ * by its own process -- so that is the same process, and it is current, for
+ * as long as it is there: one killed in the middle of the write leaves the
+ * entry so.
  *
- * A host that cannot answer starttime at all reads 0 both here and in the
- * registrar, so the check degrades to plain membership rather than hiding
- * every guest process from every other. One that will not answer it for this
- * pid alone -- a zombie that a hidepid /proc hides (task_hidden) -- reads 0
- * here and not in the registrar; the slot is current then if the host still
- * has a task under the number that is ours to signal. A number can come round
- * only once its task is reaped, and the registry's reaper clears the slot;
- * what is left is a guest process reaped where the emulator does not see it,
- * whose number the host has handed to one of its own that is hidden from us
- * as well -- a same-uid zombie, or a same-uid process that made itself
- * undumpable. */
+ * An entry with no starttime is a fork child's which has yet to run and sign
+ * it (proctab_slot_adopt) -- published by its parent a moment ago, or, the
+ * child stopped or killed before its first instruction, for longer: current,
+ * again, for as long as there is such a process. So is every entry on a host
+ * that cannot answer starttime at all, where the check degrades to plain
+ * membership rather than hiding every guest process from every other. One
+ * that will not answer it for this pid alone -- a zombie that a hidepid /proc
+ * hides (task_hidden) -- reads 0 here and not in the registrar; the slot is
+ * current then if the host still has a task under the number that is ours to
+ * signal. A number can come round only once its task is reaped, and the
+ * registry's reaper clears the slot; what is left is a guest process reaped
+ * where the emulator does not see it, whose number the host has handed to one
+ * of its own that is hidden from us as well -- a same-uid zombie, or a
+ * same-uid process that made itself undumpable. */
 static int slot_current(struct ProcEnt *e, s32 pid) {
     for (int t = 0; t < 64; t++) {
         u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
@@ -3573,44 +3620,10 @@ static int slot_current(struct ProcEnt *e, s32 pid) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         u64 start = e->start;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1) {
-            u64 now = proc_starttime(pid);
-            return start == now || (!now && task_hidden(pid));
-        }
+        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1)
+            return start_current(start, pid);
     }
-    return 1;
-}
-
-/* A fork child runs guest code from the moment its slot names it (`kid`,
- * proctab_slot_adopt), while its entry is its parent's to publish, once the
- * parent is back from the fork: on a busy host the child has forked, and
- * exited, by then. Whoever has its number meanwhile -- its own child has it
- * from getppid -- was told that there is no such process: the parent read as
- * 0, a parent gone, and a signal for it was ESRCH.
- *
- * So one that is looked up in that state is waited for, the entry being a few
- * instructions from done, first by yielding, then in 1 ms naps up to about a
- * tenth of a second: what the caller reads next is there then. A parent
- * stopped just there, or killed, publishes nothing in that time, or ever; the
- * child is a guest process all the same, one the registry can say nothing
- * else about. */
-#define KID_WAIT_YIELDS 64
-#define KID_WAIT_NAPS   100
-
-static int slot_kid_is(int i, s32 pid) {
-    return __atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == PT_RESERVED &&
-           __atomic_load_n(&g_tab[i].kid, __ATOMIC_ACQUIRE) == pid;
-}
-
-static int kid_has(int i, s32 pid) {
-    for (int t = 0; slot_kid_is(i, pid); t++) {
-        if (t == KID_WAIT_YIELDS + KID_WAIT_NAPS || pid == (s32)getpid())
-            return kill((pid_t)pid, 0) == 0;
-        if (t < KID_WAIT_YIELDS) sched_yield();
-        else usleep(1000);
-    }
-    return __atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid &&
-           slot_current(&g_tab[i], pid);
+    return task_there(pid);
 }
 
 /* Is `pid` a guest process? Drives the readdir/path gates, the /proc view and
@@ -3618,11 +3631,9 @@ static int kid_has(int i, s32 pid) {
  * the starttime's (slot_current). */
 int proctab_has(s32 pid) {
     if (!g_tab || pid <= 0) return 0;
-    for (int i = 0, n = slots_used(); i < n; i++) {
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid)
             return slot_current(&g_tab[i], pid);
-        if (slot_kid_is(i, pid)) return kid_has(i, pid);
-    }
     return 0;
 }
 
@@ -3630,19 +3641,14 @@ int proctab_has(s32 pid) {
  * the signal fan-outs (a process group, or "every process"), which the kernel
  * would answer by walking its own task list. Slot by slot, so nobody needs a
  * PROCTAB_MAX-entry buffer on the stack, and only over the slots ever used
- * (slots_used): no pid is above them. A slot claimed for a not-yet-forked
- * child (PT_RESERVED) is negative, so the > 0 test skips it; one whose child
- * runs already is that child's (kid_has). */
+ * (slots_used): no pid is above them. A slot reserved for a not-yet-forked
+ * child is negative, so the > 0 test skips it. */
 int proctab_slots(void) { return g_tab ? slots_used() : 0; }
 
 s32 proctab_pid_at(int slot) {
     if (!g_tab || slot < 0 || slot >= g_tab_n) return 0;
     s32 pid = __atomic_load_n(&g_tab[slot].pid, __ATOMIC_ACQUIRE);
-    if (pid == PT_RESERVED) {
-        pid = __atomic_load_n(&g_tab[slot].kid, __ATOMIC_ACQUIRE);
-        return pid > 0 && kill((pid_t)pid, 0) == 0 ? pid : 0;
-    }
-    /* ...and the same staleness test the by-pid lookup makes: these callers
+    /* The same staleness test the by-pid lookup makes: these callers
      * signal and renice what the walk hands them, so a slot a killed process
      * left behind would aim them at whoever inherited its number. */
     return pid > 0 && slot_current(&g_tab[slot], pid) ? pid : 0;
@@ -3787,7 +3793,7 @@ int proctab_get(s32 pid, struct ProcSnap *out) {
         memcpy(out->cwd, e->cwd, wl);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1) {
-            if (start != proc_starttime(pid)) return 0;   /* stale (PID reused) */
+            if (!start_current(start, pid)) return 0;   /* stale (PID reused) */
             out->cmd_len = cl; out->env_len = el; out->auxv_len = al;
             out->exe_len = (u16)xl; out->cwd_len = (u16)wl;
             return 1;
@@ -3826,20 +3832,17 @@ static struct ProcEnt *entry_of(s32 pid) {
     return NULL;
 }
 
-/* Our own entry, from any thread of ours: it may still be the reservation our
- * parent made rather than a published slot -- it publishes that concurrently
- * with us running, so a search by pid can miss it. Reaching it anyway is the
- * point of the reservation: a process that unshares the moment it starts can
- * still record the namespace where its parent will look to write its maps.
- * Async-signal-safe: the capture handler charges a reap of its own
- * (helper_charge), whose publication comes here. */
+/* Our own entry, from any thread of ours, without a search: a fork child has
+ * taken its slot over before its first guest instruction, and the first
+ * process of a session registers itself. Async-signal-safe: the capture
+ * handler charges a reap of its own (helper_charge), whose publication comes
+ * here. */
 static struct ProcEnt *own_entry(void) {
     s32 me = (s32)getpid();
     int slot = own_slot();
-    if (slot >= 0 && slot < g_tab_n) {
-        s32 cur = __atomic_load_n(&g_tab[slot].pid, __ATOMIC_ACQUIRE);
-        if (cur == me || cur == PT_RESERVED) return &g_tab[slot];
-    }
+    if (slot >= 0 && slot < g_tab_n &&
+        __atomic_load_n(&g_tab[slot].pid, __ATOMIC_ACQUIRE) == me)
+        return &g_tab[slot];
     return entry_of(me);
 }
 
@@ -4194,8 +4197,7 @@ int proctab_jc_take(int seltype, s32 selid, int stops, int conts, int keep,
     return 0;
 }
 
-/* Our own entry via own_entry (it may still be a reservation), anyone else's by
- * search — a slot nobody has published is nobody else's business. */
+/* Our own entry without a search (own_entry), anyone else's by one. */
 static struct ProcEnt *resolve_entry(s32 pid) {
     return pid == (s32)getpid() ? own_entry() : entry_of(pid);
 }
@@ -4310,9 +4312,9 @@ int proctab_setgroups_write(s32 pid, int deny, int *err) {
 
 /* ---- seccomp state (see the sub-record's declaration) -------------------- */
 
-/* Publish our own mode + filter count. Called on every install, and once by a
- * fork child for the chain it inherited (proctab_reserve zeroed the slot, and
- * the parent's concurrent register leaves a reservation's sub-record alone). */
+/* The entry a fork child inherits the way to is its parent's (main.c, the
+ * atfork child handler: every fork of the emulator's, the broker spawn's
+ * too). */
 void proctab_fork_child(void) {
     own_slot_set(-1);   /* our parent's; ours is adopted, if there is one */
     /* A new process has reaped nothing: its RUSAGE_CHILDREN starts at zero,
@@ -4328,11 +4330,9 @@ void proctab_mem_publish(const ProcMem *pm) {
         if (!e) return;              /* no table, or no slot for us */
         g_mem_ent = e;
     }
-    __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* odd: write begins */
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    ent_write_begin(e);
     e->mem = *pm;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* even: write done */
+    ent_write_end(e);
 }
 
 /* Seed a reservation with what the child is about to inherit, exactly as
@@ -4343,11 +4343,9 @@ void proctab_mem_publish(const ProcMem *pm) {
 void proctab_mem_seed(int slot, const ProcMem *pm) {
     if (!g_tab || slot < 0 || slot >= g_tab_n) return;
     struct ProcEnt *e = &g_tab[slot];
-    __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    ent_write_begin(e);
     e->mem = *pm;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);
+    ent_write_end(e);
 }
 
 /* Another process's figures, read under the seqlock. 0 when there is no entry
@@ -4385,7 +4383,7 @@ int proctab_image_of(s32 pid, u64 *start, u32 *image) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s0) continue;
         if (__atomic_load_n(&e->exited, __ATOMIC_ACQUIRE)) return 0;
-        *start = st;
+        *start = st ? st : proc_starttime(pid);   /* yet to be signed */
         *image = im;
         return 1;
     }
@@ -4493,10 +4491,10 @@ int proctab_sigblk_get(s32 tgid, s32 tid, u64 *mask) {
 }
 
 /* Publish this process's non-guest host tasks, so that another process can
- * strike them out of what the guest sees of us. Written into our own slot --
- * including one still held as our parent's reservation, which is the fork
- * child's case: its set is its own (the interposer gives the child a fresh
- * thread of its own) and its parent cannot know it. */
+ * strike them out of what the guest sees of us. Written into our own slot, a
+ * fork child's as soon as it has taken its over: the set is its own (the
+ * interposer gives the child a fresh thread of its own), and its parent cannot
+ * know it. */
 void proctab_foreign_publish(const s32 *tids, int n) {
     struct ProcEnt *e = own_entry();
     if (e) foreign_write(e, tids, n);

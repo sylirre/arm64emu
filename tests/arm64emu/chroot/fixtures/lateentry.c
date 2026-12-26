@@ -1,14 +1,14 @@
 /* What a second thread of a new process says about itself, or about the
  * process, before the parent is back from the fork that made it. Another
  * process reads it in /proc, which the emulator answers from its registry, and
- * the new process's entry there is the parent's to fill in, once the fork has
- * returned to it: a moment after the child runs, or, on a busy host, long
- * after. The child's main thread knew the entry before that; its other threads
- * looked for one that names the process, found none, and what they said was
- * lost. The thread's personality read as the one the process began with, and a
- * seccomp filter installed for the whole process as none. And since the entry
- * counts the threads that hold a personality of their own, the end of one it
- * had not counted hid the next one's.
+ * the new process's entry there used to be the parent's to fill in, once the
+ * fork had returned to it: a moment after the child ran, or, on a busy host,
+ * long after. The child's main thread knew the entry before that; its other
+ * threads looked for one that names the process, found none, and what they
+ * said was lost. The thread's personality read as the one the process began
+ * with, and a seccomp filter installed for the whole process as none. And
+ * since the entry counts the threads that hold a personality of their own, the
+ * end of one it had not counted hid the next one's.
  *
  * The suite runs this with the parent held after each fork as well
  * (ARM64EMU_FORK_PUBLISH_DELAY). Self-checking: a kernel gives each of these

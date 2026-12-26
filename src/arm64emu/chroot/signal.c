@@ -5673,7 +5673,7 @@ void guest_terminate_by_signal(CPU *c, int sig) {
     ptrace_report_exit_group(sig & 0x7f);
     ptrace_tracer_exit();                /* a tracer's tracees: detached, or
                                           * killed under PTRACE_O_EXITKILL */
-    proctab_unregister((s32)getpid());   /* drop the guest-PID registry slot */
+    proctab_unregister();                /* our registry slot: a zombie's */
     sembroker_exit(c->m);                /* apply SEM_UNDO now, not at the
                                           * broker's reclaim tick */
     ptrace_wake_waiters();               /* wake a parent polling in wait4 */

@@ -298,13 +298,11 @@ void cwd_get(struct Machine *m, char *out) {
 }
 
 /* Store the published copy and keep the /proc/<pid>/cwd links live. Caller
- * holds the task lock, which also serializes the registry slot's seqlock
- * writes: two of this process's threads publishing at once used to
- * interleave the odd/even steps a reader relies on. */
+ * holds the task lock, so that what is published last is what the cwd is. */
 void cwd_publish_locked(struct Machine *m, const char *canon) {
     if (!strcmp(m->cwd, canon)) return;
     strcpy(m->cwd, canon);
-    proctab_set_cwd((s32)getpid(), m->cwd);
+    proctab_set_cwd(m->cwd);
 }
 
 /* Caller holds the task lock (path_walk takes it once for the root and the

@@ -1846,25 +1846,29 @@ struct ProcSnap {
 };
 
 void proctab_init(const char *rootfs_key);                 /* once, in chroot_main() */
-void proctab_register(s32 pid, const char *cmd, u32 len,   /* exec / fork */
+void proctab_register(const char *cmd, u32 len,             /* ourselves: exec */
                       const char *exe, const char *cwd,
                       const char *env, u32 env_len,
                       const char *auxv, u32 auxv_len);
-/* The same, into a slot reserved before the fork (rsv < 0 = search as above).
- * The reservation is what lets a fork child reach its own entry before its
- * parent has published it — see proctab_reserve. */
-void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
-                         const char *exe, const char *cwd,
-                         const char *env, u32 env_len,
-                         const char *auxv, u32 auxv_len);
+/* A fork child's entry (proctab.c, "a slot from the fork to the child"): its
+ * slot is reserved, and all of the entry written, by the forking thread
+ * before the fork -- by proctab_seed and the other proctab_*_seed --
+ * and published under the child's pid by whichever of the two is first, the
+ * parent before its fork returns to the guest or the child, `by` naming the
+ * forking thread to it, before its first guest instruction. */
 int  proctab_reserve(void);         /* before fork; -1 when the table is full */
+void proctab_seed(int slot, const char *cmd, u32 len,
+                  const char *exe, const char *cwd,
+                  const char *env, u32 env_len,
+                  const char *auxv, u32 auxv_len);
 void proctab_release(int slot);     /* the fork failed */
-void proctab_slot_adopt(int slot);  /* in the child: that slot is now ours */
-void proctab_unregister(s32 pid);   /* exit: the slot stays, a zombie's (proctab.c) */
+void proctab_publish(int slot, s32 pid);    /* in the parent, after it */
+void proctab_slot_adopt(int slot, s32 by);  /* in the child: that slot is now ours */
+void proctab_unregister(void);      /* exit: the slot stays, a zombie's (proctab.c) */
 void proctab_reaped(s32 pid);       /* its reaper's wait: the slot goes */
-/* Is `pid` a guest process as a siginfo names one -- running, a zombie, a
- * fork child not yet published, or one reaped lately -- and its real uid as
- * the guest knows it? Async-signal-safe (proctab.c). */
+/* Is `pid` a guest process as a siginfo names one -- running, a zombie, or
+ * one reaped lately -- and its real uid as the guest knows it?
+ * Async-signal-safe (proctab.c). */
 int  proctab_ident(s32 pid, u32 *ruid);
 void proctab_ruid_set(u32 ruid);     /* our real uid moved (setuid & co.) */
 /* What `pid`'s SIGCHLD disposition spares it of a child's notice, as it
@@ -1931,7 +1935,7 @@ int  proctab_zombie_hidden(s32 pid);
 int  proctab_zombie_get(s32 pid, ProcZombie *z);
 int  proctab_hide_forced(void);
 void proctab_comm_publish(void);                           /* exec, PR_SET_NAME */
-void proctab_set_cwd(s32 pid, const char *cwd);            /* chdir / fchdir */
+void proctab_set_cwd(const char *cwd);                     /* chdir / fchdir */
 /* Is this a guest PID -- a slot whose stored starttime still matches the live
  * process, so that a number a killed process left in the table and the host
  * handed to someone else is not admitted as one of the guest's. */

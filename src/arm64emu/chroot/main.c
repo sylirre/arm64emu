@@ -331,11 +331,16 @@ static void help(void) {
                         "lock one of them held) -- long enough to see that "
                         "they are."},
         {"ARM64EMU_FORK_PUBLISH_DELAY=MS", "Hold a guest fork's parent MS "
-                        "milliseconds before it writes the child's entry of "
-                        "the guest-PID registry, as a busy host does now and "
+                        "milliseconds before it publishes the child in the "
+                        "guest-PID registry, as a busy host does now and "
                         "then: the child, running by then, must be found by "
-                        "its own children, and its entry by every thread of "
-                        "it, all the same."},
+                        "its own children, and what it says of itself "
+                        "meanwhile -- the directory it changes to -- must "
+                        "last, all the same."},
+        {"ARM64EMU_FORK_CHILD_DELAY=MS", "Hold a guest fork's child MS "
+                        "milliseconds before it takes its entry of the "
+                        "guest-PID registry over: its parent must find in "
+                        "/proc all that it inherits meanwhile."},
         {"ARM64EMU_SICODE_FORCE_KNOWN","Send the emulator's own signals between "
                         "processes with si_codes of a layout the kernel knows "
                         "only (the tier a host that cannot carry a private "

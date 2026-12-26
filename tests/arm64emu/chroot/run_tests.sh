@@ -4399,14 +4399,21 @@ check_fixture forkfds $'openers: bad=0/200\nfifo_open: bad=0/50\nsemop: bad=0/50
 check_fixture persthread $'begins with 00000000\nthread: personality 00040000\nthread-self/stat is its own: 1\n...and by its directory: 1\nmade at once: 1\nmain: thread-self/stat is its own: 1' \
               ARM64EMU_PROCFS_FORCE_OLD=1 "old-procfs tier"
 # getppid() names the parent until it is dead, however late the parent's own
-# parent gets to write its entry of the registry (proctab.c, kid_has).
-# Self-checking.
+# parent comes back from the fork that made it (proctab.c, "a slot from the
+# fork to the child"). Self-checking.
 check_fixture ppidgone 'early=0' ARM64EMU_FORK_PUBLISH_DELAY=5 "late entry"
-# What another thread than the main one says of a new process reaches that
-# entry as well, before the parent has written it (proctab.c, g_own_slot): a
-# personality of its own, and a seccomp filter for the process. Self-checking.
+# What another thread than the main one says of a new process meanwhile
+# reaches its registry entry as well (proctab.c, g_own_slot): a personality of
+# its own, and a seccomp filter for the process. Self-checking.
 check_fixture lateentry $'a thread\'s personality: 00040000\nits filter for every thread: Seccomp 2\nanother\'s: 00200000\nthe first back to the process\'s: 00000000\nthe other\'s then: 00200000' \
               ARM64EMU_FORK_PUBLISH_DELAY=100 "late entry"
+# ...and so does the directory it changes to, and the program it goes on to:
+# /proc/<pid>/cwd of a new process went on naming the one its fork began in.
+# Before it has done anything both are there already, its parent's, and a
+# directory a sibling of the forking thread changes to as the fork is made is
+# the child's own or not at all. Self-checking.
+check_fixture forkcwd $'a new child: cwd top, exe itself\nafter its chdir: one\nafter its fchdir: two\nand back: top\nafter its second thread\'s: one\na child in two, its own in one\nafter its exec: cwd one, word gone-on\na sibling changing it meanwhile: 0 wrong of 40' \
+              ARM64EMU_FORK_PUBLISH_DELAY=10 "late entry" ARM64EMU_FORK_CHILD_DELAY=10 "late child"
 # A stop is told of by one SIGCHLD, however late it is collected: the native
 # tier sent another every half second (m30_parity.sh runs it there).
 # Self-checking.
@@ -4601,7 +4608,7 @@ check_fixture zombieproc "$(printf '%s\n' exited: '  /proc/<pid>: listed' $'  it
 # ...and once it is reaped where the emulator does not see it -- by the
 # host, for a parent that ignores SIGCHLD -- or dies without a word (SIGKILL),
 # its registry entry outlives it, and a new guest process the host gives the
-# same pid must not be hidden behind it (proctab.c, proctab_register_at). The
+# same pid must not be hidden behind it (proctab.c, slot_publish). The
 # pid is steered from outside the emulator, in a user and pid namespace of
 # bubblewrap's, through ns_last_pid (the fixture has the protocol).
 # Self-checking: the block is the kernel's, under the same helper.
