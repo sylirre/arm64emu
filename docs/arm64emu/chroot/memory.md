@@ -863,11 +863,10 @@ seccomp state already go. `as_publish` does it from the four `mem.c` entry
 points that can change the region list, so no mapping path can forget to, and
 the fork path seeds the child's slot before the child exists (a parent can read
 `/proc/<child>/stat` before the child has run an instruction). The publisher
-caches its own slot: resolving it costs a `getpid(2)` and, from a guest thread
-that never registered, a scan of the table — per `mmap`, that is not free. On a
-loop that does nothing but map and unmap 64 KB two hundred thousand times, the
-whole of this costs about 14% (≈0.6 µs a pair); on anything that also computes,
-it is noise.
+caches its own slot: resolving it costs a `getpid(2)` — per `mmap`, that is
+not free. On a loop that does nothing but map and unmap 64 KB two hundred
+thousand times, the whole of this costs about 14% (≈0.6 µs a pair); on anything
+that also computes, it is noise.
 
 The **resident** set is the one thing that does not travel: sampling it means a
 `mincore` walk over the target's regions, which is far too much to run on every

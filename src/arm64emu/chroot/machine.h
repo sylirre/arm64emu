@@ -2066,11 +2066,9 @@ int  proctab_children_adjust(struct rusage *ru);
 /* The guest's own reaped children as the waits that reaped them reported
  * each (sys_proc.c): their CPU time summed in microseconds, and how many. */
 void children_cpu_window(s64 *ut_us, s64 *st_us, s64 *n);
-/* sig_tls_prewarm's share of the registry's thread-locals (proctab.c). */
-void proctab_tls_prewarm(void);
 void proctab_ctime_republish(void);
 int  proctab_ctime_get(s32 pid, s64 *ut_us, s64 *st_us);
-/* Drop the publisher's cached slot: a fork child inherits its parent's. */
+/* Forget the registry slot a fork child inherits: it is its parent's. */
 void proctab_fork_child(void);
 
 void proctab_seccomp_set(u8 mode, u32 nfilters);

@@ -2304,8 +2304,7 @@ flag). The kernel's own reaping folds nothing in; the capture handler's
 `waitid`, or a guest wait that got to the child first and passed it by
 (`chld_autoreaped`), folded it in whole, so a guest that ignored its
 children read their CPU time as its own children's. The handler charges from
-the raw wait's kernel rusage (`KRusage`, `proctab_helper_charge_k`), and its
-publication's thread-local is warmed with the rest (`proctab_tls_prewarm`).
+the raw wait's kernel rusage (`KRusage`, `proctab_helper_charge_k`).
 
 The counters come out of the subtraction exact, being plain sums. CPU time
 does not: the kernel sums its children's time in nanoseconds and truncates

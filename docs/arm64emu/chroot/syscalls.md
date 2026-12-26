@@ -2696,7 +2696,11 @@ that made the process. A thread that comes to hold anything else, because it
 called `personality()` or was created by one that had, publishes its value in
 the IPC broker (`REQ_PERS`, unbounded, validated against the start times of
 the process and the thread), and the slot counts how many do, so a reader of a
-process that has none asks nobody. Reading the file takes
+process that has none asks nobody. A process's slot is known to all its threads
+from its first instruction (`proctab.c`, `g_own_slot`), while the parent has
+yet to publish it under the process's pid: a thread that looked for the pid
+found nothing there and was never counted
+(`tests/arm64emu/chroot/fixtures/lateentry.c`). Reading the file takes
 `PTRACE_MODE_ATTACH` rights over the task, which yama's `ptrace_scope`
 restricts to a descendant: the host's own copy of the file is read first, and
 a refusal there is left for the guest to meet on the host file.

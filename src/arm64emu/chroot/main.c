@@ -334,7 +334,8 @@ static void help(void) {
                         "milliseconds before it writes the child's entry of "
                         "the guest-PID registry, as a busy host does now and "
                         "then: the child, running by then, must be found by "
-                        "its own children all the same."},
+                        "its own children, and its entry by every thread of "
+                        "it, all the same."},
         {"ARM64EMU_SICODE_FORCE_KNOWN","Send the emulator's own signals between "
                         "processes with si_codes of a layout the kernel knows "
                         "only (the tier a host that cannot carry a private "
@@ -705,10 +706,10 @@ static void emu_atfork_parent(void) {
 static void emu_atfork_child(void) {
     sig_helpers_fork_child(); /* none came across */
     ptrace_helpers_fork_child();
-    /* Not a lock: the shared registry's publisher caches a pointer to this
-     * process's own slot, and a fork child inherits one that names its
-     * parent's. Cleared here rather than where the child adopts its own slot,
-     * because a fork that found no free slot never gets there. */
+    /* Not a lock: the process's own slot of the shared registry, which every
+     * thread finds its entry by, and the publisher's cached pointer to it. A
+     * fork child inherits its parent's. Cleared here rather than where the
+     * child adopts its own slot: the emulator's own forks never get there. */
     proctab_fork_child();
     fdheld_fork_child();     /* close what sibling threads held (machine.h) */
     mem_locks_reinit();

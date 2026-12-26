@@ -2954,20 +2954,32 @@ void proctab_init(const char *rootfs_key) {
     tab_adopt(p);
 }
 
-/* Our own slot, when we know it: set when we register ourselves, adopted from
- * the reservation our parent made for us (proctab_slot_adopt). -1 = unknown,
- * fall back to searching. Per thread, because a new thread inherits nothing --
- * and it needs nothing: registration is per process. */
-static __thread int g_own_slot = -1;
+/* This process's slot, when we know it: set when we register ourselves, or
+ * adopted from the reservation our parent made for us (proctab_slot_adopt).
+ * -1 = unknown, fall back to searching. The process's, not a thread's:
+ * registration is per process, and a fork child's threads are as early as its
+ * main one. While the slot was known to the thread that adopted it alone, a
+ * second thread of a new process looked for its entry by pid, found none until
+ * the parent had published it, and what it had to say was lost -- the count of
+ * its personality (proctab_pers_npub_adj), a filter it had installed for every
+ * thread (proctab_seccomp_set). Cleared at a fork (proctab_fork_child): what
+ * the child inherits names its parent's. */
+static int g_own_slot = -1;
+
+static int own_slot(void) { return __atomic_load_n(&g_own_slot, __ATOMIC_ACQUIRE); }
 
 /* The address-space publisher's own entry, cached. That publisher is the one
  * writer here which runs often enough to care what own_entry() costs -- a
- * getpid(2), and from a guest thread that never registered a scan of the
- * slots in use, on every guest mmap. Invalidated wherever this process's slot
- * or identity can change: the two places that set g_own_slot, the one that clears
- * it, and fork, whose child would otherwise inherit a pointer into its
- * PARENT's slot and publish its own sizes there. */
+ * getpid(2), on every guest mmap. Invalidated wherever this process's slot or
+ * identity can change (own_slot_set): where the slot is adopted, registered
+ * or given up, and at a fork, whose child would otherwise inherit a pointer
+ * into its PARENT's slot and publish its own sizes there. */
 static struct ProcEnt *g_mem_ent;
+
+static void own_slot_set(int slot) {
+    __atomic_store_n(&g_own_slot, slot, __ATOMIC_RELEASE);
+    g_mem_ent = NULL;
+}
 
 /* A free slot, claimed for a process that does not exist yet. The pid field
  * takes a sentinel that no scan will match, and the entry is cleared here --
@@ -3066,8 +3078,7 @@ void proctab_release(int slot) {
  * before we run a guest instruction, it names us, for the signals we send
  * before our parent has published it (proctab_ident). */
 void proctab_slot_adopt(int slot) {
-    g_own_slot = slot;
-    g_mem_ent = NULL;
+    own_slot_set(slot);
     /* Our blocked set is ours to publish from here, in our slot -- the
      * thread's inherited place is its parent's. */
     g_tls.sigmask_pub = g_tab && slot >= 0 && slot < g_tab_n ? &g_tab[slot].sigblk : NULL;
@@ -3123,10 +3134,11 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
      * reservation our parent made -- it publishes that, concurrently with us --
      * must use it, or the search below would miss it and claim a second slot
      * for the same pid. */
-    if (slot < 0 && pid == (s32)getpid() && g_own_slot >= 0 && g_own_slot < g_tab_n) {
-        s32 cur = __atomic_load_n(&g_tab[g_own_slot].pid, __ATOMIC_ACQUIRE);
-        if (cur == pid)              slot = g_own_slot;
-        else if (cur == PT_RESERVED) { slot = g_own_slot; reserved = 1; }
+    int mine = own_slot();
+    if (slot < 0 && pid == (s32)getpid() && mine >= 0 && mine < g_tab_n) {
+        s32 cur = __atomic_load_n(&g_tab[mine].pid, __ATOMIC_ACQUIRE);
+        if (cur == pid)              slot = mine;
+        else if (cur == PT_RESERVED) { slot = mine; reserved = 1; }
     }
     if (slot < 0)
         for (int i = 0, n = slots_used(); i < n; i++)
@@ -3277,7 +3289,7 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
         }
     /* Built: publish the slot under its real pid (see the claim above). */
     if (claimed || reserved) __atomic_store_n(&e->pid, pid, __ATOMIC_RELEASE);
-    if (pid == (s32)getpid()) { g_own_slot = slot; g_mem_ent = NULL; }
+    if (pid == (s32)getpid()) own_slot_set(slot);
 }
 
 void proctab_register(s32 pid, const char *cmd, u32 len,
@@ -3350,7 +3362,7 @@ static void zombie_final(struct ProcEnt *e) {
 void proctab_unregister(s32 pid) {
     if (!g_tab || pid <= 0) return;
     int own = pid == (s32)getpid();
-    if (own) { g_own_slot = -1; g_mem_ent = NULL; }
+    if (own) own_slot_set(-1);
     for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
             if (own) zombie_final(&g_tab[i]);
@@ -3814,20 +3826,19 @@ static struct ProcEnt *entry_of(s32 pid) {
     return NULL;
 }
 
-/* Our own entry, which may still be the reservation our parent made rather than
- * a published slot -- it publishes that concurrently with us running, so a
- * search by pid can miss it. Reaching it anyway is the point of the
- * reservation: a process that unshares the moment it starts can still record
- * the namespace where its parent will look to write its maps. */
-/* sig_tls_prewarm's share (signal.c): the capture handler charges a reap of
- * its own (helper_charge), whose publication looks our slot up. */
-void proctab_tls_prewarm(void) { (void)*(volatile int *)&g_own_slot; }
-
+/* Our own entry, from any thread of ours: it may still be the reservation our
+ * parent made rather than a published slot -- it publishes that concurrently
+ * with us running, so a search by pid can miss it. Reaching it anyway is the
+ * point of the reservation: a process that unshares the moment it starts can
+ * still record the namespace where its parent will look to write its maps.
+ * Async-signal-safe: the capture handler charges a reap of its own
+ * (helper_charge), whose publication comes here. */
 static struct ProcEnt *own_entry(void) {
     s32 me = (s32)getpid();
-    if (g_own_slot >= 0 && g_own_slot < g_tab_n) {
-        s32 cur = __atomic_load_n(&g_tab[g_own_slot].pid, __ATOMIC_ACQUIRE);
-        if (cur == me || cur == PT_RESERVED) return &g_tab[g_own_slot];
+    int slot = own_slot();
+    if (slot >= 0 && slot < g_tab_n) {
+        s32 cur = __atomic_load_n(&g_tab[slot].pid, __ATOMIC_ACQUIRE);
+        if (cur == me || cur == PT_RESERVED) return &g_tab[slot];
     }
     return entry_of(me);
 }
@@ -4303,7 +4314,7 @@ int proctab_setgroups_write(s32 pid, int deny, int *err) {
  * fork child for the chain it inherited (proctab_reserve zeroed the slot, and
  * the parent's concurrent register leaves a reservation's sub-record alone). */
 void proctab_fork_child(void) {
-    g_mem_ent = NULL;
+    own_slot_set(-1);   /* our parent's; ours is adopted, if there is one */
     /* A new process has reaped nothing: its RUSAGE_CHILDREN starts at zero,
      * and so does what is to be taken back out of it. */
     memset(&g_helper, 0, sizeof g_helper);

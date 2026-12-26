@@ -4402,6 +4402,11 @@ check_fixture persthread $'begins with 00000000\nthread: personality 00040000\nt
 # parent gets to write its entry of the registry (proctab.c, kid_has).
 # Self-checking.
 check_fixture ppidgone 'early=0' ARM64EMU_FORK_PUBLISH_DELAY=5 "late entry"
+# What another thread than the main one says of a new process reaches that
+# entry as well, before the parent has written it (proctab.c, g_own_slot): a
+# personality of its own, and a seccomp filter for the process. Self-checking.
+check_fixture lateentry $'a thread\'s personality: 00040000\nits filter for every thread: Seccomp 2\nanother\'s: 00200000\nthe first back to the process\'s: 00000000\nthe other\'s then: 00200000' \
+              ARM64EMU_FORK_PUBLISH_DELAY=100 "late entry"
 # A stop is told of by one SIGCHLD, however late it is collected: the native
 # tier sent another every half second (m30_parity.sh runs it there).
 # Self-checking.

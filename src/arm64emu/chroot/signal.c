@@ -927,7 +927,6 @@ void sig_tls_prewarm(void) {
     (void)*(volatile timer_t *)&g_kick_timer;
     (void)*(volatile s32 *)&g_tls.tid;                /* handlers read g_tls */
     bus_tls_prewarm();   /* mem.c: bus_catcher's g_bus_jb/g_bus_armed/g_bus_cpu */
-    proctab_tls_prewarm();   /* proctab.c: the slot a reap's charge publishes to */
 }
 
 static void host_catcher(int sig, siginfo_t *si, void *uctx);
