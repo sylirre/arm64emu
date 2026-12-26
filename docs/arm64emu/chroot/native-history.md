@@ -5771,6 +5771,35 @@ kernel 3.18 (Galaxy S7).
   - The suite with this milestone and the last: no failure on the Zenfone 10
     (kernel 5.15), the Pixel 5 (4.19) and the Galaxy S7 (3.18).
 
+- [x] **M129 — a registry entry in the middle of a write**
+  - `/proc/<pid>/cwd` of a process that was changing its directory was now and
+    then the directory's path on the host, on a machine with more to do than
+    CPUs. An entry of the registry is locked for a write, and a reader looked a
+    hundred times, a fraction of a microsecond: where the writer had lost its
+    CPU in the middle, there was no entry for it, and the host was asked
+    instead. It waits for the writer now, asleep, until that one is gone or
+    half a second is over, and an entry that stays locked is `ENOENT`, never
+    the host's answer.
+  - Two threads that changed the directory at once wrote it down in the order
+    they came by the lock, which was not always the kernel's: the entry could
+    name the first one's until the next `chdir`. The kernel is asked once more
+    after the write (`cwd_publish`).
+  - A parent killed while it wrote the entry of a fork's child left it locked,
+    and the changes the child made were not written down. The child takes the
+    lock over.
+  - The emulator's readers gave up as easily where `stat` was asked for, and
+    served an empty one, which this tier, run inside it, took for a process
+    that is gone. `ARM64EMU_PROCTAB_WRITE_DELAY` holds the writes in either
+    tier (fixture `procbusy`, m11).
+  - The suite with this milestone: no failure on the Zenfone 10 and the Pixel
+    5. One on the Galaxy S7, `ptrace stopdeath`, where the phone's own kernel
+    gave the odd answer: a tracee killed while it is at a call's entry is
+    stopped by a SIGSYS there for a moment, on its way to its end (3.18 shows
+    Android's filter the call that is not made any more, number -1), and the
+    test took that stop for the end. 65 of 800 such tracees were, with no
+    arm64emu at work, and none of 1600 killed in a stop of another kind. The
+    row passed when M18 was run again.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

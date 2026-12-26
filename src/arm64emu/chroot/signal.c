@@ -1673,7 +1673,7 @@ static int sig_probe_poscut(void) {
 }
 
 /* A delay knob's value in milliseconds: 0 (none) up to ten seconds. */
-static int sig_delay_env(const char *name) {
+int delay_env(const char *name) {
     const char *d = getenv(name);
     int ms = d ? atoi(d) : 0;
     return ms < 0 ? 0 : ms > 10000 ? 10000 : ms;
@@ -1685,8 +1685,8 @@ static void sig_probe_host(void) {
     if (g_sig_sicode_ok) g_sig_poscut = sig_probe_poscut();
     g_sig_nocld_ok = sig_probe_nocld();
     if (!g_sig_sicode_ok) g_sig_pnd_trust = sig_probe_procpnd();
-    g_sig_chld_delay = sig_delay_env("ARM64EMU_SIGCHLD_DELAY");
-    g_sig_cw_delay = sig_delay_env("ARM64EMU_SIGCHLD_WATCH_DELAY");
+    g_sig_chld_delay = delay_env("ARM64EMU_SIGCHLD_DELAY");
+    g_sig_cw_delay = delay_env("ARM64EMU_SIGCHLD_WATCH_DELAY");
 }
 
 /* ---- group stop ----------------------------------------------------------

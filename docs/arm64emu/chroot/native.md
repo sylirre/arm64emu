@@ -232,6 +232,22 @@ is ESRCH to `process_vm_readv`/`writev`, `pidfd_open` (M46) and the signal
 family, and `kill`'s group and broadcast forms reach only the guest processes
 in them (M85).
 
+The registry has an entry a process, with its directory, program, strings and
+ids for the others to read, and an entry is locked for the few copies of a
+write. Whoever finds it locked waits, asleep after a few looks, until the lock
+is off, the process that has it is found gone, or half a second is over
+(`procreg.c`, "an entry's lock, and the wait for it"): a writer that a busy
+machine takes the CPU from there is back only at its next turn. A reader that
+has nothing even then answers `ENOENT`, as for a process that is gone, and never
+passes on what the host has of it, which is this program's name and paths the
+guest does not know. The process whose entry it is takes the lock over: a fork's
+child does, from a parent that was killed in the middle of writing the child's
+entry. What a `chdir` writes down is the directory as the kernel names it, and
+the kernel is asked once more after the write (`dispatch.c`, `cwd_publish`),
+since two threads that change it at once may come to write in another order than
+the kernel took them in. `procbusy` checks all this, in M11 with every write
+held (`ARM64EMU_PROCTAB_WRITE_DELAY`).
+
 The walk asks the host about every component: a guest path of n components
 is n readlinks, each walking every component before its own again (a GETATTR
 per component in a FUSE container, an SELinux check per component on

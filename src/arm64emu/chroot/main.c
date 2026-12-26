@@ -341,6 +341,12 @@ static void help(void) {
                         "milliseconds before it takes its entry of the "
                         "guest-PID registry over: its parent must find in "
                         "/proc all that it inherits meanwhile."},
+        {"ARM64EMU_PROCTAB_WRITE_DELAY=MS", "Hold every write of an entry of "
+                        "the guest-PID registry MS milliseconds before it is "
+                        "over, as a busy host holds one it preempts there: "
+                        "whoever reads /proc/<pid> of the process that "
+                        "writes, or forks, meanwhile must wait for the end of "
+                        "it."},
         {"ARM64EMU_SICODE_FORCE_KNOWN","Send the emulator's own signals between "
                         "processes with si_codes of a layout the kernel knows "
                         "only (the tier a host that cannot carry a private "
@@ -488,7 +494,8 @@ static void help(void) {
                  "reads these of the ones above too: "
                  "ARM64EMU_PROCSTAT_FORCE_SYNTH, ARM64EMU_OVERFLOWID_FORCE_SYNTH, "
                  "ARM64EMU_PROCSYNTH_FORCE_STAT_DENY, ARM64EMU_NETLINK_FORCE_BLOCK, "
-                 "ARM64EMU_PROCTAB_FORCE_FILE, ARM64EMU_SHM_FORCE_FILE, "
+                 "ARM64EMU_PROCTAB_FORCE_FILE, ARM64EMU_PROCTAB_WRITE_DELAY, "
+                 "ARM64EMU_SHM_FORCE_FILE, "
                  "ARM64EMU_TERMIOS2_FORCE_DENY, ARM64EMU_TCSETSF_FORCE_DENY, "
                  "ARM64EMU_TIOCGSID_FORCE_DENY and ARM64EMU_TTYIOCTL_FORCE_DENY:",
               w, 2, 0);

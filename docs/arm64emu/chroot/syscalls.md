@@ -2216,15 +2216,23 @@ then make the consequences the caller depends on true:
   recycled the number onto an unrelated same-uid process the guest could read
   its `/proc` and signal it. It is read through the entry's seqlock, since a
   64-bit field is two stores on a 32-bit host and a torn one would call a
-  running guest process stale. A fork child's entry is a copy of its parent's
-  that the parent writes *before* the fork, its siblings held, into a slot it
-  reserves, so that `/proc` shows the child whole from its first moment and what
-  the child changes from then on stands (`proctab.c`, *"a slot from the fork to
-  the child"*; `CLONE_NEWUSER` above). It used to be written after the fork, the
-  child running meanwhile: a `chdir` the child made first was overwritten with
-  the directory it had begun in, and `/proc/<pid>/cwd` kept that for as long as
-  the child stayed where it was; and one a sibling thread of the parent made in
-  between left the entry naming a directory the child had never been in
+  running guest process stale. A reader that comes in the middle of a write
+  waits for its end: a few looks, then short sleeps, until the process is found
+  gone or half a second is over (`ent_look`), since a writer that a busy host
+  takes the CPU from there is back only at its next turn. The readers of the
+  memory figures used to look eight times and no more, and `/proc/<pid>/stat` of
+  a busy guest came back empty now and then
+  (`tests/arm64emu/chroot/fixtures/procbusy.c`, run with every write held as
+  well: `ARM64EMU_PROCTAB_WRITE_DELAY`). A fork child's entry is a copy of its
+  parent's that the parent writes *before* the fork, its siblings held, into a
+  slot it reserves, so that `/proc` shows the child whole from its first moment
+  and what the child changes from then on stands (`proctab.c`, *"a slot from the
+  fork to the child"*; `CLONE_NEWUSER` above). It used to be written after the
+  fork, the child running meanwhile: a `chdir` the child made first was
+  overwritten with the directory it had begun in, and `/proc/<pid>/cwd` kept
+  that for as long as the child stayed where it was; and one a sibling thread of
+  the parent made in between left the entry naming a directory the child had
+  never been in
   (`tests/arm64emu/chroot/fixtures/forkcwd.c`). Free slots are taken first-fit and
   the table keeps a high-water mark of the ones ever used, counted before a
   pid is published in one, and every search for a pid stops there: an entry
@@ -2258,8 +2266,8 @@ then make the consequences the caller depends on true:
   files, `status`, `stat`, `comm`, `personality`, are that thread's host
   file, rewritten like any other; `proc_self_tail` does the same for our own
   threads; `tests/arm64emu/chroot/fixtures/proctid.c`), and a registry
-  lookup that comes up dry — the entry is mid-rewrite, or its process raced
-  away — yields an empty file, or `ENOENT` for `exe`/`cwd`, as the kernel does
+  lookup that comes up dry — a write of the entry did not end, or its process
+  raced away — yields an empty file, or `ENOENT` for `exe`/`cwd`, as the kernel does
   for a process whose data is gone. Falling through on either would hand the
   guest the host file, which for a guest process describes the *emulator*: its
   command line, its binary path, and its entire environment. **This process's

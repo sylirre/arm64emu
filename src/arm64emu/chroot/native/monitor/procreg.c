@@ -169,6 +169,7 @@ static int slot_of(int pid) {
  * process's read of the same pid and the registry's starttime checks would
  * misjudge the child as stale. The relative form is never intercepted. */
 static int g_hide_zombies; /* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE */
+static int g_write_delay;  /* ARM64EMU_PROCTAB_WRITE_DELAY, in milliseconds */
 
 /* What the callers below read of /proc/<pid>/stat: the state letter, the number
  * of threads, and the starttime, which is the answer -- 0 where there is no
@@ -537,6 +538,11 @@ void cng_procreg_init(const char *shared_key) {
      * (cng_procreg_hidden_zombie). */
     if (cng_broker_env("ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE"))
         g_hide_zombies = 1;
+    /* ARM64EMU_PROCTAB_WRITE_DELAY=MS: every write of an entry is held for MS
+     * milliseconds before its count is even again (seq_release). */
+    const char *hold = cng_broker_env("ARM64EMU_PROCTAB_WRITE_DELAY");
+    while (hold && *hold >= '0' && *hold <= '9' && g_write_delay < 10000)
+        g_write_delay = g_write_delay * 10 + (*hold++ - '0');
     /* ARM64EMU_PROCTAB_FORCE_NONE=1: behave as if the table could not be mapped at all.
      * That degraded tier is what every /proc answer has to survive — a host
      * without memfd, a full table — and a working host never reaches it on its
@@ -570,26 +576,101 @@ void cng_procreg_init(const char *shared_key) {
     cng_g_procreg_backing = CNG_PROCREG_B_ANON;
 }
 
-/* Begin a seqlock write: CAS the count even -> odd. A child's slot can see two
- * writers — the parent publishing the fork while the child already publishes
- * its own exec — and interleaved plain stores could leave a torn payload
- * behind an even count. With the CAS the loser backs off (its data is the
- * older of the two). Returns the odd count, or 0 when the spin runs out. */
-static u32 seq_acquire(struct proc_ent *e, int spins) {
-    for (int t = 0; t < spins; t++) {
-        u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
-        if (!(s & 1) &&
-            __atomic_compare_exchange_n(&e->seq, &s, s + 1, 0,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            return s + 1; /* even + 1: never 0 */
+/* ---- an entry's lock, and the wait for it ---------------------------------
+ *
+ * A write holds the entry's count odd for a few copies, with no system call
+ * among them, so whoever finds it odd finds it even again a few looks later --
+ * unless the writer lost its CPU in the middle, which a busy machine does to
+ * one now and then, and for as long as its next turn is off. Looks alone are no
+ * use then, and on the writer's own CPU they are what keeps it from going on:
+ * the rest of the wait is slept. (A hundred looks was all a reader gave it, a
+ * fraction of a microsecond, and what it did not get was answered by the host:
+ * /proc/<pid>/cwd of a process that had just forked or changed directory could
+ * be the directory's path on the host.)
+ *
+ * It ends all the same: where the writer is gone, for one killed there never
+ * comes back, and about half a second on where it is not, for one stopped there
+ * may be long about it. A reader has no answer then, and says of the process
+ * what a kernel says of one that is gone; never what the host has of it, which
+ * is another program's name and paths the guest does not know. Whoever the
+ * entry is of takes the lock from who has it (seq_own). */
+#define SEQ_LOOKS 512 /* bare ones, */
+#define SEQ_NAPS  400 /* naps of 200 us, */
+#define SEQ_LONG  400 /* and naps of 1 ms */
+
+/* Is there to be a look number `t`, after whatever pause that takes? `pid` is
+ * the process whose write it is, or 0 where that is not known. */
+static int seq_look(int t, int pid) {
+    if (t < SEQ_LOOKS) {
         __asm__ volatile("yield");
+        return 1;
+    }
+    int zombie;
+    t -= SEQ_LOOKS;
+    if (t >= SEQ_NAPS + SEQ_LONG ||
+        (pid && t % 16 == 15 &&
+         (!cng_proc_starttime(pid, &zombie) || zombie)))
+        return 0;
+    struct cng_timespec nap = {0, t < SEQ_NAPS ? 200000 : 1000000};
+    CNG_SYS(__NR_nanosleep, &nap, 0, 0, 0, 0, 0);
+    return 1;
+}
+
+/* Begin a write, if nobody else is at one: CAS the count even -> odd. A child's
+ * slot can see two writers — the parent publishing the fork while the child
+ * already publishes its own exec — and interleaved plain stores could leave a
+ * torn payload behind an even count. Returns the odd count, or 0. */
+static u32 seq_try(struct proc_ent *e) {
+    u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if ((s & 1) ||
+        !__atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE,
+                                     __ATOMIC_RELAXED))
+        return 0;
+    __atomic_thread_fence(__ATOMIC_RELEASE); /* odd before what is written */
+    return s + 1; /* even + 1: never 0 */
+}
+
+/* The same once whoever is at one is done -- process `pid`, or 0 (seq_look) --
+ * or 0 when the wait is over. */
+static u32 seq_acquire(struct proc_ent *e, int pid) {
+    for (int t = 0; seq_look(t, pid); t++) {
+        u32 s = seq_try(e);
+        if (s)
+            return s;
     }
     return 0;
 }
 
+/* ...and for an entry that is the caller's to write -- its own, or one in a
+ * slot it has just taken: where the wait is over, the lock is taken from who
+ * has it, and the count goes on from there, odd. That is somebody who was
+ * killed in the middle, as a rule. One who comes back after all finds the
+ * count another's, and leaves it (seq_release). */
+static u32 seq_own(struct proc_ent *e, int pid) {
+    for (;;) {
+        u32 s = seq_acquire(e, pid);
+        if (s)
+            return s;
+        s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+        if ((s & 1) &&
+            __atomic_compare_exchange_n(&e->seq, &s, s + 2, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            return s + 2;
+        }
+    }
+}
+
 static void seq_release(struct proc_ent *e, u32 odd) {
+    if (g_write_delay) { /* held, as a busy machine holds who it preempts */
+        struct cng_timespec hold = {g_write_delay / 1000,
+                                    g_write_delay % 1000 * 1000000L};
+        CNG_SYS(__NR_nanosleep, &hold, 0, 0, 0, 0, 0);
+    }
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&e->seq, odd + 1, __ATOMIC_RELAXED); /* even: write done */
+    /* Even: the write is done. */
+    __atomic_compare_exchange_n(&e->seq, &odd, odd + 1, 0, __ATOMIC_RELAXED,
+                                __ATOMIC_RELAXED);
 }
 
 /* Take slot `i` from `want` for `pid`, clearing the previous occupant's
@@ -610,13 +691,13 @@ static void seq_release(struct proc_ent *e, u32 odd) {
  * zero. The pid itself is still published by one CAS, which is what keeps a
  * forking parent and an exec'ing child converging on the same slot.
  *
- * A slot whose owner was killed mid-write has an odd count nobody will clear;
- * taking it without the lock is what the publish path's own recovery does, and
- * leaves that (already degenerate) case no worse than before. Returns the entry,
- * or 0 if the CAS was lost. */
-static struct proc_ent *slot_take(int i, s32 want, int pid) {
+ * A slot whose owner was killed mid-write has an odd count nobody else will
+ * clear: it is taken over with the slot (seq_own), or whoever has the slot now
+ * could not be written down in it before its next exec. Returns 0 if the CAS
+ * was lost. */
+static int slot_take(int i, s32 want, int pid) {
     struct proc_ent *e = &g_tab->ent[i];
-    u32 s = seq_acquire(e, 1024);
+    u32 s = seq_try(e);
     s32 exp = want;
     if (!__atomic_compare_exchange_n(&g_tab->pid[i], &exp, (s32)pid, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
@@ -624,11 +705,26 @@ static struct proc_ent *slot_take(int i, s32 want, int pid) {
             seq_release(e, s);
         return 0;
     }
+    if (!s)
+        s = seq_own(e, want);
     __atomic_store_n(&e->start, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->ended, 0u, __ATOMIC_RELAXED);
-    if (s)
-        seq_release(e, s);
-    return e;
+    seq_release(e, s);
+    return 1;
+}
+
+/* The entry to go on with, slot `i` having been taken for `pid`: a fork's two
+ * halves may each have taken one, neither seeing the other's yet, and a process
+ * has one entry, the first, which is the one every lookup finds. What the child
+ * said of itself in a second one nobody would read. */
+static struct proc_ent *slot_settle(int i, int pid) {
+    int first = scan_for(pid);
+    if (first < 0 || first == i)
+        return &g_tab->ent[i];
+    s32 ours = (s32)pid;
+    __atomic_compare_exchange_n(&g_tab->pid[i], &ours, 0, 0, __ATOMIC_ACQ_REL,
+                                __ATOMIC_RELAXED);
+    return &g_tab->ent[first];
 }
 
 /* Our slot: the one already holding `pid`, else a free one, else one whose
@@ -646,17 +742,15 @@ static struct proc_ent *slot_for(int pid) {
     for (int i = 0; i < g_tab_n; i++) {
         if (__atomic_load_n(&g_tab->pid[i], __ATOMIC_ACQUIRE) != 0)
             continue;
-        struct proc_ent *e = slot_take(i, 0, pid);
-        if (e)
-            return e;
+        if (slot_take(i, 0, pid))
+            return slot_settle(i, pid);
     }
     for (int i = 0; i < g_tab_n; i++) {
         s32 dead = __atomic_load_n(&g_tab->pid[i], __ATOMIC_ACQUIRE);
         if (dead <= 0 || cng_proc_starttime(dead, 0) != 0)
             continue;
-        struct proc_ent *e = slot_take(i, dead, pid);
-        if (e)
-            return e;
+        if (slot_take(i, dead, pid))
+            return slot_settle(i, pid);
     }
     return 0; /* full: this process stays invisible (host passthrough) */
 }
@@ -719,17 +813,7 @@ void cng_procreg_publish(char **argv, char **envp, const void *auxv,
     if (auxv_len > CNG_PROCREG_AUXV)
         auxv_len = CNG_PROCREG_AUXV;
 
-    u32 s = seq_acquire(e, 1 << 20);
-    if (!s) {
-        /* A writer died inside its window (only the forking parent ever
-         * writes another process's slot). We own this pid, the dead writer's
-         * data is stale either way: reset the count and take the lock. */
-        u32 cur = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->seq, (cur | 1) + 1, __ATOMIC_RELAXED);
-        s = seq_acquire(e, 1 << 20);
-        if (!s)
-            return;
-    }
+    u32 s = seq_own(e, 0);
     e->start = start;
     __atomic_store_n(&e->held1, cng_held_published(), __ATOMIC_RELAXED);
     __atomic_store_n(&e->ended, 0u, __ATOMIC_RELAXED); /* a new program's */
@@ -750,10 +834,78 @@ void cng_procreg_publish(char **argv, char **envp, const void *auxv,
     seq_release(e, s);
 }
 
+/* Slot `slot`'s entry, which is `pid`'s, into *out, and in *start the starttime
+ * it is stamped with. 0 where the slot is another process's by now, or a write
+ * to the entry does not end. `gone`: the process is no more, so what it was
+ * writing nobody will finish, and the entry is read as it was left. */
+static int ent_read(int slot, int pid, struct cng_procsnap *out, u64 *start,
+                    int gone) {
+    struct proc_ent *e = &g_tab->ent[slot];
+    int other = pid == (int)sys_getpid() ? 0 : pid;
+    for (int t = 0; seq_look(t, other); t++) {
+        u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+        if ((s1 & 1) && !gone)
+            continue; /* writer active */
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_tab->pid[slot], __ATOMIC_RELAXED) != pid)
+            return 0; /* slot recycled under us */
+        *start = e->start;
+        u32 cl = e->cmd_len, el = e->env_len, al = e->auxv_len;
+        u32 xl = e->exe_len, wl = e->cwd_len;
+        if (cl > CNG_PROCREG_CMDLINE)
+            cl = CNG_PROCREG_CMDLINE;
+        if (el > CNG_PROCREG_ENVIRON)
+            el = CNG_PROCREG_ENVIRON;
+        if (al > CNG_PROCREG_AUXV)
+            al = CNG_PROCREG_AUXV;
+        if (xl > CNG_PROCREG_PATH)
+            xl = CNG_PROCREG_PATH;
+        if (wl > CNG_PROCREG_PATH)
+            wl = CNG_PROCREG_PATH;
+        memcpy(out->cmd, e->cmd, cl);
+        memcpy(out->env, e->env, el);
+        memcpy(out->auxv, e->auxv, al);
+        memcpy(out->exe, e->exe, xl);
+        memcpy(out->cwd, e->cwd, wl);
+        out->args = e->args;
+        out->ids = e->ids;
+        u32 ng = e->ngroups;
+        if (ng > CNG_PROCREG_GROUPS)
+            ng = CNG_PROCREG_GROUPS;
+        memcpy(out->groups, e->groups, ng * sizeof *out->groups);
+        out->ngroups = ng;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s1)
+            continue; /* torn read: retry */
+        out->cmd_len = cl;
+        out->env_len = el;
+        out->auxv_len = al;
+        out->exe_len = (u16)xl;
+        out->cwd_len = (u16)wl;
+        return 1;
+    }
+    return 0;
+}
+
+/* Is `pid`'s slot stamped with `start`, and not in the middle of a write? */
+static int fork_published(int pid, u64 start) {
+    int i = slot_of(pid);
+    if (i < 0)
+        return 0;
+    struct proc_ent *e = &g_tab->ent[i];
+    u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1)
+        return 0;
+    u64 st = __atomic_load_n(&e->start, __ATOMIC_ACQUIRE);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return st == start && __atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1;
+}
+
 /* Copy the forking process's entry into its child's slot: the parent's job,
- * done once its clone returns, and the child's fallback when the parent does
- * not get there (cng_procreg_fork_child). */
-static void fork_copy(int forker, int child) {
+ * done once its clone returns, and the child's own (`mine`) when the parent
+ * does not get there (cng_procreg_fork_child), or got no further than half of
+ * it: one killed in the middle leaves the entry stamped, and locked. */
+static void fork_copy(int forker, int child, int mine) {
     if (!g_tab || forker <= 0 || child <= 0)
         return;
     /* The child may not be scheduled yet, but its stat file exists the moment
@@ -766,20 +918,29 @@ static void fork_copy(int forker, int child) {
      * leave it. That is asked again once the lock is ours, since it may have
      * been written in between. Failing to take the lock means the same thing
      * (the child is the only other writer of its slot), so back off there
-     * too. */
+     * too.
+     *
+     * A child whose parent is gone has no starttime to know the parent's entry
+     * by. It is the parent's all the same, by its pid: nobody else has been
+     * given that number since the fork. */
     struct cng_procsnap snap;
-    if (!cng_procreg_get(forker, &snap))
+    u64 was;
+    int zombie, fi = slot_of(forker);
+    int gone = mine && (!cng_proc_starttime(forker, &zombie) || zombie);
+    if (fi < 0 || !(gone ? ent_read(fi, forker, &snap, &was, 1) && was
+                         : cng_procreg_get(forker, &snap)))
         return; /* the forker is not registered: nothing to inherit */
     u64 start = cng_proc_starttime(child, 0);
     struct proc_ent *e = slot_for(child);
     if (!e)
         return;
-    if (start && __atomic_load_n(&e->start, __ATOMIC_ACQUIRE) == start)
+    if (mine ? fork_published(child, start)
+             : start && __atomic_load_n(&e->start, __ATOMIC_ACQUIRE) == start)
         return;
-    u32 s = seq_acquire(e, 4096);
+    u32 s = mine ? seq_own(e, forker) : seq_acquire(e, child);
     if (!s)
         return;
-    if (start && e->start == start) {
+    if (!mine && start && e->start == start) {
         seq_release(e, s);
         return;
     }
@@ -787,11 +948,8 @@ static void fork_copy(int forker, int child) {
     /* The held numbers as the forker has them: the child's memory, and its
      * descriptor table, are copies of the forker's (and the child publishes
      * its own copy once it runs, cng_held_fork_child's caller). */
-    int fi = slot_of(forker);
     __atomic_store_n(&e->held1,
-                     fi >= 0 ? __atomic_load_n(&g_tab->ent[fi].held1,
-                                               __ATOMIC_RELAXED)
-                             : 0,
+                     __atomic_load_n(&g_tab->ent[fi].held1, __ATOMIC_RELAXED),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&e->ended, 0u, __ATOMIC_RELAXED); /* the forker's own */
     e->cmd_len = snap.cmd_len;
@@ -816,32 +974,18 @@ static void fork_copy(int forker, int child) {
 }
 
 void cng_procreg_fork(int child) {
-    fork_copy((int)sys_getpid(), child);
-}
-
-/* Is `pid`'s slot stamped with `start`, and not in the middle of a write? */
-static int fork_published(int pid, u64 start) {
-    int i = slot_of(pid);
-    if (i < 0)
-        return 0;
-    struct proc_ent *e = &g_tab->ent[i];
-    u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
-    if (s1 & 1)
-        return 0;
-    u64 st = __atomic_load_n(&e->start, __ATOMIC_ACQUIRE);
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return st == start && __atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1;
+    fork_copy((int)sys_getpid(), child, 0);
 }
 
 /* Wait for the parent's copy rather than write one of our own alongside it:
  * the two halves would each claim a free slot as often as not, since neither
- * would yet see the other's, and leave the process holding two. A parent the
- * scheduler gets back to is what is waited for — first by yielding to it,
+ * would yet see the other's, and one be given up again (slot_settle). A parent
+ * the scheduler gets back to is what is waited for — first by yielding to it,
  * then in 1 ms naps up to about a tenth of a second. One that will not be
  * coming (it died, a stop holds it longer than that, or the registry had no
  * slot for us) leaves the copy to us. The bound is only the price of that
  * last case, never what correctness rests on: a copy of our own is still
- * the right one, it just risks a second slot. */
+ * the right one. */
 #define FORK_WAIT_YIELDS 64
 #define FORK_WAIT_NAPS   100
 
@@ -873,7 +1017,7 @@ static void fork_wait(int forker) {
         struct cng_timespec nap = {0, 1000000};
         CNG_SYS(__NR_nanosleep, &nap, 0, 0, 0, 0, 0);
     }
-    fork_copy(forker, me);
+    fork_copy(forker, me, 1);
 }
 
 void cng_procreg_fork_child(int forker) {
@@ -885,34 +1029,25 @@ void cng_procreg_fork_child(int forker) {
     cng_procreg_set_ids();
 }
 
-void cng_procreg_set_cwd(const char *cwd_guest) {
-    if (!g_tab)
-        return;
+/* Our own slot locked for a write, for the small updates below; 0 when there
+ * is none. The lock is always had (seq_own): an update given up would leave
+ * what it was to say stale until the next change. */
+static struct proc_ent *own_write(u32 *s) {
     int slot = slot_of((int)sys_getpid());
     if (slot < 0)
-        return;
+        return 0;
     struct proc_ent *e = &g_tab->ent[slot];
-    u32 s = seq_acquire(e, 4096);
-    if (!s)
-        return; /* contended refresh: the next chdir writes the live value */
-    e->cwd_len = copy_path(e->cwd, CNG_PROCREG_PATH, cwd_guest);
-    seq_release(e, s);
+    *s = seq_own(e, 0);
+    return e;
 }
 
-/* Our own slot locked for a write, for the small updates below; 0 when there
- * is no slot or the lock could not be had. Every other writer of our slot
- * holds it for a few stores (only the forking parent ever writes another
- * process's), so the spin is long: a write given up leaves ids stale until
- * the next change. */
-static struct proc_ent *own_write(u32 *s) {
-    if (!g_tab)
-        return 0;
-    int slot = slot_of((int)sys_getpid());
-    if (slot < 0)
-        return 0;
-    struct proc_ent *e = &g_tab->ent[slot];
-    *s = seq_acquire(e, 1 << 20);
-    return *s ? e : 0;
+void cng_procreg_set_cwd(const char *cwd_guest) {
+    u32 s;
+    struct proc_ent *e = own_write(&s);
+    if (!e)
+        return;
+    e->cwd_len = copy_path(e->cwd, CNG_PROCREG_PATH, cwd_guest);
+    seq_release(e, s);
 }
 
 void cng_procreg_set_ids(void) {
@@ -1186,60 +1321,16 @@ int cng_procreg_pid_at(int i) {
 
 int cng_procreg_get(int pid, struct cng_procsnap *out) {
     int slot = slot_of(pid);
-    if (slot < 0)
+    u64 start;
+    if (slot < 0 || !ent_read(slot, pid, out, &start, 0))
         return 0;
-    struct proc_ent *e = &g_tab->ent[slot];
-    for (int tries = 0; tries < 100; tries++) {
-        u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
-        if (s1 & 1)
-            continue; /* writer active */
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&g_tab->pid[slot], __ATOMIC_RELAXED) != pid)
-            return 0; /* slot recycled under us */
-        u64 start = e->start;
-        u32 cl = e->cmd_len, el = e->env_len, al = e->auxv_len;
-        u32 xl = e->exe_len, wl = e->cwd_len;
-        if (cl > CNG_PROCREG_CMDLINE)
-            cl = CNG_PROCREG_CMDLINE;
-        if (el > CNG_PROCREG_ENVIRON)
-            el = CNG_PROCREG_ENVIRON;
-        if (al > CNG_PROCREG_AUXV)
-            al = CNG_PROCREG_AUXV;
-        if (xl > CNG_PROCREG_PATH)
-            xl = CNG_PROCREG_PATH;
-        if (wl > CNG_PROCREG_PATH)
-            wl = CNG_PROCREG_PATH;
-        memcpy(out->cmd, e->cmd, cl);
-        memcpy(out->env, e->env, el);
-        memcpy(out->auxv, e->auxv, al);
-        memcpy(out->exe, e->exe, xl);
-        memcpy(out->cwd, e->cwd, wl);
-        out->args = e->args;
-        out->ids = e->ids;
-        u32 ng = e->ngroups;
-        if (ng > CNG_PROCREG_GROUPS)
-            ng = CNG_PROCREG_GROUPS;
-        memcpy(out->groups, e->groups, ng * sizeof *out->groups);
-        out->ngroups = ng;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s1)
-            continue; /* torn read: retry */
-        /* A recycled pid would otherwise inherit the dead process's guest
-         * identity, and an unstamped slot has no incarnation to check against
-         * (cng_procreg_has treats it as invisible; agree with that). Our own
-         * entry is exempt: we know we are alive, and publish() may have
-         * recorded 0 where /proc was unreadable. */
-        if (pid != (int)sys_getpid() &&
-            (!start || start != cng_proc_starttime(pid, 0)))
-            return 0;
-        out->cmd_len = cl;
-        out->env_len = el;
-        out->auxv_len = al;
-        out->exe_len = (u16)xl;
-        out->cwd_len = (u16)wl;
-        return 1;
-    }
-    return 0;
+    /* A recycled pid would otherwise inherit the dead process's guest
+     * identity, and an unstamped slot has no incarnation to check against
+     * (cng_procreg_has treats it as invisible; agree with that). Our own
+     * entry is exempt: we know we are alive, and publish() may have
+     * recorded 0 where /proc was unreadable. */
+    return pid == (int)sys_getpid() ||
+           (start && start == cng_proc_starttime(pid, 0));
 }
 
 int cng_procreg_args(int pid, struct cng_procargs *out) {
@@ -1247,7 +1338,8 @@ int cng_procreg_args(int pid, struct cng_procargs *out) {
     if (slot < 0)
         return 0;
     struct proc_ent *e = &g_tab->ent[slot];
-    for (int tries = 0; tries < 100; tries++) {
+    int other = pid == (int)sys_getpid() ? 0 : pid;
+    for (int t = 0; seq_look(t, other); t++) {
         u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
         if (s1 & 1)
             continue; /* writer active */
@@ -1272,7 +1364,7 @@ int cng_procreg_cred(int pid, struct cng_procids *out, u32 *groups,
     int slot = slot_of(pid);
     if (slot >= 0) {
         struct proc_ent *e = &g_tab->ent[slot];
-        for (int tries = 0; tries < 100; tries++) {
+        for (int t = 0; seq_look(t, self ? 0 : pid); t++) {
             u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
             if (s1 & 1)
                 continue; /* writer active */

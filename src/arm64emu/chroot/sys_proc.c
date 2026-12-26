@@ -4050,12 +4050,7 @@ static void fork_gate_notice(s32 self, u32 g) {
 
 static int delay_env_ms(int *ms, const char *name) {
     int v = __atomic_load_n(ms, __ATOMIC_RELAXED);
-    if (v < 0) {
-        const char *d = getenv(name);
-        v = d ? atoi(d) : 0;
-        v = v < 0 ? 0 : v > 10000 ? 10000 : v;
-        __atomic_store_n(ms, v, __ATOMIC_RELAXED);
-    }
+    if (v < 0) __atomic_store_n(ms, v = delay_env(name), __ATOMIC_RELAXED);
     return v;
 }
 

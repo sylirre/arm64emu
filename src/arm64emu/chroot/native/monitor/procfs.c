@@ -1860,16 +1860,23 @@ int cng_procfs_open(const char *canon, long gflags, long *ret) {
     if (!kind)
         return 0;
 
-    /* The registry-backed files need a live entry; without one (registry
-     * unavailable, or the table was full) the host file is the better answer. */
+    /* The registry-backed files need a live entry. The host file is no answer
+     * in its place: it has arm64emu's own argv and exec-time environment.
+     *
+     * For ourselves the registry is a convenience, not the source: we ARE the
+     * process being described (and the host file is what is left where not
+     * even our stack can be read). Only another process's identity truly needs
+     * the table, and it had an entry a moment ago (synth_kind): without one now
+     * it has gone meanwhile, or cannot be asked, which a guest is told the same
+     * way (proc_self_fixup). */
     struct cng_procsnap snap;
-    if (kind == PF_CMDLINE || kind == PF_ENVIRON || kind == PF_AUXV) {
-        /* For ourselves the registry is a convenience, not the source: we ARE
-         * the process being described, and the host file — arm64emu's own
-         * argv and exec-time environment — is the one answer that is certainly
-         * wrong. Only another process's identity truly needs the table. */
-        if (!cng_procreg_get(pid, &snap) &&
-            !(pid == (int)sys_getpid() && self_snapshot(&snap)))
+    if ((kind == PF_CMDLINE || kind == PF_ENVIRON || kind == PF_AUXV) &&
+        !cng_procreg_get(pid, &snap)) {
+        if (pid != (int)sys_getpid()) {
+            *ret = -ENOENT;
+            return 1;
+        }
+        if (!self_snapshot(&snap))
             return 0;
     }
 

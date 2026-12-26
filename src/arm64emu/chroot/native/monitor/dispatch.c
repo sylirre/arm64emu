@@ -1007,6 +1007,7 @@ static int tracee_blocks(long nr, long a0, long a1) {
 #define PROC_MAGIC_HOST  2 /* already a host path; resolution is done */
 #define PROC_MAGIC_LONG  3 /* exe/cwd/root, whose expansion does not fit */
 #define PROC_MAGIC_GONE  4 /* our own cwd, removed: the name it had is put back */
+#define PROC_MAGIC_NOENT 5 /* exe or cwd of a process that cannot be asked */
 
 static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz,
                             int *gone);
@@ -1233,7 +1234,7 @@ static int proc_magic(char *cur, size_t sz) {
     int gone;
     long n = proc_self_fixup(link, tmp, sizeof tmp, &gone);
     if (n < 0)
-        return PROC_MAGIC_NONE;
+        return n == -ENOENT ? PROC_MAGIC_NOENT : PROC_MAGIC_NONE;
     if (gone && (size_t)n < sizeof tmp) { /* the walk pushes no more than it */
         tmp[n] = '\0';
         cng_strlcpy(cur, tmp, sz);
@@ -1575,12 +1576,15 @@ static int host_dir_guest(const char *hdir, char *gdir, size_t sz);
  * outside a chroot's new root.
  *
  * A removed one's name is what /proc has of it: where it was last, under the
- * name its parent has now. */
-__attribute__((noinline)) static size_t cwd_now(char *out, size_t sz,
-                                                int *gone) {
+ * name its parent has now.
+ *
+ * *moved says that the view had another name for it, and has this one now. */
+__attribute__((noinline)) static size_t cwd_ask(char *out, size_t sz, int *gone,
+                                                int *moved) {
     char host[CNG_PATH_MAX], real[CNG_PATH_MAX];
     size_t n = cng_fs_cwd(out, sz);
     long r = sys_getcwd(real, sizeof real);
+    *moved = 0;
     *gone = r == -ENOENT;
     if (n >= sz || (!*gone && (r <= 0 || real[0] != '/')))
         return n; /* not the host's to say, or "(unreachable)" */
@@ -1598,8 +1602,34 @@ __attribute__((noinline)) static size_t cwd_now(char *out, size_t sz,
     if (host_dir_guest(real, host, sizeof host) != 0)
         return n;
     cng_fs_set_cwd(cng_g_fs, host);
-    cng_procreg_set_cwd(host); /* /proc/<pid>/cwd */
+    *moved = 1;
     return cng_strlcpy(out, host, sz);
+}
+
+/* The directory we are in, `name`, published for /proc/<pid>/cwd -- and asked
+ * for again, until it is the one that was published. What is published last is
+ * to be where the process is, and two threads that change directory at once
+ * come here in either order: the one whose change was the first of the two
+ * could be the second to write, and its directory was the process's to
+ * everybody else until the next chdir. */
+__attribute__((noinline)) static void cwd_publish(const char *name) {
+    char was[CNG_PATH_MAX], now[CNG_PATH_MAX];
+    int gone, moved;
+    cng_strlcpy(now, name, sizeof now);
+    do {
+        cng_strlcpy(was, now, sizeof was);
+        cng_procreg_set_cwd(was);
+        cwd_ask(now, sizeof now, &gone, &moved);
+    } while (strcmp(was, now) != 0);
+}
+
+/* cwd_ask for a lookup: a name that is news to the view is to the registry. */
+static size_t cwd_now(char *out, size_t sz, int *gone) {
+    int moved;
+    size_t n = cwd_ask(out, sz, gone, &moved);
+    if (moved)
+        cwd_publish(out);
+    return n;
 }
 
 /* A fork child's own word on the directory it is in, for /proc/<pid>/cwd: its
@@ -1609,8 +1639,8 @@ __attribute__((noinline)) static size_t cwd_now(char *out, size_t sz,
  * then the other, and the fork may have been made between the two. */
 __attribute__((noinline)) static void fork_child_cwd(void) {
     char cwd[CNG_PATH_MAX];
-    int gone;
-    cwd_now(cwd, sizeof cwd, &gone);
+    int gone, moved;
+    cwd_ask(cwd, sizeof cwd, &gone, &moved);
     cng_procreg_set_cwd(cwd);
 }
 
@@ -1951,6 +1981,8 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
             if (scoped)
                 return -EXDEV;
         }
+        if (magic == PROC_MAGIC_NOENT)
+            return lim && lim->no_symlinks ? -ELOOP : -ENOENT;
         if (magic == PROC_MAGIC_LONG)
             return -ENAMETOOLONG;
         if (magic == PROC_MAGIC_GONE) {
@@ -3383,9 +3415,14 @@ static int may_be_mount_point(const char *gp) {
 /* /proc/<pid>/{exe,cwd,root} -> guest-visible link target. Our own process
  * answers from the live view; another guest process from the registry entry it
  * published (a host process never gets here — the path layer hides it). Returns
- * bytes written (no NUL, like readlink) or -1 if `canon` isn't one of these.
- * *gone says that it is our own cwd and has been removed, for the caller to
- * make " (deleted)" of; another process's is the name it last published. */
+ * bytes written (no NUL, like readlink), -1 if `canon` isn't one of these, or
+ * -ENOENT for one there is no such answer for: the process has gone since it
+ * was looked for, or its entry is in the middle of a write that does not end
+ * (procreg.c, "the wait for it"). That is what a kernel says of the links of a
+ * process that is gone; the host's own link names the monitor's program, or the
+ * directory by a path the guest does not know. *gone says that it is our own
+ * cwd and has been removed, for the caller to make " (deleted)" of; another
+ * process's is the name it last published. */
 static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz,
                             int *gone) {
     size_t pl = proc_pid_prefix(canon, 0);
@@ -3420,12 +3457,12 @@ static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz,
         } else {
             struct cng_procsnap snap;
             if (!cng_procreg_get((int)pid, &snap))
-                return -1;
+                return -ENOENT;
             unsigned n = rest[0] == 'e' ? snap.exe_len : snap.cwd_len;
             const char *src = rest[0] == 'e' ? snap.exe : snap.cwd;
             if (!n) {
                 if (rest[0] == 'e')
-                    return -1; /* no recorded exe: nothing safe to report */
+                    return -ENOENT; /* no recorded exe */
                 val = "/"; /* an empty cwd snapshot reads as the guest root —
                             * falling through would leak the host path */
             } else {
@@ -6324,6 +6361,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                 long fx = proc_self_fixup(canon, val, sizeof val, &gone);
                 if (fx >= 0)
                     return rl_target(val, fx, sizeof val, gone, a2, bufsiz);
+                if (fx == -ENOENT)
+                    return fx;
             }
         }
         /* A link2symlink entry presents as a regular file: readlink must fail
@@ -7689,7 +7728,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                 cng_fs_abscanon(cng_g_fs, gp, gc, sizeof gc) == 0) {
                 cng_fs_set_cwd(cng_g_fs, gc);
                 cng_fs_cwd(gc, sizeof gc);
-                cng_procreg_set_cwd(gc); /* /proc/<pid>/cwd */
+                cwd_publish(gc); /* /proc/<pid>/cwd */
             }
         }
         return r;
@@ -7719,7 +7758,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
                 host_dir_guest(hc, gc, sizeof gc) == 0) {
                 cng_fs_set_cwd(cng_g_fs, gc);
                 cng_fs_cwd(gc, sizeof gc);
-                cng_procreg_set_cwd(gc);
+                cwd_publish(gc);
             }
         }
         return r;

@@ -277,6 +277,10 @@ static void jc_clear(struct ProcEnt *e) {
     __atomic_store_n(&e->jc_hcons, 0, __ATOMIC_RELAXED);
 }
 
+static int g_write_delay;        /* ARM64EMU_PROCTAB_WRITE_DELAY, ms: every write
+                                  * held that long before it is over, as a busy
+                                  * machine holds one it preempts there */
+
 /* An entry's seqlocked bytes, taken for a write and let go. Its writers are
  * threads of one process -- a chdir under the task lock, a mapping change
  * under as_lock -- so they take turns, by a CAS from even to odd: two that
@@ -295,9 +299,47 @@ static void ent_write_begin(struct ProcEnt *e) {
     __atomic_thread_fence(__ATOMIC_RELEASE);   /* odd before what is written */
 }
 static void ent_write_end(struct ProcEnt *e) {
+    if (g_write_delay) {
+        struct timespec d = { g_write_delay / 1000, (long)(g_write_delay % 1000) * 1000000L };
+        while (nanosleep(&d, &d) != 0 && errno == EINTR) ;
+    }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELEASE);   /* even: write done */
 }
+
+/* A reader's wait for that: is it to look at process `pid`'s entry again, for
+ * the `t`th time, after what pause? Bare looks first, which see a writer that
+ * is at it to its end. One that lost its CPU in the middle -- a busy machine
+ * does that to one now and then, for as long as its next turn is off -- is out
+ * of their reach, and on its own CPU they are what keeps it from going on: the
+ * rest of the wait is slept. It ends where the process is gone, for one killed
+ * there never comes back, and about half a second on where it is not: one
+ * stopped there may be long about it. The caller has no answer then.
+ *
+ * Every reader of the bytes waits this way. The ones of the memory figures
+ * looked eight times and slept not at all, and what a reader of a busy guest's
+ * /proc/<pid>/stat got was an empty file, or the emulator's own sizes. */
+#define PT_SPINS 32                      /* bare looks, */
+#define PT_NAPS  1000                    /* naps of 50 us (and the timer's slack), */
+#define PT_LONG  400                     /* and naps of 1 ms */
+
+static char task_state(s32 pid);
+static int task_hidden(s32 pid);
+static int task_there(s32 pid);
+
+static int ent_look(int t, s32 pid) {
+    if (t < PT_SPINS) return 1;
+    t -= PT_SPINS;
+    if (t >= PT_NAPS + PT_LONG) return 0;
+    if (t % 32 == 31) {
+        char st = task_state(pid);
+        if (st ? st == 'Z' || st == 'X' : task_hidden(pid) || !task_there(pid))
+            return 0;
+    }
+    nanosleep(&(struct timespec){ 0, t < PT_NAPS ? 50000 : 1000000 }, NULL);
+    return 1;
+}
+
 /* The first write into a slot just claimed, whose last owner may have been
  * killed inside one of its own and left the count odd: on from there, never
  * back to a count the slot has had -- a reader that began on the last owner's
@@ -3009,6 +3051,7 @@ static int proctab_open_broker(const char *rootfs_key, size_t size) {
 
 void proctab_init(const char *rootfs_key) {
     size_t size = PROCTAB_SIZE;
+    g_write_delay = delay_env("ARM64EMU_PROCTAB_WRITE_DELAY");
     if (rootfs_key) {
         /* ARM64EMU_PROCTAB_FORCE_FILE skips the diskless broker for the named-file
          * tier below -- what a host with neither memfd_create nor abstract
@@ -3772,17 +3815,7 @@ int proctab_pgrp_visible(s32 pgid) {
 
 /* Snapshot the whole mutable payload (cmdline, environ, auxv, exe, cwd) for
  * `pid` via a seqlock read, then confirm the entry's starttime still matches
- * the live process. Returns 1 on a fresh hit, 0 on miss/stale.
- *
- * Retries spin first and then nap. A writer holds the entry odd across up to
- * ~6 KB of memcpy — far longer than bare retries take — so spinning alone gave
- * up on an ordinary concurrent register (any execve re-registers), and the
- * caller was left with no answer for a process that has one. The budget is
- * still bounded: an entry a killed writer left odd must not park a reader. */
-#define PT_SPINS 32                      /* bare retries before napping */
-#define PT_TRIES 96                      /* total, so <= 64 naps: ~3 ms worst case */
-#define PT_NAP_NS 50000
-
+ * the live process. Returns 1 on a fresh hit, 0 on miss/stale. */
 int proctab_get(s32 pid, struct ProcSnap *out) {
     if (!g_tab || pid <= 0) return 0;
     int slot = -1;
@@ -3790,9 +3823,7 @@ int proctab_get(s32 pid, struct ProcSnap *out) {
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) { slot = i; break; }
     if (slot < 0) return 0;
     struct ProcEnt *e = &g_tab[slot];
-    for (int tries = 0; tries < PT_TRIES; tries++) {
-        if (tries >= PT_SPINS)
-            nanosleep(&(struct timespec){ 0, PT_NAP_NS }, NULL);
+    for (int t = 0; ent_look(t, pid); t++) {
         u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
         if (s1 & 1) continue;                         /* writer active */
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -4409,7 +4440,7 @@ int proctab_mem_get(s32 pid, ProcMem *out) {
     if (!g_tab || pid <= 0) return 0;
     struct ProcEnt *e = entry_of(pid);
     if (!e) return 0;
-    for (int try = 0; try < 8; try++) {
+    for (int t = 0; ent_look(t, pid); t++) {
         u32 s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         if (s0 & 1) continue;                     /* a write is in progress */
         ProcMem tmp = e->mem;
@@ -4429,7 +4460,7 @@ int proctab_mem_get(s32 pid, ProcMem *out) {
 int proctab_image_of(s32 pid, u64 *start, u32 *image) {
     struct ProcEnt *e = entry_of(pid);
     if (!e) return 0;
-    for (int try = 0; try < 8; try++) {
+    for (int t = 0; ent_look(t, pid); t++) {
         u32 s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         if (s0 & 1) continue;                     /* a write is in progress */
         u64 st = e->start;

@@ -276,6 +276,29 @@ $pt_legs" "$(printf '%s\n' "$pt_got" | pt_cut)"
 fi
 rm -rf "$PT_ROOT"
 
+# A process that is changing what its /proc says as it is looked at: its
+# directory, or a child's entry that its fork is writing. The registry has an
+# entry a process, and a reader that came in the middle of a write to it waited
+# for no longer than a hundred looks take, then left the answer to the host:
+# /proc/<pid>/cwd was the directory's name there, whenever a busy machine had
+# taken the writer's CPU away just then. Two chdirs of two threads could be
+# written down the wrong way round as well, and a parent killed in the middle
+# of its child's entry left it locked for good. M30 runs this as the machine
+# is; here every write is held.
+PB_ROOT=$(mktemp -d)
+mkdir "$PB_ROOT/tmp"
+if guest_xlate_ready "busy registry entry leg" &&
+    guest_cc_report "$PB_ROOT/procbusy" tests/arm64emu/chroot/fixtures/procbusy.c; then
+    # shellcheck disable=SC2086  # $ARM64EMU_NATIVE_GUEST_BINDS is a deliberately split list
+    got=$(ARM64EMU_PROCTAB_WRITE_DELAY=10 run_t 120 $ARM64EMU_NATIVE_GUEST_BINDS \
+        -E TMPDIR=/tmp "$PB_ROOT" /procbusy 2>/dev/null)
+    check "a process in the middle of a write to its entry is waited for" \
+        "looked at as it changes its directory: 0 wrong of 48
+three threads changing it at once: 0 wrong of 40
+a parent killed as it forks: 0 wrong of 13" "$got"
+fi
+rm -rf "$PB_ROOT"
+
 # --- guest-shell scenarios -------------------------------------------------
 m11_ready=0
 if [ -n "$M11_ALPINE" ] && [ -x "$M11_ALPINE/bin/busybox" ]; then

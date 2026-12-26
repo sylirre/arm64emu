@@ -1860,6 +1860,7 @@ struct ProcSnap {
 };
 
 void proctab_init(const char *rootfs_key);                 /* once, in chroot_main() */
+int  delay_env(const char *name);    /* a delay knob's value, ms (signal.c) */
 void proctab_register(const char *cmd, u32 len,             /* ourselves: exec */
                       const char *exe, const char *cwd,
                       const char *env, u32 env_len,

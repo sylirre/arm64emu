@@ -4430,6 +4430,12 @@ check_fixture lateentry $'a thread\'s personality: 00040000\nits filter for ever
 # the child's own or not at all. Self-checking.
 check_fixture forkcwd $'a new child: cwd top, exe itself\nafter its chdir: one\nafter its fchdir: two\nand back: top\nafter its second thread\'s: one\na child in two, its own in one\nafter its exec: cwd one, word gone-on\na sibling changing it meanwhile: 0 wrong of 40' \
               ARM64EMU_FORK_PUBLISH_DELAY=10 "late entry" ARM64EMU_FORK_CHILD_DELAY=10 "late child"
+# What /proc says of a process that is writing its registry entry just then:
+# its reader waits for the end of the write, which on a busy machine may be
+# long in coming, and gave up at once -- a stat file with nothing in it. The
+# second row holds every write. Self-checking.
+check_fixture procbusy $'looked at as it changes its directory: 0 wrong of 48\nthree threads changing it at once: 0 wrong of 40\na parent killed as it forks: 0 wrong of 13' \
+              ARM64EMU_PROCTAB_WRITE_DELAY=10 "held writes"
 # A stop is told of by one SIGCHLD, however late it is collected: the native
 # tier sent another every half second (m30_parity.sh runs it there).
 # Self-checking.
