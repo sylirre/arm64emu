@@ -942,9 +942,13 @@ handler asks the kernel with a call only the filter in question traps.
   what the child wrote meanwhile (`monitor/vfork.c`): the child finds the
   private pages it has stored to in `/proc/self/pagemap` and hands them over
   through a shared box. Of a parent with other threads, which run on and store
-  things of their own, it is the calling thread's frames alone. What only a
-  shared address space would show (an mmap or an munmap in the child, a page
-  marked `MADV_WIPEONFORK` or `MADV_DONTFORK`) stays the child's.
+  things of their own, it is the calling thread's frames alone, and what the
+  child changed in them is told by a copy it takes before its program goes on:
+  one made in the parent, before the fork, has a neighbour's store between the
+  two for the child's. The calling thread's rseq area is left out, since the
+  kernel writes there which CPU a thread is on, in the child as in the parent.
+  What only a shared address space would show (an mmap or an munmap in the
+  child, a page marked `MADV_WIPEONFORK` or `MADV_DONTFORK`) stays the child's.
 - A fork copies the descriptor table, and in it whatever the monitor has open
   for another thread's call → a path call served in the handler, which is over
   soon, runs in a window the fork waits for the end of, and a descriptor held

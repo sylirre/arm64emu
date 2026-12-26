@@ -1241,6 +1241,12 @@ void cng_rseq_forget(void) {
         __atomic_store_n(&g_rseq[i].tid, 0, __ATOMIC_RELEASE);
 }
 
+unsigned long cng_rseq_area(unsigned long *len) {
+    int i = rseq_slot(sys_gettid());
+    *len = i < 0 ? 0 : g_rseq[i].len;
+    return i < 0 ? 0 : g_rseq[i].area;
+}
+
 int cng_rseq_fork_prepare(void) {
     return rseq_slot(sys_gettid());
 }

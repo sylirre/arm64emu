@@ -30,13 +30,18 @@
  * more go on running, as they do on a kernel, and what they store meanwhile must
  * not be undone by the child's older copy. For such a parent it is the frames
  * of the thread that called, VF_SNAP bytes from its stack pointer up, that are
- * carried, against a copy of them taken before the fork: that is where
- * posix_spawn's child writes, and a byte is stored only where the child changed
- * it.
+ * carried, against a copy of them: that is where posix_spawn's child writes, and
+ * a byte is stored only where the child changed it. The copy is the child's,
+ * taken before its program goes on. One that the parent took before the fork had
+ * what another thread stored between the two for the child's doing, and undid
+ * what that thread had stored since -- in the stacks of Go's goroutines, which
+ * lie side by side. Shared memory in that range is the parent's as it is.
  *
  * Not carried: what lies below the parent's stack pointer, which is nobody's
- * once it returns; a mapping the child makes, unmaps or protects; and the
- * monitor's own memory, which each of the two has for itself. */
+ * once it returns; a mapping the child makes, unmaps or protects; the
+ * monitor's own memory, which each of the two has for itself; and the calling
+ * thread's rseq area, where the kernel writes the CPU a thread is on: a
+ * kernel's vfork child has none, ours keeps the thread's until it execs. */
 #include "cng/loader.h"
 #include "cng/monitor.h"
 #include "cng/ownmap.h"
@@ -60,6 +65,10 @@ struct cng_vfbox {
     int many;           /* the parent has other threads: the snapshot counts */
     unsigned long sp;   /* the parent's */
     unsigned long snap; /* bytes of the snapshot */
+    unsigned long rseq; /* the calling thread's rseq area, and its length */
+    unsigned long rseq_len;
+    unsigned long tidp; /* CLONE_CHILD_SETTID's word, or 0, and what it held */
+    u32 tidwas;
     unsigned long fill;
     unsigned char own[1UL << 16]; /* the parent's page, for its comparison */
     unsigned char data[VF_DATA];  /* { address, length, bytes } ... */
@@ -81,23 +90,21 @@ static void vf_turn(struct cng_vfbox *b, int to) {
     CNG_SYS(__NR_futex, &b->turn, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
 }
 
-struct cng_vfbox *cng_vfork_begin(int vm, unsigned long sp) {
+struct cng_vfbox *cng_vfork_begin(unsigned long flags, unsigned long sp,
+                                  unsigned long tidp) {
     struct cng_vfbox *b =
         sys_mmap(0, sizeof *b, CNG_PROT_READ | CNG_PROT_WRITE,
                  CNG_MAP_SHARED | CNG_MAP_ANONYMOUS, -1, 0);
     if (b == CNG_MAP_FAILED || cng_is_err((long)b))
         return 0;
     b->parent = (int)sys_getpid();
-    b->vm = vm;
+    b->vm = (flags & CNG_CLONE_VM) != 0;
     b->sp = sp;
     b->many = cng_thread_count() > 1;
-    if (vm && b->many) {
-        /* As far up as there is a stack to copy. */
-        unsigned long n = VF_SNAP - (sp & (cng_page_size - 1));
-        while (n && cng_user_lookin(b->was, (void *)sp, n) < 0)
-            n = n > cng_page_size ? n - cng_page_size : 0;
-        b->snap = n;
-    }
+    b->rseq = cng_rseq_area(&b->rseq_len);
+    if ((flags & CNG_CLONE_CHILD_SETTID) &&
+        cng_user_lookin(&b->tidwas, (void *)tidp, sizeof b->tidwas) == 0)
+        b->tidp = tidp;
     return b;
 }
 
@@ -106,13 +113,28 @@ void cng_vfork_drop(struct cng_vfbox *b) {
         sys_munmap(b, sizeof *b);
 }
 
+/* ---- the child: what it has written -------------------------------------- */
+
+/* As far up as there is memory of the guest's to copy. */
+static void vf_snapshot(struct cng_vfbox *b) {
+    unsigned long pg = cng_page_size;
+    b->snap = VF_SNAP - (b->sp & (pg - 1));
+    while (b->snap && (cng_hits_monitor(b->sp, b->snap) ||
+                       cng_user_lookin(b->was, (void *)b->sp, b->snap) < 0))
+        b->snap = b->snap > pg ? b->snap - pg : 0;
+    /* The kernel has put the child's number in place already, for a parent
+     * that shares the memory to read. */
+    if (b->tidp >= b->sp && b->tidp + sizeof b->tidwas <= b->sp + b->snap)
+        memcpy(b->was + (b->tidp - b->sp), &b->tidwas, sizeof b->tidwas);
+}
+
 void cng_vfork_child(struct cng_vfbox *b) {
     struct cng_vfbox *old = g_box;
     g_box = b;
     cng_vfork_drop(old); /* our parent's, a vfork child itself */
+    if (b && b->vm && b->many)
+        vf_snapshot(b);
 }
-
-/* ---- the child: what it has written -------------------------------------- */
 
 struct vf_scan {
     struct cng_vfbox *b;
@@ -137,14 +159,27 @@ static void vf_hand(struct vf_scan *s) {
     b->fill = 0;
 }
 
+#define PM_PRESENT (1ULL << 63)
+#define PM_SHARED  (1ULL << 61) /* a file's, or shared memory */
+#define PM_ALONE   (1ULL << 56)
+static int pm_get(int fd, unsigned long at, u64 *e, unsigned long n) {
+    return sys_pread64(fd, e, n * 8, (long)(at / cng_page_size * 8)) ==
+           (long)(n * 8);
+}
+
 static void vf_send(struct vf_scan *s, unsigned long at, unsigned long len) {
     struct cng_vfbox *b = s->b;
     struct vf_rec r = {at, len};
+    u64 e;
     if (b->fill + sizeof r + len > VF_DATA)
         vf_hand(s);
     if (s->gone ||
         cng_user_copyin(b->data + b->fill + sizeof r, (void *)at, len) < 0)
         return;
+    if (b->many &&
+        (!memcmp(b->data + b->fill + sizeof r, b->was + (at - b->sp), len) ||
+         (s->pm >= 0 && pm_get(s->pm, at, &e, 1) && (e & PM_SHARED))))
+        return; /* as it was, or the parent's too */
     memcpy(b->data + b->fill, &r, sizeof r);
     b->fill += sizeof r + ((len + 15) & ~15UL);
 }
@@ -161,12 +196,26 @@ static void vf_note(struct vf_scan *s, unsigned long at) {
     b->fill += sizeof r;
 }
 
-#define PM_PRESENT (1ULL << 63)
-#define PM_SHARED  (1ULL << 61) /* a file's, or shared memory */
-#define PM_ALONE   (1ULL << 56)
-static int pm_get(int fd, unsigned long at, u64 *e, unsigned long n) {
-    return sys_pread64(fd, e, n * 8, (long)(at / cng_page_size * 8)) ==
-           (long)(n * 8);
+/* Of a parent with other threads, what [lo, hi) has of the snapshot's range. */
+static void vf_frames(struct vf_scan *s, unsigned long lo, unsigned long hi) {
+    struct cng_vfbox *b = s->b;
+    if (lo < b->sp)
+        lo = b->sp;
+    if (hi > b->sp + b->snap)
+        hi = b->sp + b->snap;
+    for (unsigned long at = lo, n; at < hi && !s->gone; at += n) {
+        n = 4096 - (at & 4095);
+        vf_send(s, at, n < hi - at ? n : hi - at);
+    }
+}
+/* The same where the pagemap does not say which memory is shared. */
+static int vf_private(unsigned long lo, unsigned long hi, const char *perms,
+                      const char *path, void *ctx) {
+    struct vf_scan *s = ctx;
+    (void)path;
+    if (perms[3] == 'p')
+        vf_frames(s, lo, hi);
+    return s->gone || hi >= s->b->sp + s->b->snap;
 }
 
 static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
@@ -235,12 +284,12 @@ void cng_vfork_flush(int done) {
         return;
     struct vf_scan s = {b, -1, 0, VF_BLIND};
     b->fill = 0;
-    if (b->vm && b->many) {
-        for (unsigned long at = 0; at < b->snap && !s.gone; at += 4096)
-            vf_send(&s, b->sp + at, b->snap - at < 4096 ? b->snap - at : 4096);
-    } else if (b->vm) {
+    if (b->vm) {
         s.pm = vf_pagemap(b);
-        cng_maps_walk_perms(vf_seen, &s);
+        if (b->many && s.pm >= 0)
+            vf_frames(&s, b->sp, b->sp + b->snap);
+        else
+            cng_maps_walk_perms(b->many ? vf_private : vf_seen, &s);
         if (s.pm >= 0)
             sys_close(s.pm);
     }
@@ -258,13 +307,21 @@ void cng_vfork_flush(int done) {
 /* `len` bytes at `at` in the child: stored where they differ from what is here
  * (and, with other threads about, from what was here at the fork). Runs with
  * less than a cache line between them go in one, but not over a byte that may be
- * another thread's. */
+ * another thread's, nor over the rseq area. */
 static void vf_store(struct cng_vfbox *b, unsigned long at,
                      const unsigned char *src, unsigned long len) {
     const unsigned char *was = 0;
     if (!len) {
         unsigned char c;
         cng_user_copyin(&c, (void *)at, 1); /* vf_note */
+        return;
+    }
+    unsigned long past = b->rseq + b->rseq_len;
+    if (at < past && b->rseq < at + len) {
+        if (at < b->rseq)
+            vf_store(b, at, src, b->rseq - at);
+        if (past < at + len)
+            vf_store(b, past, src + (past - at), at + len - past);
         return;
     }
     if (b->many) {

@@ -1917,7 +1917,8 @@ gives the grandchild a space of its own. `tests/arm64emu/chroot/fixtures/vforkba
 `posix_spawn` of a missing program, writes to a global, the heap and the
 parent's frame, the exec / exit / signal endings, both kinds of grandchild, 300
 KB of pages, and the wait itself; self-checking, since qemu-user's vfork is a
-fork.
+fork. `vforkthr.c` beside it has a parent of several threads: what the others
+store next to the caller's stack while the child runs is theirs, and stays.
 
 ### threads (`CLONE_THREAD`)
 

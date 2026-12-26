@@ -278,13 +278,15 @@ void cng_rseq_drop_host(void);
 struct cng_ucontext;
 struct cng_uregs;
 
-/* vfork (vfork.c): the parent makes a box before the fork (`vm`: the clone has
- * CLONE_VM, `sp` the guest's), and waits on it after until the child, `pid`,
- * has execed or exited, storing what the child wrote; 0 for no box is no wait.
+/* vfork (vfork.c): the parent makes a box before the fork (the clone's flags,
+ * the guest's `sp`, the child's tid word), and waits on it after until the
+ * child, `pid`, has execed or exited, storing what the child wrote; 0 for no
+ * box is no wait.
  * The child of any fork says what it owes (0: nothing), and one with a box
  * hands its writes over: for good with `done`, at its exec or its exit. */
 struct cng_vfbox;
-struct cng_vfbox *cng_vfork_begin(int vm, unsigned long sp);
+struct cng_vfbox *cng_vfork_begin(unsigned long flags, unsigned long sp,
+                                  unsigned long tidp);
 void cng_vfork_child(struct cng_vfbox *b);
 void cng_vfork_wait(struct cng_vfbox *b, int pid);
 void cng_vfork_drop(struct cng_vfbox *b);
@@ -321,6 +323,8 @@ void cng_scratch_release(long tid);
 void cng_frame_fpsimd(const struct cng_ucontext *uc, void *out);
 void cng_rseq_note(unsigned long area, unsigned long len, unsigned int sig);
 void cng_rseq_forget(void);
+/* The calling thread's area and its length, 0 and 0 for none. */
+unsigned long cng_rseq_area(unsigned long *len);
 /* Across a trapped fork: the forking thread's entry, sampled before the clone,
  * is the one the child inherits and re-keys to its own tid. */
 int cng_rseq_fork_prepare(void);

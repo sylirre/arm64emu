@@ -4994,6 +4994,15 @@ check_fixture threadfiles $'shared: the process\'s descriptor closed, its later 
 # its ENOENT. The child used to run free on a fork copy. Self-checking:
 # qemu-user's vfork is a fork too.
 check_fixture vforkback $'spawn_missing: r=ENOENT waited=0\nspawn_ok: r=0 exited0=1\nexit_child: flag=1 heap=h stack=7 waited=yes\nexit_child_status: 3\nexec_child: flag=2\nexec_child_status: 0\nsignal_child: flag=3\nsignal_child_status: signaled=1 sig=15\nnested: flag=5 flag2=6\nforked_grandchild: flag=0 flag2=9\nmany_pages: big=1 arr=xyz untouched=a\nafter: flag=11 heap=p\nvfork_no_vm: flag=0 waited=yes\ndone'
+# ...and in a program of several threads, which go on running meanwhile: what
+# they store right above the caller's stack, in its mapping or in shared memory
+# behind it, stays as they stored it; what the child writes in the caller's
+# frame arrives (posix_spawn's error, of the main thread and of another), and
+# its number where CLONE_CHILD_SETTID wants it; and the caller's rseq area,
+# where the kernel has one, names the caller's CPU. Under
+# --native older values came back over the neighbours' newer ones, and a Go
+# program, whose goroutines' stacks lie side by side, died as it ran a command.
+check_fixture vforkthr $'one mapping, exit: rc=0 stores undone: 0, child\'s writes: all, rseq: right\none mapping, exec: rc=0 stores undone: 0, child\'s writes: all, rseq: right\nshared memory above, exit: rc=0 stores undone: 0, child\'s writes: all, rseq: right\nshared memory above, exec: rc=0 stores undone: 0, child\'s writes: all, rseq: right\nchild\'s number: rc=0 stores undone: 0, SIGCHLD: right, SIGURG: right\na program that is not there: rc=0 main thread: ENOENT, thread: ENOENT'
 # sigaltstack: the flags word kept as given and written raw into the frame's
 # uc_stack, the modes judged, SS_AUTODISARM disarming the stack for the
 # handler's run and rt_sigreturn restoring it. Self-checking: qemu-user knows

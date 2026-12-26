@@ -5333,7 +5333,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
     long ftid = sys_gettid();
     struct cng_vfbox *box =
         (orig_flags & CNG_CLONE_VFORK)
-            ? cng_vfork_begin((orig_flags & CNG_CLONE_VM) != 0, ur->sp)
+            ? cng_vfork_begin(orig_flags, ur->sp, (unsigned long)ur->x[4])
             : 0;
     cng_fdwin_fork_begin(); /* nothing of ours in the table but what is listed */
     cng_held_fork_prep(); /* the child's copy of the band, whole */

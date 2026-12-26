@@ -5753,6 +5753,24 @@ kernel 3.18 (Galaxy S7).
     not got only where there is something in them: they were 73 pages to copy
     at every fork, a quarter of its page faults.
 
+- [x] **M128 — a vfork beside other threads**
+  - `go build` died a few commands in, of a goroutine whose stack had gone back
+    in time. What a vfork child writes is stored in the parent as it ends, and
+    of a parent with other threads it is the caller's frames, 64 KB from its
+    stack pointer up, compared with a copy of them made before the fork. What
+    another thread stored there between the copy and the fork was the child's
+    doing by that comparison, and the older value went over what that thread
+    had stored since; goroutines have their stacks side by side. The child
+    makes the copy now, before its program goes on: its memory is the parent's
+    as the fork found it, and nobody else's to write. Shared memory among them
+    is left out, since it changes in the child without the child's doing
+    (fixture `vforkthr`).
+  - The caller's rseq area came back with the child's CPU in it, or with none
+    after an exec, and stayed so until the caller was next moved: the kernel
+    writes there in both. It is the parent's alone now.
+  - The suite with this milestone and the last: no failure on the Zenfone 10
+    (kernel 5.15), the Pixel 5 (4.19) and the Galaxy S7 (3.18).
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes
