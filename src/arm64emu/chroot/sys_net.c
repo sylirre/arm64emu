@@ -218,37 +218,49 @@ static unsigned long long sock_ino(int fd) {
                ? (unsigned long long)st.st_ino : 0;
 }
 
+/* The sockets in the table of descriptors that `dir` lists; 1 where they are
+ * more than there is room for, or cannot be told. */
+#define SUN_LIVE_MAX 512
+struct SunLive { unsigned long long ino[SUN_LIVE_MAX]; int n; };
+static int sun_live(const char *dir, void *arg) {
+    struct SunLive *l = arg;
+    DIR *d = opendir(dir);
+    if (!d) return errno != ENOENT;   /* a thread that is gone has none */
+    int r = 0;
+    struct dirent *de;
+    while (!r && (de = readdir(d))) {
+        struct stat st;
+        if (de->d_name[0] < '0' || de->d_name[0] > '9' ||
+            fstatat(dirfd(d), de->d_name, &st, 0) != 0 || !S_ISSOCK(st.st_mode))
+            continue;
+        int k = 0;   /* two threads may well share the one table */
+        while (k < l->n && l->ino[k] != (unsigned long long)st.st_ino) k++;
+        if (k < l->n) continue;
+        if (k == SUN_LIVE_MAX) r = 1;
+        else l->ino[l->n++] = (unsigned long long)st.st_ino;
+    }
+    closedir(d);
+    return r;
+}
+
 /* Free the records of sockets this process no longer has open. */
 static void sun_sweep(void) {
     int any = 0;
     for (int i = 0; i < SUN_REC_MAX && !any; i++)
         any = __atomic_load_n(&g_sun[i].state, __ATOMIC_ACQUIRE) == 2;
     if (!any) return;
-    enum { LIVE_MAX = 512 };
-    unsigned long long live[LIVE_MAX];
-    int n = 0, overflow = 0;
+    struct SunLive live;
+    live.n = 0;
     fdwin_enter();   /* descriptors of our own, briefly (machine.h) */
-    DIR *d = opendir("/proc/self/fd");
-    if (!d) { fdwin_leave(); return; }
-    struct dirent *de;
-    while (!overflow && (de = readdir(d))) {
-        char *end;
-        long fd = strtol(de->d_name, &end, 10);
-        if (*end || fd < 0 || fd == dirfd(d)) continue;
-        unsigned long long ino = sock_ino((int)fd);
-        if (!ino) continue;
-        if (n == LIVE_MAX) overflow = 1;
-        else live[n++] = ino;
-    }
-    closedir(d);
+    int all = self_fd_tables(sun_live, &live) == 0;
     fdwin_leave();
-    if (overflow) return;   /* keep everything; the next bind asks again */
+    if (!all) return;       /* keep everything; the next bind asks again */
     for (int i = 0; i < SUN_REC_MAX; i++) {
         SunRec *e = &g_sun[i];
         int st = 2;
         if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != 2) continue;
         int open = 0;
-        for (int k = 0; k < n && !open; k++) open = live[k] == e->ino;
+        for (int k = 0; k < live.n && !open; k++) open = live.ino[k] == e->ino;
         if (open || !__atomic_compare_exchange_n(&e->state, &st, 1, 0,
                                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
@@ -347,10 +359,12 @@ static int sun_guest_name(CPU *c, int sockfd, const char *path, size_t link,
     lk[link] = 0;
     /* Only a number its binder still holds names the binding's directory: one
      * given up is the guest's now, whatever it opened there (and a registry
-     * that does not know the binder leaves the question to the link). */
+     * that does not know the binder leaves the question to the link). The
+     * binder may be named by a thread of its (self_fd_task). */
     int bpid = 0, bfd = -1;
-    if (sscanf(lk, "/proc/%d/fd/%d", &bpid, &bfd) != 2 ||
-        path_held_of((s32)bpid, bfd) == 0)
+    if (sscanf(lk, "/proc/%d/fd/%d", &bpid, &bfd) != 2) return -1;
+    s32 group = proctab_task_group((s32)bpid);
+    if (path_held_of(group ? group : (s32)bpid, bfd) == 0)
         return -1;
     ssize_t n = readlink(lk, dir, sizeof dir - 1);
     if (n <= 0) return -1;   /* the binder is gone, or holds it no more */
@@ -377,7 +391,7 @@ static int sun_guest_name(CPU *c, int sockfd, const char *path, size_t link,
  *
  * The rootfs prefix can push the host path past the 108-byte sun_path limit.
  * When it does and `dirfd_out` is non-NULL, only the socket basename need fit:
- * open the parent directory and rewrite sun_path to "/proc/self/fd/<fd>/<base>"
+ * open the parent directory and rewrite sun_path to "/proc/<pid>/fd/<fd>/<base>"
  * (the kernel follows that magic symlink to the real directory). The caller
  * runs the syscall and then closes *dirfd_out. `dirfd_out` is set to -1 unless a
  * fd was opened; passing NULL keeps the plain -ENAMETOOLONG behavior. A bind
@@ -438,7 +452,8 @@ static int unix_path_in(CPU *c, struct sockaddr_storage *ss, socklen_t *sl,
     int dfd = pin.dfd, held = -1;
     if (guest_out) {
         /* A bind leaves its spelling with the kernel for good: the directory
-         * is named by this process's pid and one of its held descriptors
+         * is named by this process's pid (or this thread's, whose own table
+         * it is in: self_fd_task) and one of its held descriptors
          * (path.c, "the bindings' directories"), which the record holds for
          * the binding (`held_slot`, sun_reserve), so another process can
          * read it back too. With no record, or no room in the held band, the
@@ -451,7 +466,7 @@ static int unix_path_in(CPU *c, struct sockaddr_storage *ss, socklen_t *sl,
     char proc[sizeof un->sun_path];
     /* A slash after a name to be bound is the host's to refuse, like any
      * other create's (PATH_CREATE_NAME). */
-    int n = snprintf(proc, sizeof proc, "/proc/%d/fd/%d/%s%s", (int)getpid(), dfd,
+    int n = snprintf(proc, sizeof proc, "/proc/%d/fd/%d/%s%s", (int)self_fd_task(), dfd,
                      pin.name, !follow && i && gpath[i - 1] == '/' ? "/" : "");
     if (held >= 0) path_unpin(&pin);   /* the held copy names the directory now */
     if (n < 0 || (size_t)n >= sizeof proc) {

@@ -1645,11 +1645,19 @@ int proc_own_fd_path(const char *host);
  * That is the table of the process's main thread, which every guest thread
  * shares unless it was made without CLONE_FILES or has unshared it: once there
  * is such a thread (self_fd_split, called before it leaves the table),
- * "/proc/thread-self/fd", its own, for them all. A link read in the wrong table
- * would name another file. A kernel before 3.17 has no thread-self, and keeps
- * the first. */
+ * "/proc/thread-self/fd", its own, for them all -- or, of a kernel before 3.17,
+ * which has no thread-self, "/proc/<tid>/fd". A link read in the wrong table
+ * would name another file. */
 const char *self_fd_dir(void);
 void self_fd_split(void);
+/* The task whose "/proc/<n>/fd" that table is, for a name somebody else is to
+ * follow as well: the process, or the calling thread once there is such a
+ * one. */
+s32 self_fd_task(void);
+/* Every table of descriptors the process has, by its directory's name, until
+ * `each` returns something but 0, which is the answer: the one, or each
+ * thread's. */
+int self_fd_tables(int (*each)(const char *dir, void *arg), void *arg);
 /* fchdir and fstat of any descriptor, an O_PATH one too: a kernel before 3.5
  * (fstat: 3.6) answers EBADF to that, and the directory is entered through its
  * link in self_fd_dir, the file asked about by an empty name. */

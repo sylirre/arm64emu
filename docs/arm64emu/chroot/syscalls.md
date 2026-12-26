@@ -1492,7 +1492,9 @@ a result, the same shape of limit the rootfs prefix imposes on pathname sockets
 below. Unnamed/autobind addresses (no name at all) and addresses longer than
 `sun_path` itself (invalid whatever we do, so the kernel's `EINVAL` is the
 better answer) still pass through. A translated path is reached through its
-pinned parent directory, `/proc/<pid>/fd/<fd>/<basename>`, which contains it
+pinned parent directory, `/proc/<pid>/fd/<fd>/<basename>` (`<pid>` is the
+calling thread's number where it has a descriptor table of its own), which
+contains it
 against a concurrent rename and means only the socket basename must fit the
 108-byte `sun_path` (the residual limit is a basename ≳90 bytes).
 

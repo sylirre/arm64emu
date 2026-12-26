@@ -1953,9 +1953,12 @@ One host thread per guest thread over the shared `Machine`/address space:
   there is. The emulator finds things by descriptor number, and names a
   descriptor of its own through `/proc/self/fd`, which is the *first* thread's
   table: from the first such thread on it is `/proc/thread-self/fd`
-  (`self_fd_dir`). What the emulator keeps *about* descriptors by number (a
+  (`self_fd_dir`), or `/proc/<tid>/fd` of a kernel before 3.17, and the address
+  of a pathname socket is spelled by the thread's number as well
+  (`self_fd_task`). What the emulator keeps *about* descriptors by number (a
   netlink stand-in, a signalfd) stays the process's
-  (`tests/arm64emu/chroot/fixtures/threadfiles.c`);
+  (`tests/arm64emu/chroot/fixtures/threadfiles.c`,
+  `tests/arm64emu/chroot/c/thrpaths.c`);
 - exclusives and LSE atomics are SMP-correct host CAS, and guest barriers are host
   fences (see [memory.md](memory.md)) — this is what makes pthread mutexes/condvars
   and lock-free code correct even on weakly-ordered ARM hosts;

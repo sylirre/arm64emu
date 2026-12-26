@@ -530,10 +530,34 @@ static int ended_link(const char *t) {
 }
 
 /* See machine.h. */
-static const char *volatile fd_dir = "/proc/self/fd";
-const char *self_fd_dir(void) { return fd_dir; }
+static int fd_split;   /* 0 one table for all, 1 not, 2 not and no thread-self */
 void self_fd_split(void) {
-    if (access("/proc/thread-self/fd", F_OK) == 0) fd_dir = "/proc/thread-self/fd";
+    __atomic_store_n(&fd_split, procfs_no_thread_self() ? 2 : 1, __ATOMIC_RELEASE);
+}
+const char *self_fd_dir(void) {
+    int how = __atomic_load_n(&fd_split, __ATOMIC_ACQUIRE);
+    if (how != 2) return how ? "/proc/thread-self/fd" : "/proc/self/fd";
+    snprintf(g_tls.fd_dir, sizeof g_tls.fd_dir, "/proc/%d/fd", (int)syscall(SYS_gettid));
+    return g_tls.fd_dir;
+}
+s32 self_fd_task(void) {
+    return __atomic_load_n(&fd_split, __ATOMIC_ACQUIRE) ? (s32)syscall(SYS_gettid)
+                                                        : (s32)getpid();
+}
+int self_fd_tables(int (*each)(const char *dir, void *arg), void *arg) {
+    if (!__atomic_load_n(&fd_split, __ATOMIC_ACQUIRE)) return each("/proc/self/fd", arg);
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return each(self_fd_dir(), arg);
+    int r = 0;
+    struct dirent *de;
+    while (!r && (de = readdir(d))) {
+        char dir[48];
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        snprintf(dir, sizeof dir, "/proc/self/task/%.16s/fd", de->d_name);
+        r = each(dir, arg);
+    }
+    closedir(d);
+    return r;
 }
 int host_fchdir(int fd) {
     if (fchdir(fd) == 0) return 0;
@@ -572,7 +596,8 @@ int host_renameat2(int d1, const char *n1, int d2, const char *n2, unsigned flag
 
 /* The fd number when `host` names one of THIS process's own open fds --
  * /proc/self/fd/N and the own-pid / thread-self / task/<tid> spellings (guest
- * fd == host fd, so the number is the guest's too); -1 for anything else.
+ * fd == host fd, so the number is the guest's too); -1 for anything else, a
+ * link in another thread's table where they do not share one (self_fd_split).
  *
  * Callers use it to serve a request from the fd itself when the host refuses
  * the path form: Android's SELinux policy denies re-opening a memfd through
@@ -589,7 +614,10 @@ int proc_own_fd_path(const char *host) {
         fd = fd * 10 + (*p - '0');
         if (fd > 0x7fffffff) return -1;
     }
-    return *p ? -1 : (int)fd;
+    if (*p || (__atomic_load_n(&fd_split, __ATOMIC_ACQUIRE) &&
+               proc_tail_task(host, tail, (s32)getpid()) != self_fd_task()))
+        return -1;
+    return (int)fd;
 }
 
 /* Whether `host` names a descriptor through a /proc fd link at all: fd/N

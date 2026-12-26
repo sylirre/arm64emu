@@ -608,7 +608,7 @@ int sigfd_wait_on(void) {
 /* Is `fd`, as an epoll set names it, a signalfd or another epoll set? */
 static int sigfd_epoll_kind(int fd) {
     char path[40], to[64];
-    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    snprintf(path, sizeof path, "%s/%d", self_fd_dir(), fd);
     ssize_t n = readlink(path, to, sizeof to - 1);
     if (n <= 0) return 0;
     to[n] = 0;
@@ -629,7 +629,7 @@ int sigfd_epoll_true(int epfd, struct epoll_event *evs, int r) {
     struct Item { int fd; unsigned events; unsigned long long data; u8 ours, ready; } *t = NULL;
     int n = 0, cap = 0;
     char line[256];
-    snprintf(line, sizeof line, "/proc/self/fdinfo/%d", epfd);
+    snprintf(line, sizeof line, "%sinfo/%d", self_fd_dir(), epfd);
     fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
     FILE *f = fopen(line, "re");
     while (f && fgets(line, sizeof line, f)) {

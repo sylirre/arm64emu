@@ -154,6 +154,7 @@ typedef struct {
                                * broker for other processes' /proc views --
                                * it differs from its process's base value
                                * (proctab.c, "personality") */
+    char fd_dir[24];          /* self_fd_dir's answer, where it is by tid */
     u32 sig_altstack_flags;   /* the kernel's sas_ss_flags: the ss_flags word
                                * as sigaltstack was given it (SS_AUTODISARM,
                                * or a SS_ONSTACK/SS_DISABLE the caller passed),
