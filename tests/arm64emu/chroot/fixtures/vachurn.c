@@ -33,6 +33,11 @@
  * thread stacks simply gets fewer, and both runs of the comparison get fewer
  * alike.
  *
+ * With "exec" before them, the arguments are those of a second program, which
+ * the first becomes by an execve: what one address space leaves to the next is
+ * the emulator's too, and the first level of its page tables, 16 MB of which a
+ * guest needs a few entries, was all written there.
+ *
  * An optional third argument stops the process (SIGSTOP) after every that many
  * rounds, and maxrss reads the emulator there and lets it go on. The suite
  * passes the round count -- one stop, after the last round, where maxrss -w
@@ -55,6 +60,12 @@
 static void *parked(void *a) { (void)a; for (;;) pause(); return NULL; }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "exec")) {
+        argv[1] = argv[0];
+        execv(argv[0], argv + 1);
+        perror("execv");
+        return 1;
+    }
     long n = argc > 1 ? atol(argv[1]) : 100;
     long nthr = argc > 2 ? atol(argv[2]) : 0;
     long every = argc > 3 ? atol(argv[3]) : 0;

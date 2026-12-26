@@ -1726,6 +1726,23 @@ EOF
         else
             skip=$((skip+1)); echo "SKIP fixture: vachurn (no smaps reading from the host)"
         fi
+        # What an execve leaves the next program of the process: the emulator's
+        # own tables are to be as empty as they were for the first one. Their
+        # first level is 16 MB (8 on a 32-bit host), all of it written where the
+        # libc gave the same memory out again and cleared it by hand.
+        lo=$(written_min 3 build/tests/arm64emu/chroot/fixtures/vachurn.bin 100 0 100)
+        hi=$(written_min 3 build/tests/arm64emu/chroot/fixtures/vachurn.bin exec 100 0 100)
+        if [ -n "$lo" ] && [ -n "$hi" ]; then
+            grew=$((hi - lo))
+            if [ "$grew" -lt 4096 ]; then
+                pass=$((pass+1)); echo "PASS fixture: vachurn after an execve (${grew} kB more)"
+            else
+                fail=$((fail+1))
+                echo "FAIL fixture: vachurn after an execve (written memory grew ${grew} kB: ${lo} -> ${hi})"
+            fi
+        else
+            skip=$((skip+1)); echo "SKIP fixture: vachurn after an execve (no smaps reading from the host)"
+        fi
         # The same measurement behind 300 parked guest threads. With more than
         # one thread in the address space the backing is quarantined until every
         # thread has published that it flushed its cached translations, so this

@@ -520,11 +520,22 @@ void mem_locks_init(void) {
 
 /* ---- page table ---- */
 
+/* The first level is pages of its own, not the libc's: 16 MB, 8 on a 32-bit
+ * host, of which a guest needs a few entries. The kernel gives them out zeroed,
+ * only an entry's page is ever written, and none is to be a huge one. A calloc
+ * cleared all of it by hand wherever the libc gave back the table an execve had
+ * just freed -- glibc in every program a forked child started, Bionic in some
+ * of the first ones -- which took longer than the rest of the execve, and those
+ * megabytes stayed the process's. */
+#define L1_BYTES (L1_SIZE * sizeof(struct L2Table *))
+
 /* Every field except nthreads: shared with as_reinit_live, which must leave
  * that word alone (other threads sample it lock-free at any instant). */
 static void as_fields_init(AddrSpace *as) {
-    as->l1 = calloc(L1_SIZE, sizeof *as->l1);
-    if (!as->l1) { perror("arm64emu: calloc"); exit(127); }
+    as->l1 = mmap(NULL, L1_BYTES, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (as->l1 == MAP_FAILED) { perror("arm64emu: mmap"); exit(127); }
+    madvise(as->l1, L1_BYTES, MADV_NOHUGEPAGE);
     as->regions = NULL;
     as->nregions = as->cap_regions = 0;
     as->retired = NULL;
@@ -2557,6 +2568,16 @@ void as_destroy(AddrSpace *as) {
                              as->regions[i].ino, -1);
         hmap_unref(as, as->regions[i].hmap);
         free(as->regions[i].path);
+        /* The second-level tables lie under the regions, and their count says
+         * when the last is found: a look at every entry of the first level
+         * would fault in the whole of it. */
+        size_t x = L1_IDX(as->regions[i].start);
+        for (; as->npgtables && x <= L1_IDX(as->regions[i].end - 1); x++)
+            if (as->l1[x]) {
+                free(as->l1[x]);
+                as->l1[x] = NULL;
+                as->npgtables--;
+            }
     }
     free(as->regions);
     /* No loan outlives the image: execve's de_thread has every sibling out of
@@ -2571,8 +2592,7 @@ void as_destroy(AddrSpace *as) {
     for (int i = 0; i < as->nretired; i++)
         munmap(as->retired[i].addr, as->retired[i].len);
     free(as->retired);
-    for (size_t i = 0; i < L1_SIZE; i++) free(as->l1[i]);
-    free(as->l1);
+    munmap(as->l1, L1_BYTES);
     free(as->l2spare);
     as->l2spare = NULL;
     /* Null out what was freed -- but leave as->nthreads alone. Its only

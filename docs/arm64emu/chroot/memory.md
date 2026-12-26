@@ -19,8 +19,15 @@ leaves are host pointers. The same table works unchanged on 64-bit hosts.
   instead of being bump-relocated and then munmapped in a startup churn loop.
 - **2-level page table** (`AddrSpace` in `mmu.h`):
   - L1: `2^21` (~2M) entries indexed by `va[46:26]`, each pointing to an on-demand
-    L2. The L1 array is ~16 MiB of virtual memory per address space, lazily backed
-    by the host — untouched entries never fault in a physical page.
+    L2. The L1 array is ~16 MiB of virtual memory per address space (8 on a
+    32-bit host), lazily backed by the host — an entry nothing is mapped at never
+    faults in a physical page. That holds because it is a mapping of its own: it
+    was a `calloc`, and the libc clears by hand what it gives out a second time,
+    so that every program a forked child started had written 16 MiB of zeroes.
+    Nor is it read from end to end at an `execve`, which frees the L2s: they lie
+    under the regions, and `npgtables` says when the last is found. The two took
+    some 12 ms of a fork and exec that lasts 2.5 ms without them on an x86_64
+    desktop (the suite's `vachurn after an execve` row).
   - L2: `16384` `uintptr_t` entries indexed by `va[25:12]`, one L2 covering 64 MiB.
   - **PTE = host page pointer `|` permission bits** in the low 12 (host pages are
     4 KB-aligned): `PTE_R=1`, `PTE_W=2`, `PTE_X=4`. A PTE of `0` is unmapped.
