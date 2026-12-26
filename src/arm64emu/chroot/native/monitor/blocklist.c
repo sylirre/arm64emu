@@ -60,8 +60,9 @@ static const int probe_set[] = {
     /* The pidfd pair dispatch re-issues once the hidden-process view has
      * judged it. A filter that predates them traps both (Android 8 on a 3.18
      * kernel, measured), where the kernel itself would answer ENOSYS. pid -1
-     * and fd -1 are refused before anything is looked up. */
-    __NR_pidfd_open, __NR_pidfd_getfd,
+     * and fd -1 are refused before anything is looked up. The third of them is
+     * re-issued for its signal's effect on a tracee (signal 0 here). */
+    __NR_pidfd_open, __NR_pidfd_getfd, __NR_pidfd_send_signal,
     /* Which the held numbers split a guest's range around (held.c): the
      * filter traps one that meets the held range, and the parts are made
      * from the handler. A filter that predates the call traps it as well.

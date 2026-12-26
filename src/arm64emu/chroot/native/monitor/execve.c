@@ -2595,6 +2595,7 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
     }
 
     cng_dethread();
+    cng_pt_exec_alone(me);
     rc = execve_commit(&g_job, out_sp, out_entry);
     /* The new stack owns its own copy of everything by now, so the snapshot
      * goes. */
@@ -2636,7 +2637,9 @@ static long exec_takeover(unsigned long *out_sp, unsigned long *out_entry,
     cng_dethread();
     /* The thread that goes on is the requester, under the leader's id: what it
      * had pending of its own is this thread's now, and what this thread had
-     * goes with the leader the kernel would have killed. */
+     * goes with the leader the kernel would have killed. So with the children
+     * and the tracees of both. */
+    cng_pt_exec_alone(g_job.requester);
     if (me != g_job.requester) {
         struct cng_ksiginfo gone;
         while (cng_sig_own_take(&gone, 1) > 0)

@@ -5715,7 +5715,7 @@ kernel 3.18 (Galaxy S7).
     AArch64 VM on kernel 7.0: no failure. Two rows of M30 need more than their
     60 s on that emulated machine, and are the same when they get it.
 
-- [x] **M127 — a main thread that ends**
+- [x] **M127 — a main thread that ends, and whose turn a wait is**
   - A program whose main() ends in pthread_exit and leaves the work to its
     threads lost every path it named from then on. The monitor reached its own
     descriptors, maps and memory through /proc/self and the process's number,
@@ -5732,6 +5732,27 @@ kernel 3.18 (Galaxy S7).
     the other thread, its tid not its pid and /proc/self a zombie's. It waits
     for the leader's mask to come back now (m6, dtstall -p). And a leader that
     died of an exec was noticed once a second; now in the next round.
+  - A tracer's wait went by the link table and asked for its own children
+    last: two tracees that kept it busy had every wait there was. It goes the
+    kernel's way now: the calling thread's children, the oldest first, then the
+    tracees it attached, the latest first, then the other threads' (pt_wait_turn).
+    A tracee is the attaching thread's, whose end or whose process's execve by
+    another thread lets it go, where it used to stay in its stop for good; a
+    SIGKILL ends a tracee's stop at once, sent by whichever call, and
+    pidfd_send_signal is routed like the others. waitid takes __WALL, __WCLONE
+    and __WNOTHREAD on a kernel before 4.7 too, but for a look at a clone
+    child, which only wait4 could make there, taking what it finds: EINVAL, as
+    it was. That look waited for good at first, which the Galaxy S7's 3.18
+    found. And it takes P_PGID with 0 on a kernel before 5.4 (the Pixel 5's
+    4.19 found that). chroot mode's programs that check all this run here as
+    well (m18).
+  - Whose wait it is, is asked once per wait, not once per tracee and child,
+    and the kernel only of the tracee whose turn it would be as a child: with
+    four tracees the kernel's order had made each stop half as dear again in
+    system calls. And a fork child writes to the records of the threads it has
+    not got only where there is something in them: they were 73 pages to copy
+    at every fork, a quarter of its page faults.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

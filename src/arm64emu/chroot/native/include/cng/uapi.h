@@ -103,6 +103,7 @@ struct cng_open_how {
 /* clone(2) flags (subset). */
 #define CNG_CLONE_VM     0x00000100
 #define CNG_CLONE_VFORK  0x00004000
+#define CNG_CLONE_PARENT 0x00008000
 #define CNG_CLONE_SETTLS 0x00080000
 #define CNG_CLONE_FS          0x00000200
 #define CNG_CLONE_FILES       0x00000400

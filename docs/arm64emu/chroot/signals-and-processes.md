@@ -2239,17 +2239,18 @@ thread-local `g_ptrace_*` int gates the hot paths):
 **`wait4` reporting.** A cooperative stop is *not* a host-visible child stop (the
 tracee is a running host process parked in its service loop), so a **tracer's**
 `wait4`/`waitid` polls: it multiplexes ptrace-stops and synthetic tracee exits
-(from the registry) with real child exits (`waitpid(WNOHANG)`), blocking on a
-global-generation futex that every stop and every guest exit in a tracing
-session bumps — the generation is sampled *before* the registry and `WNOHANG`
-checks, so a state change published in between mismatches the `FUTEX_WAIT` and
-is never a lost wakeup (a short backstop timeout still covers uncooperative
-deaths, which run no guest code to bump the generation). It synthesizes the
-status word — `WIFSTOPPED | (WSTOPSIG << 8)`, `+0x80` for syscall stops under
-`PTRACE_O_TRACESYSGOOD`, `event << 8` for event stops.
+(from the registry) with real child exits (the host's, looked at without being
+taken: *Whose turn it is*, below), blocking on a global-generation futex that
+every stop and every guest exit in a tracing session bumps — the generation is
+sampled *before* both are looked at, so a state change published in between
+mismatches the `FUTEX_WAIT` and is never a lost wakeup (a short backstop timeout
+still covers uncooperative deaths, which run no guest code to bump the
+generation). It synthesizes the status word — `WIFSTOPPED | (WSTOPSIG << 8)`,
+`+0x80` for syscall stops under `PTRACE_O_TRACESYSGOOD`, `event << 8` for event
+stops.
 
 What each wait is told follows the kernel's `wait_task_stopped` and
-`wait_consider_task` (`ptrace_collect`'s flags). A tracer sees its tracees'
+`wait_consider_task` (`ptrace_ready`'s flags). A tracer sees its tracees'
 stops whatever it waits for — `waitid(WEXITED)` alone included — and `waitid`
 reports one as `CLD_TRAPPED` whose `si_status` is the stop's whole code, event
 bits and all (`0x8005` for a `PTRACE_EVENT_STOP`), not `WSTOPSIG` alone. An exit
@@ -2275,6 +2276,47 @@ used to take every one of these but the pid for "any": a tracer waiting for
 one process group was handed a stop from another, and `waitid(P_PIDFD)` the
 first stop of any tracee, whatever the descriptor was
 (`tests/arm64emu/chroot/ptrace/waitsel.c`).
+
+**Whose turn it is.** A wait for any child, or a group's, is answered by the
+first it comes to that has something to report, and the kernel's (`__do_wait`)
+comes to them in an order programs can see: the calling thread's children, the
+oldest first, traced or not; then the tracees that thread attached, the latest
+first; then the same of each other thread of the process, those made after it
+and round to those made before it. A clone child (one whose exit signal is not
+`SIGCHLD`) is no child to a wait without `__WCLONE` or `__WALL`, but a tracee to
+any. The registry used to be asked in the order of its table, and the host only
+where the registry had nothing: two tracees that made system calls without pause
+were back in a stop before their tracer asked again, had every wait there was,
+and a third, or the death of an untraced child, was never heard of. Now a pass
+of a tracer's wait asks each source for its first — the host (`wait_host_first`,
+a `WNOWAIT` look), the job-control reports, the tracees (`ptrace_ready`) — finds
+where the walk comes to each (`WaitPlace`: the thread, its children or its
+tracees, the place among them), and takes the first of them (`wait_turn`, then
+`ptrace_take` or the host's own wait). For one task a death goes before a stop
+and that before a continue. The children's side is a table the process keeps of its own
+(`CloneKid`: the thread that made each, and the order), which also answers for
+the kinds of children: `waitid` takes `__WALL`, `__WCLONE` and `__WNOTHREAD`
+since 4.7 only, and a guest is told of a kernel that does, so on an older host
+the emulator picks the children itself (`waitid_takes_kinds`, `held_waitid`). A
+thread that ends hands its children on to another of its process
+(`ck_hand_on`), as `forget_original_parent` does. And a `waitid` that has nobody
+to tell of, be it that nothing is ready, that there is no such child or that it
+was asked for wrongly, writes zeros into the fields of its siginfo, and those
+alone.
+
+Two more of the walk's rules are kept where the host cannot know them. A
+process's death is not reported while a thread of it that we trace has an end
+nobody collected (`delay_group_leader`; `ck_death_held`, `ptrace_threads_due`).
+And a tracee that is sent `SIGKILL` is in no stop from then on, reported or not
+(`ptrace_killed`): the kernel has it out of the stop before the `kill` returns,
+where a stop left in the registry was handed to the next wait, or, collected
+already, hid the death from it. That death, of a tracee which is no child of its
+tracer's, is found by the watchdog and by the wait itself, whichever looks
+first, and is the wait's either way; the watchdog used to keep it when it came
+first, which left a tracer asleep for good on a killed grandchild.
+`tests/arm64emu/chroot/ptrace/waitorder.c`, and `letgo.c` for what a tracing
+thread leaves its tracees as when it ends, or another thread of its process
+executes a program.
 
 **`rusage` at a stop.** `wait4`/`waitid` fill their `rusage` argument at a ptrace
 stop, not only at a death — the kernel's `wait_task_stopped()` ends in
@@ -2547,12 +2589,14 @@ poll (above) would hang. Two mechanisms close this:
   own faulting instruction they still arrive from `pend_exc`.
 - *`SIGKILL`* — uncatchable, so it cannot be mediated: the tracee is host-killed
   directly and, if the tracer is a sibling, becomes a zombie its real parent has not
-  reaped (so `kill(pid,0)` still succeeds). The tracer's `wait4`/`waitid` poll backs
-  this with `ptrace_reap_dead`: it detects a live tracee whose host task is gone or
-  a zombie (`/proc/<tid>/stat` state — per thread, so a SIGKILL'd multithreaded
-  tracee's every link is reaped) and synthesizes `WIFSIGNALED(SIGKILL)`. Since
-  every *catchable* fatal signal is mediated and reports its real status, a silent
-  death is a `SIGKILL`, so the synthesized signal is accurate.
+  reaped (so `kill(pid,0)` still succeeds). The tracer's `wait4`/`waitid` poll, and
+  its watchdog, back this with `ptrace_watch_tracees`: it finds a tracee whose link
+  says it lives and whose host task is gone or a zombie (`pt_task_lost`, the
+  `/proc/<tid>/stat` state — per thread, so a SIGKILL'd multithreaded tracee's every
+  link is found), and gives the link the end nobody published,
+  `WIFSIGNALED(SIGKILL)`, for a wait to take (`pt_death_found`). Since every
+  *catchable* fatal signal is mediated and reports its real status, a silent death
+  is a `SIGKILL`, so the synthesized signal is accurate.
 
 **Death of a tracer.** The mirror case, and the one that can wedge a guest: the
 kernel's `exit_ptrace` detaches a dying tracer's tracees — or, for one traced
@@ -2593,8 +2637,9 @@ number, which may be a later one (`pt_tracer_gone`). A link nobody will collect
 parent reaps it, or when the registry needs the slot. `EXITKILL` used to be taken
 as `1 << 8`, a bit no kernel has, the real one masked away, and nothing done with
 either; a running tracee of a dead tracer stayed traced, its `TracerPid` the
-dead tracer's, until it next stopped (`tests/arm64emu/chroot/ptrace/exitkill.c`). The liveness test has to be the same one `ptrace_reap_dead` applies in the
-other direction and for the same reason: `kill(tracer, 0)` succeeds on a
+dead tracer's, until it next stopped (`tests/arm64emu/chroot/ptrace/exitkill.c`). The
+liveness test has to be the same one `pt_task_lost` applies in the other
+direction and for the same reason: `kill(tracer, 0)` succeeds on a
 **zombie** tracer — one whose own parent has not reaped it yet — so a tracee that
 trusted `kill` alone stayed parked for as long as the corpse lingered, re-kicking
 a tracer that would never wait for it again. That is a guest process wedged in a
@@ -2654,7 +2699,7 @@ returned before `strace` had heard of its child's exit. So
 - *The release sends the parent a `SIGCHLD`* naming the child
   (`PT_RELEASE_MAGIC` in `si_uid`, which qemu-user passes through where it
   rewrites a `SIGCHLD`'s value): from the tracer's collection of the exit
-  (`ptrace_collect`, `ptrace_reap_dead`), from its orderly exit
+  (`ptrace_take`), from its orderly exit
   (`pt_tracer_release`), or — the tracer killed outright — from the parent's
   own finding (a wait, or the SIGCHLD watcher's look every 100 ms). The
   parent's capture reads the notice off the zombie (`chld_released`: a look
@@ -2669,7 +2714,7 @@ returned before `strace` had heard of its child's exit. So
   a zombie and for the parent to have taken the notice
   (`pt_release_collected`, with a bound), however the child died -- a
   `SIGKILL`'s death, which no exit of the child's publishes, included
-  (`ptrace_reap_dead`) -- and a tracee leaving a stop for one
+  (`pt_death_found`) -- and a tracee leaving a stop for one
   its watcher is still handing back (`sig_chld_settle`), or, where it blocks
   `SIGCHLD` there, as it unblocks it (`sig_chld_sync`). A parent the tracer
   holds in a stop so takes its `SIGCHLD` first when it is resumed; it used to
@@ -2852,8 +2897,9 @@ kernel runs it (`src/arm64emu/chroot/signal.c`, "group stop"; `src/arm64emu/chro
   `SIGNAL_CLD_MASK`; `jc_rp_notify`); before the stop was complete, a
   `CLD_STOPPED` with status 0 instead. A tracer's own `CLD_STOPPED` reports the
   `group_exit_code` as the parent left it — 0 once its wait took it. Every wait
-  looks in the registry first (`jc_wait_model`), woken to look by the wake
-  kick, once a child ever posted to it. What the host does report of such a
+  looks in the registry as well (`jc_wait_model`; *Whose turn it is*, above),
+  woken to look by the wake kick, once a child ever posted to it. What the host
+  does report of such a
   process is the emulator's own doing and is not shown (`jc_host_artefact`,
   and `host_catcher` for the notices): the host continue that wakes a stopped
   process an attach adopts, the host stop the group stop is handed over as when

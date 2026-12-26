@@ -266,10 +266,20 @@ static int jc_route(s32 tgid, s32 tid, int pidfd, int sig, const u8 *gsi, s64 *r
     return 1;
 }
 
+/* Signal `sig` sent through the host to process `pid`, or to the thread `pid`
+ * of one: `r`, as the host's call answered. A SIGKILL leaves its target in no
+ * ptrace stop (ptrace_killed). */
+static u64 sent(long r, s32 pid, int sig) {
+    if (r < 0) return host_err();
+    if (sig == SIGKILL) ptrace_killed(pid);
+    return 0;
+}
+
 static s64 kill_one(s32 pid, int sig) {
     s64 r;
     if (jc_route(pid, 0, -1, sig, NULL, &r)) return r;
-    return kill((pid_t)pid, sig_send_host_nr(sig)) < 0 ? -errno : 0;
+    if (sig == SIGKILL && pid == (s32)getpid()) ptrace_killed(pid);   /* no after */
+    return (s64)sent(kill((pid_t)pid, sig_send_host_nr(sig)), pid, sig);
 }
 
 /* kill(2) with a non-positive pid: a process group (0 = the caller's, -pgid =
@@ -336,8 +346,7 @@ SYSDEF(tkill) {
     if (!proctab_has_task(tid)) return (u64)(s64)-ESRCH;
     s64 r;
     if (jc_route(0, tid, -1, (int)a1, NULL, &r)) return (u64)r;
-    return syscall(SYS_tkill, (pid_t)tid, sig_send_host_nr((int)a1)) < 0
-               ? host_err() : 0;
+    return sent(syscall(SYS_tkill, (pid_t)tid, sig_send_host_nr((int)a1)), tid, (int)a1);
 }
 
 SYSDEF(tgkill) {
@@ -366,8 +375,8 @@ SYSDEF(tgkill) {
     }
     s64 r;
     if (jc_route(tgid, tid, -1, (int)a2, NULL, &r)) return (u64)r;
-    return syscall(SYS_tgkill, (pid_t)tgid, (pid_t)tid, sig_send_host_nr((int)a2)) < 0
-               ? host_err() : 0;
+    return sent(syscall(SYS_tgkill, (pid_t)tgid, (pid_t)tid, sig_send_host_nr((int)a2)),
+                tid, (int)a2);
 }
 
 /* ---- signalfd(2) ----
@@ -874,8 +883,7 @@ SYSDEF(rt_sigqueueinfo) {
     if (sqi_carry(pid, 0, -1, sig, hs, gsi, &cr)) return cr;
     siginfo_t si;
     sqi_host(&si, hs, gsi, 0);
-    long r = syscall(SYS_rt_sigqueueinfo, (pid_t)pid, hs, &si);
-    return r < 0 ? host_err() : 0;
+    return sent(syscall(SYS_rt_sigqueueinfo, (pid_t)pid, hs, &si), pid, sig);
 }
 
 SYSDEF(rt_tgsigqueueinfo) {
@@ -909,8 +917,7 @@ SYSDEF(rt_tgsigqueueinfo) {
     if (sqi_carry(tgid, tid, -1, sig, hs, gsi, &cr)) return cr;
     siginfo_t si;
     sqi_host(&si, hs, gsi, 1);
-    long r = syscall(SYS_rt_tgsigqueueinfo, (pid_t)tgid, (pid_t)tid, hs, &si);
-    return r < 0 ? host_err() : 0;
+    return sent(syscall(SYS_rt_tgsigqueueinfo, (pid_t)tgid, (pid_t)tid, hs, &si), tid, sig);
 }
 
 SYSDEF(pidfd_send_signal) {
@@ -963,5 +970,5 @@ SYSDEF(pidfd_send_signal) {
     if (r < 0 && errno == ENOSYS)
         r = uinfo ? syscall(SYS_rt_sigqueueinfo, (pid_t)pid, hs, &si)
                   : kill((pid_t)pid, hs);
-    return r < 0 ? host_err() : 0;
+    return sent(r, pid, sig);
 }

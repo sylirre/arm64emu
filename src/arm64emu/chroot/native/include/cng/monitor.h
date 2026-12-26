@@ -294,6 +294,10 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
                       unsigned long mask, unsigned long gtp, int *pt_event);
 int cng_thread_exits_last(void);
 int cng_thread_count(void); /* the guest's threads */
+/* Their order, which is the kernel's of a process's threads: the first of them
+ * but one, and how far on from the calling one, `self`, another is (thread.c). */
+long cng_thread_first(long but);
+unsigned cng_thread_walk(long self, long tid);
 void cng_thread_alone(void);
 int cng_thread_unwinds(void);
 void cng_thread_exit(void) __attribute__((noreturn));

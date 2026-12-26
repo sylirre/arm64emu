@@ -209,6 +209,10 @@ static inline long sys_fork(void) {
 /* __WALL: match a child whatever its exit signal is. sys_wait4 needs it for a
  * child of sys_fork_quiet's, which has none. */
 #define CNG_WALL 0x40000000
+/* It, __WCLONE and __WNOTHREAD: which of its children a wait is for. */
+#define CNG_WKINDS 0xe0000000u
+/* waitid's idtype for a process group's; 0 is the caller's own (5.4). */
+#define CNG_P_PGID 2
 
 /* fork() for a child of ours started from inside a guest process — one the
  * guest must not be able to see.

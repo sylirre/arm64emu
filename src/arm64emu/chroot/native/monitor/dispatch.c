@@ -4495,12 +4495,20 @@ static long sig_target(long pid) {
     return sig_view() && pid_hidden(pid) ? PID_NONE : pid;
 }
 
+/* What a call that sent signal `sig` to `pid`, a process or a thread of one,
+ * has answered: a SIGKILL that has gone ends its stops (cng_pt_killed). */
+static long sig_sent(long r, long pid, long sig) {
+    if (!r && (int)sig == 9 /*SIGKILL*/)
+        cng_pt_killed(pid);
+    return r;
+}
+
 /* One process of a group or broadcast kill: as kill(pid, sig) would, a
  * tracee's stop signal included. */
 static long kill_one(int pid, int sig) {
     if (cng_pt_signal_route(pid, sig, 0))
         return 0;
-    return reissue(pid, sig, 0, 0, 0, 0, __NR_kill);
+    return sig_sent(reissue(pid, sig, 0, 0, 0, 0, __NR_kill), pid, sig);
 }
 
 /* kill(0), kill(-pgrp) and kill(-1) name processes by group or all at once,
@@ -5379,7 +5387,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
         if (child_stack)
             ur->sp = child_stack;
         ur->x[0] = 0;
-        cng_pt_fork_child(ur, ev);
+        cng_pt_fork_child(ur, ev, ftid, orig_flags);
         cng_sig_fork_end();
         cng_sig_in_handler(-1);
         (void)cng_sig_take_deferred(); /* it is sent again: see above */
@@ -5388,6 +5396,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
     }
     ur->x[0] = (u64)ret;
     if (ret > 0) {
+        cng_pt_child_made(ret, orig_flags);
         cng_procreg_fork((int)ret);
         cng_pt_report_event(ur, ev, (u64)ret);
         /* Suspended until the child has exec'd or exited, and what it wrote
@@ -7822,9 +7831,12 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     case __NR_ptrace:
         return cng_pt_syscall(a0, a1, (u64)a2, (u64)a3);
 
-    /* The waits are trapped only on a tracer. From guest context (a bounced
-     * dispatch) the guest's own wait is made by the kernel unless this
-     * process could be owed an emulated stop (cng_pt_wait_native). That wait
+    /* The waits are trapped only on a tracer -- and anywhere on a kernel that
+     * refuses it, a waitid that says which kind of children it is for, or
+     * means its own process group by 0 (seccomp.c). From guest context (a
+     * bounced dispatch) the guest's own
+     * wait is made by the kernel unless this process could be owed an emulated
+     * stop, or the kernel does not take it (cng_pt_wait_native). That wait
      * needs the guest's own mask, which the SIGSYS handler does not run on.
      * There a wait polls the registry instead, and ends for a ptrace kick
      * with CNG_ERESTART (see cng_sig_kick_pending). */
@@ -7864,7 +7876,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * to a task of that group, so a guest's own (raise, pthread_kill) needs no
      * lookup. rt_sigqueueinfo has no group form — the kernel answers ESRCH for
      * a pid of zero or below — and pidfd_send_signal needs a pidfd, which
-     * pidfd_open hands out only for a process the view shows. */
+     * pidfd_open hands out only for a process the view shows: it is trapped
+     * for what a signal does to a tracee alone. */
     case __NR_kill:
         cng_vfork_flush(0); /* it may be the end of this vfork child */
         if (cng_pt_signal_route(a0, (int)a1, 0))
@@ -7872,20 +7885,31 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         /* INT_MIN negates to no group; the kernel answers it with ESRCH. */
         if (sig_view() && (int)a0 <= 0 && (int)a0 != -0x7fffffff - 1)
             return kill_some((int)a0, (int)a1);
-        return reissue(sig_target(a0), a1, a2, a3, a4, a5, nr);
+        return sig_sent(reissue(sig_target(a0), a1, a2, a3, a4, a5, nr), a0,
+                        a1);
     case __NR_tkill:
         cng_vfork_flush(0);
         if (cng_pt_signal_route(a0, (int)a1, 1))
             return 0;
-        return reissue(sig_target(a0), a1, a2, a3, a4, a5, nr);
+        return sig_sent(reissue(sig_target(a0), a1, a2, a3, a4, a5, nr), a0,
+                        a1);
     case __NR_tgkill:
         cng_vfork_flush(0);
         if (cng_pt_signal_route(a1, (int)a2, 1))
             return 0;
-        return reissue(sig_target(a0), a1, a2, a3, a4, a5, nr);
+        return sig_sent(reissue(sig_target(a0), a1, a2, a3, a4, a5, nr), a0,
+                        a2);
     case __NR_rt_sigqueueinfo:
     case __NR_rt_tgsigqueueinfo:
-        return reissue(sig_target(a0), a1, a2, a3, a4, a5, nr);
+        return sig_sent(reissue(sig_target(a0), a1, a2, a3, a4, a5, nr), a0,
+                        nr == __NR_rt_sigqueueinfo ? a1 : a2);
+    case __NR_pidfd_send_signal: {
+        cng_vfork_flush(0);
+        long pid = cng_pt_pidfd(a0);
+        if (!a2 && !a3 && cng_pt_signal_route(pid, (int)a1, 0))
+            return 0;
+        return sig_sent(reissue(a0, a1, a2, a3, a4, a5, nr), pid, a1);
+    }
 
     /* strace reads tracee memory with these before falling back to PEEKDATA.
      * When the peer is one of our stopped tracees they are served from the
@@ -7950,6 +7974,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         /* A vfork child's writes, to the parent that sleeps until here. */
         if (nr == __NR_exit_group || sys_gettid() == sys_getpid())
             cng_vfork_flush(1);
+        if (nr == __NR_exit)
+            cng_pt_thread_ends(); /* others go on: what was its is not theirs */
         cng_pt_exit_report(wstatus);
         if (nr == __NR_exit && cng_thread_unwinds())
             cng_thread_exit();

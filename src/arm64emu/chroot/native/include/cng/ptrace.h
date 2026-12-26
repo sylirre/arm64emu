@@ -222,7 +222,7 @@ int cng_pt_clone_event(unsigned long clone_flags);
  * comes from cng_pt_report_thread, once the thread is there. */
 struct cng_pt_follow {
     int event; /* PTRACE_EVENT_CLONE, or 0: not followed */
-    int tracer;
+    int tracer, tracer_tid;
     unsigned int options;
     unsigned int seize;
 };
@@ -235,7 +235,19 @@ void cng_pt_report_thread(struct cng_uregs *r, int event, long tid);
  * the parent's tracer follows this creation: the child auto-attaches to the same
  * tracer and parks in its initial stop. Zero leaves it untraced. Also resets the
  * inherited tracee state either way. */
-void cng_pt_fork_child(struct cng_uregs *r, int event);
+/* `by` is the thread that made it, with clone flags `flags`. */
+void cng_pt_fork_child(struct cng_uregs *r, int event, long by,
+                       unsigned long flags);
+/* ...and parent side, for every process made, traced or not: child `pid`, for
+ * the order a tracer's wait goes through its children in. */
+void cng_pt_child_made(long pid, unsigned long flags);
+
+/* The calling thread is ending while others of its process go on: its children
+ * are another's from here on, and its tracees nobody's (exit_ptrace). And an
+ * execve has ended every other thread, and goes on, as this one, for thread
+ * `from`, whose of both are its. */
+void cng_pt_thread_ends(void);
+void cng_pt_exec_alone(long from);
 
 /* PTRACE_EVENT_EXIT stop (option TRACEEXIT), then publication of the death to
  * the tracer. `wstatus` is the wait-status word: (code & 0xff) << 8 for exit(),
@@ -350,6 +362,8 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data);
  * Both return the syscall result. */
 long cng_pt_wait4(long pid, u64 status, long options, u64 rusage,
                   const struct cng_ucontext *uc);
+int cng_pt_waitid_kinds(void); /* does the kernel's take CNG_WKINDS (4.7)? */
+int cng_pt_waitid_own_group(void); /* ...and P_PGID 0 (5.4)? */
 long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
                    const struct cng_ucontext *uc);
 
@@ -401,6 +415,16 @@ int cng_pt_signal_route(long pid, int sig, int thread);
 
 /* A child was reaped by the host wait: drop any link it still holds. */
 void cng_pt_note_reaped(long pid);
+
+/* A guest has sent SIGKILL to process `pid`, or to the thread `pid` of one:
+ * none of its threads is in a stop from here on, reported or not, that a wait
+ * or a request could find -- the kernel has them out of it before the kill
+ * returns -- and its death is the next its tracer hears of it. */
+void cng_pt_killed(long pid);
+
+/* The process a pidfd of the calling thread's names, where anything is traced
+ * at all, for a signal sent through it; else 0. */
+long cng_pt_pidfd(long fd);
 
 /* Arm interception for a task that became a tracer (stacks the narrow filter
  * and kicks its sibling threads to do the same) or a tracee (stacks the

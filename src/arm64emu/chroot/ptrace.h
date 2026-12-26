@@ -218,10 +218,11 @@ int  ptrace_tgid_traced(s32 tgid);
 void ptrace_wake_waiter(s32 pid);
 /* A tracer's look at its tracees for what the host did to them that no
  * guest code of theirs can say (ptracetab.c, "the ptrace watchdog"): a death
- * by SIGKILL, told as the kernel's notice; a SIGSTOP from outside, turned
- * into the signal it is to the tracee. The watchdog makes it every 100 ms,
+ * by SIGKILL, told as the kernel's notice, and a wait's to take from then on
+ * (ptrace_ready); a SIGSTOP from outside, turned into the signal it is to the
+ * tracee. How many such deaths it found. The watchdog makes it every 100 ms,
  * a tracer's wait as it goes round. */
-void ptrace_watch_tracees(void);
+int  ptrace_watch_tracees(void);
 /* Bring thread `tid` of this process to its run-loop boundary (the kick). */
 void ptrace_kick_thread(s32 tid);
 /* Is process `tgid` stopped by the host (a stop the host carried out, which
@@ -309,10 +310,43 @@ int  ptrace_any_trace(void);
  * members of a process group (P_PGID, wait4(-pgid), and wait4(0) for the
  * caller's own, taken when the wait begins) -- eligible_pid. `thread`, when
  * nonzero, is the waiting thread under __WNOTHREAD: only the tracees that
- * thread traces are asked about, where any thread of the tracer process may
- * otherwise wait for every tracee of it. */
+ * thread traces, or has forked, are asked about, where any thread of the
+ * tracer process may otherwise wait for every tracee of it. `opts` are the
+ * wait's own options, which say what kind of child it finds as one
+ * (__WCLONE, __WALL). */
 enum { PT_SEL_ANY, PT_SEL_PID, PT_SEL_PGID };
-typedef struct { int type; s32 id; s32 thread; } PtWaitSel;
+typedef struct { int type; s32 id; s32 thread; u32 opts; } PtWaitSel;
+
+/* Where a wait for any child, or a group's, comes to one: such a wait is
+ * answered by the first it comes to that has something to report, and the
+ * kernel's (__do_wait) goes to the calling thread's children, the oldest
+ * first, whoever traces them; then to the tracees it attached, the latest
+ * first; and then to the same of every other thread of the process, those made
+ * after it first and round to those made before it (not under __WNOTHREAD).
+ * The table's own order, which it was, is none, and starved whoever was at its
+ * end: a tracee in its system calls is back in its next stop before a tracer
+ * that has resumed it asks again, so two of them in front of the rest had
+ * every wait there was, and a program whose main thread waited for a third to
+ * start never went on. */
+typedef struct { u32 thr, list, nth; } WaitPlace;
+static inline int wait_before(const WaitPlace *a, const WaitPlace *b) {
+    if (a->thr != b->thr) return a->thr < b->thr;
+    if (a->list != b->list) return a->list < b->list;
+    return a->nth < b->nth;
+}
+/* ...to child `pid` of this process, among its children (sys_proc.c). 0 for
+ * one that is none, or that a wait with these options does not find there: a
+ * clone child without __WCLONE or __WALL, and any other with __WCLONE. */
+int  wait_child_place(s32 pid, u32 opts, WaitPlace *at);
+/* ...to tracee `pid` of this process, among its tracees. 0 for one that is
+ * none of ours. */
+int  ptrace_place(s32 pid, WaitPlace *at);
+/* How many threads on from the calling one it comes to thread `tid`'s, as an
+ * order: 0 is the caller itself (sys_proc.c). */
+u32  thr_walk(s32 tid);
+/* Is `pid` a child of this process, dead or alive, or reaped just now
+ * (sys_proc.c)? */
+int  proc_own_child(s32 pid);
 /* Does the caller currently trace a task the wait selects?
  * A tracer attached to a non-child via PTRACE_ATTACH/SEIZE has no host child,
  * so a host wait4 ECHILD is not terminal while this is true: the tracee's stop
@@ -322,24 +356,33 @@ typedef struct { int type; s32 id; s32 thread; } PtWaitSel;
  * for stops alone it is nothing to wait for -- ECHILD, as the kernel's
  * wait_consider_task has it. */
 int  ptrace_have_tracee(PtWaitSel sel, int dead_too);
-/* One ready ptrace-stop or synthetic exit of a tracee the wait selects. On
- * success fills *status (a wait-status word: WIFSTOPPED for a stop)
- * and *outpid, returns 1; else 0. `ru` (optional) receives the tracee's
- * rusage as of the stop or exit. A tracer sees its tracees' stops whatever
- * it waits for (the kernel's wait_task_stopped); `flags` says what else:
+/* The first tracee the wait comes to, of those it selects, that has something
+ * to report -- a stop no wait has taken yet, or its end, where that is not a
+ * child's of ours, the host's to report -- and where it comes to it. Nothing
+ * is taken; 0 when there is none. A tracer sees its tracees' stops whatever it
+ * waits for (the kernel's wait_task_stopped); `flags` says what else:
  * PT_WAIT_EXITS reports exits too (wait4 always, waitid under WEXITED), and
  * PT_WAIT_KEEP leaves what it reports to be reported again (WNOWAIT). */
 #define PT_WAIT_EXITS 1
 #define PT_WAIT_KEEP  2
-int  ptrace_collect(PtWaitSel sel, int flags, int *status, s32 *outpid, PtRusage *ru);
-/* Backstop: a non-child tracee killed by an uncatchable SIGKILL vanishes without
- * a registry event. Detect its dead/zombie host process and report a synthetic
- * WIFSIGNALED(SIGKILL) so a sibling tracer's wait4 poll does not hang. Fills the
- * status and outpid out-params and returns 1 if found, else 0. `ru` (optional)
- * receives the corpse's last published rusage -- nobody ran in it to stamp a
- * fresh one, so it is the snapshot from its last stop. `keep` (WNOWAIT) leaves
- * the death to be reported again. */
-int  ptrace_reap_dead(PtWaitSel sel, int keep, int *status, s32 *outpid, PtRusage *ru);
+typedef struct { int link; s32 pid, tgid; WaitPlace at; } PtReady;
+int  ptrace_ready(PtWaitSel sel, int flags, PtReady *r);
+/* What it has to report, given to the wait: *status (a wait-status word:
+ * WIFSTOPPED for a stop) and *outpid. `ru` (optional) receives the tracee's
+ * rusage as of the stop or exit -- of one killed outright, where nobody ran to
+ * stamp a fresh one, as of its last stop. 0 when another wait had it first. */
+int  ptrace_take(const PtReady *r, int flags, int *status, s32 *outpid, PtRusage *ru);
+/* Has child `pid`, dead by the host's word (its wait status `status`), threads
+ * that this process traces and whose ends no wait has taken? They come first:
+ * a kernel has no leader waited for before the last of its group's other
+ * threads is gone (delay_group_leader). They ended with it, and are found to
+ * have here, where none of them could say so. */
+int  ptrace_threads_due(s32 pid, int status);
+/* A guest has sent SIGKILL to process `pid`, or to the thread `pid` of one:
+ * none of its threads is in a stop from here on, reported or not, that a wait
+ * could find -- the kernel has them out of it before the kill returns -- and
+ * its death is the next its tracer hears of it. */
+void ptrace_killed(s32 pid);
 /* Sample the state-change generation. Take it *before* checking the registry
  * and the host WNOHANG wait, then sleep with ptrace_tracer_wait(gen, ms): a
  * stop/exit published in between bumps the generation and the sleep returns

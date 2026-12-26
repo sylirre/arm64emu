@@ -1915,6 +1915,8 @@ u32  proctab_jc_word(s32 pid);
 int  proctab_jc_any(void);                       /* a child ever posted to us */
 void proctab_jc_live_set(int live);              /* our emulated stop is in force */
 int  proctab_jc_live(s32 pid);
+/* The first child a wait comes to (ptrace.h, WaitPlace) that has such a report
+ * for it, of those `seltype` and `selid` select: taken, or only looked at. */
 int  proctab_jc_take(int seltype, s32 selid, int stops, int conts, int keep,
                      s32 *pid, int *kind, int *code);
 void proctab_jc_art_set(u32 bits);

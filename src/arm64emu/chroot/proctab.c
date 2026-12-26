@@ -4214,29 +4214,41 @@ int proctab_jc_take(int seltype, s32 selid, int stops, int conts, int keep,
                     s32 *pid, int *kind, int *code) {
     if (!g_tab || !proctab_jc_any()) return 0;
     s32 me = (s32)getpid();
-    for (int i = 0, n = slots_used(); i < n; i++) {
-        struct ProcEnt *e = &g_tab[i];
-        s32 p = __atomic_load_n(&e->pid, __ATOMIC_ACQUIRE);
-        if (p <= 0 || __atomic_load_n(&e->exited, __ATOMIC_ACQUIRE)) continue;
-        if (__atomic_load_n(&e->jc_parent, __ATOMIC_ACQUIRE) != me) continue;
-        u32 w = __atomic_load_n(&e->jc, __ATOMIC_ACQUIRE);
-        int is_stop = stops && (w & JCW_STOPPED) && (w & JCW_CODE);
-        int is_cont = conts && (w & JCW_CONTINUED);
-        if (!is_stop && !is_cont) continue;
-        if (seltype == 1 && p != selid) continue;
-        if (seltype == 2 && getpgid((pid_t)p) != (pid_t)selid) continue;
-        if (host_ppid(p) != me) continue;   /* reparented, or not ours after all */
-        *pid = p;
+    for (;;) {
+        struct ProcEnt *first = NULL;
+        WaitPlace fat = { 0, 0, 0 };
+        u32 fw = 0;
+        for (int i = 0, n = slots_used(); i < n; i++) {
+            struct ProcEnt *e = &g_tab[i];
+            s32 p = __atomic_load_n(&e->pid, __ATOMIC_ACQUIRE);
+            if (p <= 0 || __atomic_load_n(&e->exited, __ATOMIC_ACQUIRE)) continue;
+            if (__atomic_load_n(&e->jc_parent, __ATOMIC_ACQUIRE) != me) continue;
+            u32 w = __atomic_load_n(&e->jc, __ATOMIC_ACQUIRE);
+            if (!(stops && (w & JCW_STOPPED) && (w & JCW_CODE)) &&
+                !(conts && (w & JCW_CONTINUED)))
+                continue;
+            if (seltype == PT_SEL_PID && p != selid) continue;
+            if (seltype == PT_SEL_PGID && getpgid((pid_t)p) != (pid_t)selid) continue;
+            if (host_ppid(p) != me) continue;   /* reparented, or not ours after all */
+            WaitPlace at = { 0, 0, ~0u };       /* the youngest, where unknown */
+            wait_child_place(p, G_WALL, &at);
+            if (first && !wait_before(&at, &fat)) continue;
+            first = e;
+            fat = at;
+            fw = w;
+            *pid = p;
+        }
+        if (!first) return 0;
+        int is_stop = stops && (fw & JCW_STOPPED) && (fw & JCW_CODE);
         *kind = is_stop ? JCW_STOPPED : JCW_CONTINUED;
-        *code = (int)(w & JCW_CODE);
+        *code = (int)(fw & JCW_CODE);
         if (keep) return 1;
-        u32 nw = is_stop ? (w & ~JCW_CODE) : (w & ~JCW_CONTINUED);
-        if (__atomic_compare_exchange_n(&e->jc, &w, nw, false,
+        u32 nw = is_stop ? (fw & ~JCW_CODE) : (fw & ~JCW_CONTINUED);
+        if (__atomic_compare_exchange_n(&first->jc, &fw, nw, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return 1;
-        i--;   /* changed under us: look at it again */
+        /* changed under us: look again */
     }
-    return 0;
 }
 
 /* Our own entry without a search (own_entry), anyone else's by one. */

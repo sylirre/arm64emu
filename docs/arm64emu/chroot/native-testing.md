@@ -206,6 +206,17 @@ A test that differs all the same and says that it needs something of its host
 which this one does not have (`NEEDS-HOST-SYSCALL`, `hostenv.sh`) is skipped, by
 that name.
 
+The self-checking `ptrace/` programs of chroot mode's suite are not among M30's
+tests. M18 runs those that say what a wait answers (`waitorder`, `letgo`,
+`waitid_tracer`, `waitsel`) under the tier, and each once more as on a kernel
+before 4.7, whose `waitid` refuses the options that name a kind of children, and
+a `P_PGID` of 0 as every kernel before 5.4 does:
+`tests/arm64emu/chroot/seccomp_wrap.c -w`, built for the guest's architecture,
+puts those refusals in front of the tier (the `(old-waitid tier)` rows). There,
+and on a host that is so old itself, `waitorder` is told that a clone child's
+end cannot be looked at without being taken (its argument `blind`), and expects
+`EINVAL` for such a look instead of the answer.
+
 ## Adding a milestone script
 
 Source-level contract for a new `tests/arm64emu/chroot/native/mNN_*.sh`:

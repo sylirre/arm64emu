@@ -123,8 +123,11 @@ struct cng_thr {
     unsigned long host[3]; /* inside what its libc mapped for it: the TLS,
                               the shadow call stack, the alternate stack (the
                               top); 0: none, or inside `map` */
+    unsigned nth;        /* which of the threads made here it was, from 1; 0
+                            for one that has yet to say */
 };
 static struct cng_thr g_thr[THR_N];
+static unsigned g_thr_made; /* cng_thr.nth */
 
 /* Every other thread's: the main thread's, as main() found it (rt.c), or in
  * a fork child the one thread's. */
@@ -178,6 +181,42 @@ static struct cng_thr *thr_claim(long tid) {
     return 0;
 }
 
+/* The first of the threads there are, in the order they were made, `but` that
+ * one and a main thread that has ended: 0 for none. */
+long cng_thread_first(long but) {
+    long pid = sys_getpid(), first = 0;
+    unsigned nth = 0;
+    if (but != pid && !cng_own_ended())
+        return pid;
+    for (int i = 0; i < THR_N; i++) {
+        long tid = __atomic_load_n(&g_thr[i].tid, __ATOMIC_ACQUIRE);
+        unsigned n = __atomic_load_n(&g_thr[i].nth, __ATOMIC_RELAXED);
+        if (tid <= 0 || !n || tid == but || tid == pid || (first && n > nth))
+            continue;
+        first = tid;
+        nth = n;
+    }
+    return first;
+}
+
+/* How many threads on from the calling one, `self`, the kernel comes to `tid`,
+ * going through a process's threads (while_each_thread): those made after the
+ * caller first, then round to those made before it. As an order, that is: the
+ * main thread is 0, and the rest have their number. One that is gone stands for
+ * the first there is, whose its children are now. */
+unsigned cng_thread_walk(long self, long tid) {
+    if (tid == self)
+        return 0; /* nearly every time, and asked for each tracee of a wait */
+    long pid = sys_getpid();
+    const struct cng_thr *t = tid > 0 && tid != pid ? thr_find(tid) : 0;
+    if (tid != pid && !t) {
+        tid = cng_thread_first(0);
+        t = tid != pid ? thr_find(tid) : 0;
+    }
+    const struct cng_thr *me = self != pid ? thr_find(self) : 0;
+    return (t ? t->nth : 0) - (me ? me->nth : 0);
+}
+
 static int thr_in_map(const struct cng_thr *t, unsigned long a) {
     return a - t->map < t->maplen;
 }
@@ -200,6 +239,7 @@ static void thr_free(struct cng_thr *t) {
     t->host[0] = t->host[1] = t->host[2] = 0;
     t->ctid = 0;
     t->pthread = 0;
+    __atomic_store_n(&t->nth, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&t->tid, -1, __ATOMIC_RELEASE);
 }
 
@@ -362,6 +402,9 @@ static void *thr_start(void *arg) {
     }
     __asm__ volatile("mrs %0, tpidr_el0\n\tmov %1, x18"
                      : "=r"(t->h.tp), "=r"(t->h.x18));
+    __atomic_store_n(&t->nth,
+                     __atomic_add_fetch(&g_thr_made, 1, __ATOMIC_RELAXED),
+                     __ATOMIC_RELAXED);
     t->map = s->map;
     t->maplen = s->maplen;
     /* The marks (see the top): a kernel's new thread has no alternate stack,
@@ -662,7 +705,8 @@ void cng_thread_fork_child(void) {
             thr_bury(g_thr[i].tid, g_thr[i].map, g_thr[i].maplen);
     }
     for (int i = 0; i < THR_N; i++)
-        g_thr[i].tid = 0;
+        if (g_thr[i].tid || g_thr[i].nth) /* a page written is one copied */
+            g_thr[i].tid = g_thr[i].nth = 0;
     cng_host_tp = tp;
     g_main_hctx.tp = tp;
     g_main_hctx.x18 = have ? keep.h.x18 : x18;

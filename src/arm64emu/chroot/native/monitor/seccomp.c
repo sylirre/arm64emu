@@ -12,6 +12,7 @@
 #include "cng/monitor.h"
 #include "cng/procfs.h"
 #include "cng/procreg.h"
+#include "cng/ptrace.h"
 #include "cng/rt.h"
 #include "cng/seccomp.h"
 #include "cng/syscall.h"
@@ -485,7 +486,7 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
 
     /* Build the trapped syscall list (path set + SysV IPC set, plus the id set
      * when faking, plus the conditional entries below). */
-    int nr[NPATH + NIPC + NID + NROFD + 17];
+    int nr[NPATH + NIPC + NID + NROFD + 18];
     int nsys = 0;
     for (int i = 0; i < NPATH; i++)
         nr[nsys++] = path_syscalls[i];
@@ -542,6 +543,7 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
         nr[nsys++] = __NR_tgkill;
         nr[nsys++] = __NR_rt_sigqueueinfo;
         nr[nsys++] = __NR_rt_tgsigqueueinfo;
+        nr[nsys++] = __NR_pidfd_send_signal;
     }
     /* getdents64 does three jobs, and it has to be trapped for any one of them:
      * it hides the l2s backing files, it filters host processes out of a /proc
@@ -830,6 +832,48 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
     f[n++] = (struct sock_filter)CNG_BPF_STMT(
         CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
 
+    /* waitid, only for what a kernel older than it refuses, and only on such a
+     * one: the kinds of children __WALL, __WCLONE and __WNOTHREAD name
+     * (args[3]; 4.7), and the caller's own process group, P_PGID with 0
+     * (args[0], args[1]; 5.4). The kernel the guest is told of takes them
+     * (ptrace.c, cng_pt_waitid). wait4 always did. */
+    int nk = cng_pt_waitid_kinds() ? 0 : 3; /* the instructions each needs */
+    int ng = cng_pt_waitid_own_group() ? 0 : 4;
+    if (nk + ng) {
+        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)__NR_waitid, 0,
+            (uint8_t)(nk + ng + 2)); /* not waitid -> reload nr */
+        if (nk) {
+            f[n++] = (struct sock_filter)CNG_BPF_STMT(
+                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS,
+                CNG_SD_ARGS + 24); /* A = options */
+            f[n++] = (struct sock_filter)CNG_BPF_STMT(
+                CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_WKINDS);
+            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 0,
+                (uint8_t)(ng + 1)); /* one of them -> trap */
+        }
+        if (ng) {
+            f[n++] = (struct sock_filter)CNG_BPF_STMT(
+                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS,
+                CNG_SD_ARGS); /* A = idtype */
+            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, CNG_P_PGID, 0,
+                2); /* no group -> allow */
+            f[n++] = (struct sock_filter)CNG_BPF_STMT(
+                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS,
+                CNG_SD_ARGS + 8); /* A = id */
+            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 1, 0); /* 0 -> trap */
+        }
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(
+            CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW);
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                                  CNG_SECCOMP_RET_TRAP);
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(
+            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
+    }
+
     /* The mask-taking waits (see the note in path_syscalls): trapped only
      * when the sigset argument is non-NULL. It is a pointer, so both halves
      * are tested. Offsets: for each, "not this nr" skips the whole block;
@@ -1056,14 +1100,17 @@ int cng_install_seccomp_traceall(void) {
  * the tracee's: only the calls whose answer has to account for emulated stops.
  * wait4/waitid are the reason this is on-demand rather than in the base filter
  * — trapping them for every guest would put every shell's blocking wait inside
- * the SIGSYS handler, where all signals are masked. */
+ * the SIGSYS handler, where all signals are masked. (The base filter has the
+ * waitids an old kernel refuses, whose caller would get EINVAL for them.) */
 int cng_build_seccomp_tracer(struct sock_filter *f, int cap) {
     static const int nrs[] = {
         __NR_wait4, __NR_waitid,
         /* Stop signals aimed at a tracee become cooperative group-stops: a real
          * SIGSTOP would freeze it inside its service loop and deadlock the
-         * tracer's next request (strace sends exactly that on ^C). */
-        __NR_kill, __NR_tkill, __NR_tgkill,
+         * tracer's next request (strace sends exactly that on ^C). And a
+         * SIGKILL ends the stop it is in, by whichever of them it goes. */
+        __NR_kill, __NR_tkill, __NR_tgkill, __NR_rt_sigqueueinfo,
+        __NR_rt_tgsigqueueinfo, __NR_pidfd_send_signal,
         /* strace reads tracee memory with these first; served from the mailbox
          * when the peer is one of our stopped tracees, since the host may
          * refuse the real thing (Yama, SELinux) for a process it does not see

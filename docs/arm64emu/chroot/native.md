@@ -753,6 +753,37 @@ The wait is short, and not made for a task that cannot take the kick (one
 the host keeps stopped, one on its way out), which adopts the attach when it
 can.
 
+A tracer's wait takes its children and its tracees in the kernel's order, not
+the link table's: the calling thread's children, the oldest first, then the
+tracees it attached, the latest first, then every other thread's the same way
+(`pt_wait_turn`). The links carry the thread that attached and the number of the
+attach; which thread made each child, in what order and with which exit signal
+is a table of the process's own (`g_kids`), kept from the start, since a process
+may have children before it traces. The host's own children are asked for with
+a look that takes nothing, and what is first is taken after. A tracee belongs to
+the thread that attached it: another's request is `ESRCH`, and `__WNOTHREAD`
+finds only the caller's. The thread's end lets its tracees go, running or
+stopped, with the signal of a stop still to be delivered
+(`cng_pt_thread_ends`, `PT_LET_GO`), or kills them under
+`PTRACE_O_EXITKILL`; so does an `execve` by another thread of its process. They
+used to stay as they were, a stopped one for good. A `SIGKILL` sent to a tracee
+by any of the calls that send one, `pidfd_send_signal` included, ends its stop
+at once (`cng_pt_killed`): no wait is told of it any more, and a request is
+`ESRCH`. The programs that check this are chroot mode's (`waitorder`, `letgo`,
+`waitid_tracer`, `waitsel`), run here by `m18_ptrace.sh`.
+
+`waitid` takes `__WALL`, `__WCLONE` and `__WNOTHREAD` since Linux 4.7 only. On a
+kernel that refuses them the base filter traps a `waitid` that has one, of a
+process that traces nothing too, and the table of children answers for the kind
+(`cng_pt_waitid_kinds`). A clone child is asked about with `wait4` there, which
+finds it, but also takes what it finds, an end included. So one that may have
+something for a wait that is to leave it there (`WNOWAIT`), or that asks for no
+end, cannot be told of: where nothing else has its turn, that wait gets the
+`EINVAL` the kernel has for the option (`pt_kid_unseen`). `P_PGID` with 0, the
+caller's own process group, is taken since 5.4 only: on an older kernel the
+filter traps that one as well, and the wait is made for the group's number
+(`cng_pt_waitid_own_group`).
+
 A wait the
 `SIGSYS` handler polls for a tracer or a tracee is cut short by a signal the
 guest takes delivery of the way `do_wait` is, with `ERESTARTSYS`: made again

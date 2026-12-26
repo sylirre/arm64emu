@@ -477,8 +477,10 @@ tests/arm64emu/chroot/    chroot mode's differential suite: asm + C tests and
 tests/arm64emu/chroot/native/  the native tier's suite: run.sh + lib.sh (host
                           detection) + one m*.sh per milestone (chroot-ng's);
                           guests/ are the AArch64 programs they build. M30 runs
-                          chroot mode's C tests and fixtures under both tiers;
-                          parity/ lists the differences that stay, a file each
+                          chroot mode's C tests and fixtures under both tiers,
+                          and M18 those of its ptrace programs that say what a
+                          wait answers; parity/ lists the differences that stay,
+                          a file each
 docs/arm64emu/            README.md, the user guide (both modes); jit.md,
                           pd.md, parity.md, todo/ (the engines); chroot/
                           (chroot mode's design and internals; native.md,

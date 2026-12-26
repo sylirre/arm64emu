@@ -20,14 +20,17 @@
  *  - accept: glibc's accept() really issues SYS_accept, but Bionic's routes
  *    to the whitelisted accept4 — trapping it would kill a forward that is
  *    safe on every Android device.
- * Two refusals are an old kernel's and not the policy's, for the kernels these
- * phones run: utimensat with AT_EMPTY_PATH is EINVAL, as it is before 5.8, and
- * fchdir is EBADF, as it is before 3.5 for an O_PATH descriptor (a filter sees
- * no more than the number, so here for every one).
+ * Three refusals are an old kernel's and not the policy's, for the kernels
+ * these phones run: utimensat with AT_EMPTY_PATH is EINVAL, as it is before
+ * 5.8; fchdir is EBADF, as it is before 3.5 for an O_PATH descriptor (a filter
+ * sees no more than the number, so here for every one); and waitid is EINVAL
+ * with __WALL, __WCLONE or __WNOTHREAD, as it is before 4.7, and for P_PGID
+ * with 0, as it is before 5.4. The last is all there is under -w, for a suite
+ * that wants such a kernel alone.
  * For the startup reason the harness only wraps LP64 emulator builds: 32-bit
  * glibc with _TIME_BITS=64 statx()es inside ld.so, before main() runs.
  *
- * Usage: seccomp_wrap prog [args...]     exits 97 if seccomp is unavailable.
+ * Usage: seccomp_wrap [-w] prog [args...]   exits 97 if seccomp is unavailable.
  */
 #include <errno.h>
 #include <stddef.h>
@@ -218,8 +221,9 @@ static const unsigned trapped[] = {
 #define NTRAP (sizeof trapped / sizeof trapped[0])
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s prog [args...]\n", argv[0]);
+    int waits = argc > 1 && !strcmp(argv[1], "-w");
+    if (argc < 2 + waits) {
+        fprintf(stderr, "usage: %s [-w] prog [args...]\n", argv[0]);
         return 2;
     }
 
@@ -230,8 +234,11 @@ int main(int argc, char **argv) {
      * [4+NTRAP] goto [4+NTRAP+2]    [4+NTRAP+1] RET TRAP
      * [4+NTRAP+2] fchdir? RET ERRNO(EBADF)
      * [4+NTRAP+4] utimensat, and its flags (args[3]) have AT_EMPTY_PATH?
-     *             RET ERRNO(EINVAL) : RET ALLOW */
-    struct sock_filter prog[NTRAP + 13];
+     *             RET ERRNO(EINVAL) : on, with nr loaded again
+     * then waitid, and its options (args[3]) have __WNOTHREAD, __WALL or
+     * __WCLONE, or its idtype and id (args[0], args[1]) are P_PGID and 0?
+     * RET ERRNO(EINVAL) : RET ALLOW. Under -w the walk goes there from [4]. */
+    struct sock_filter prog[NTRAP + 23];
     unsigned n = 0;
     prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
                                       offsetof(struct seccomp_data, arch) };
@@ -241,6 +248,8 @@ int main(int argc, char **argv) {
                                       SECCOMP_RET_ALLOW };
     prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
                                       offsetof(struct seccomp_data, nr) };
+    if (waits)
+        prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JA, 0, 0, NTRAP + 9 };
     for (unsigned i = 0; i < NTRAP; i++)
         prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K,
                                           (unsigned char)(NTRAP - i), 0,
@@ -252,12 +261,29 @@ int main(int argc, char **argv) {
                                       __NR_fchdir };
     prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
                                       SECCOMP_RET_ERRNO | EBADF };
-    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K, 0, 3,
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K, 0, 4,
                                       __NR_utimensat };
     prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
                                       offsetof(struct seccomp_data, args[3]) };
     prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JSET | BPF_K, 0, 1,
                                       0x1000 /* AT_EMPTY_PATH */ };
+    prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
+                                      SECCOMP_RET_ERRNO | EINVAL };
+    prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
+                                      offsetof(struct seccomp_data, nr) };
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K, 0, 7,
+                                      __NR_waitid };
+    prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
+                                      offsetof(struct seccomp_data, args[3]) };
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JSET | BPF_K, 4, 0,
+                                      0xe0000000 };
+    prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
+                                      offsetof(struct seccomp_data, args[0]) };
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K, 0, 3,
+                                      2 /* P_PGID */ };
+    prog[n++] = (struct sock_filter){ BPF_LD | BPF_W | BPF_ABS, 0, 0,
+                                      offsetof(struct seccomp_data, args[1]) };
+    prog[n++] = (struct sock_filter){ BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0 };
     prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
                                       SECCOMP_RET_ERRNO | EINVAL };
     prog[n++] = (struct sock_filter){ BPF_RET | BPF_K, 0, 0,
@@ -270,7 +296,8 @@ int main(int argc, char **argv) {
                 strerror(errno));
         return 97;
     }
-    execvp(argv[1], argv + 1);
-    fprintf(stderr, "seccomp_wrap: exec %s: %s\n", argv[1], strerror(errno));
+    argv += 1 + waits;
+    execvp(argv[0], argv);
+    fprintf(stderr, "seccomp_wrap: exec %s: %s\n", argv[0], strerror(errno));
     return 126;
 }

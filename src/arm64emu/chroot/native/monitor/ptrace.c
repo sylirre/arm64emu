@@ -55,6 +55,7 @@ enum {
     PT_CMD_SETREGS, /* addr = NT_*, rlen bytes in data[] */
     PT_CMD_RESUME,  /* addr = inject sig, arg = PT_RES_* */
     PT_CMD_DETACH,  /* addr = inject sig */
+    PT_CMD_LET_GO,  /* its tracer has ended; arg = this command's cmd_seq */
 };
 
 /* Resume submodes. */
@@ -64,15 +65,42 @@ enum { PT_RES_CONT = 0, PT_RES_SYSCALL = 1, PT_RES_SINGLESTEP = 2 };
 #define PT_JC_STOPPED   1
 #define PT_JC_CONTINUED 2
 
+/* A wait's options, waitid's and wait4's (whose WUNTRACED is WSTOPPED), and
+ * the last three a child's kind and whose it is. */
+#define PT_WNOHANG    0x00000001u
+#define PT_WSTOPPED   0x00000002u
+#define PT_WEXITED    0x00000004u
+#define PT_WCONTINUED 0x00000008u
+#define PT_WNOWAIT    0x01000000u
+#define PT_WNOTHREAD  0x20000000u
+#define PT_WALL       ((u32)CNG_WALL)
+#define PT_WCLONE     0x80000000u
+#define PT_WKINDS     CNG_WKINDS
+#define PT_WPOLL_MS   50
+#define PT_SIGCHLD    17
+
 /* PTRACE_GET_SYSCALL_INFO ops. */
 #define PT_SCI_NONE  0
 #define PT_SCI_ENTRY 1
 #define PT_SCI_EXIT  2
 
+/* pt_link.tracer of a tracee whose tracer, a thread, has ended (pt_let_go). */
+#define PT_LET_GO (-1)
+
 struct pt_link {
     s32 tracee; /* 0 = free (CAS-claimed); tid (a main thread's tid is its pid) */
     s32 tgid;   /* the tracee's thread group */
     s32 tracer; /* tracer pid, 0 once detached */
+    s32 tracer_tid; /* ...and the thread of it that traces: a tracer is a task,
+                     * whose own requests these are, and with whose end they
+                     * are over */
+    u32 nth;    /* its attach among the session's: of the tracees that are not
+                 * its children, a tracer's wait comes to the latest first
+                 * (pt_before) */
+    s32 pgid;   /* its process group, as of the attach, or of its end */
+    s32 killed; /* the tracee, once a guest has sent it SIGKILL: in no stop
+                 * any more (cng_pt_killed) */
+    u32 collected; /* a wait has its end */
     u32 options;
     u32 state;             /* PT_ST_*; release/acquire flag for the stop fields */
     u32 reported;          /* a wait already consumed the current stop */
@@ -149,6 +177,7 @@ struct pt_link {
 struct pt_tab {
     u32 global_gen; /* bumped on every stop/exit; the wait-poll sleep futex */
     u32 any_trace;  /* set once anything in the session starts tracing */
+    u32 nattach;    /* attaches so far (pt_link.nth) */
     struct pt_link links[PT_MAX];
 };
 
@@ -358,9 +387,13 @@ static int pt_claim_settled(int i, s32 tid) {
  * reservation therefore carries the tid it is for — as its negative, which no
  * tid scan can match — so a claim in progress can be recognised and waited
  * out, both here and in the loser test. */
+static int pt_task_dead(s32 tid, s32 *ppid_out);
+static int pt_sweep(void);
+
 static struct pt_link *pt_claim(s32 tid, s32 tgid) {
     if (!g_tab || tid <= 0)
         return 0;
+again:
     for (int i = 0; i < PT_MAX; i++) {
         s32 v = __atomic_load_n(&g_tab->links[i].tracee, __ATOMIC_SEQ_CST);
         if (v == tid)
@@ -394,6 +427,8 @@ static struct pt_link *pt_claim(s32 tid, s32 tgid) {
         }
         return e;
     }
+    if (pt_sweep())
+        goto again;
     return 0; /* registry full: the caller degrades to untraced */
 }
 
@@ -402,6 +437,37 @@ static void pt_free(struct pt_link *e) {
         return;
     __atomic_store_n(&e->tracer, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->tracee, 0, __ATOMIC_RELEASE); /* slot free */
+}
+
+/* The links of tasks that are gone and that nobody is left to free: one killed
+ * along with its tracer, or before it could see that it had been let go of
+ * (pt_let_go). Given back, where there is no free slot: 1 when any was. */
+static int pt_sweep(void) {
+    int any = 0;
+    for (int i = 0; i < PT_MAX; i++) {
+        struct pt_link *e = &g_tab->links[i];
+        s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+        s32 tr = __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE);
+        if (t <= 0 || !tr || !pt_task_dead(t, 0) ||
+            (tr > 0 && !pt_task_dead(tr, 0)))
+            continue;
+        pt_free(e);
+        any = 1;
+    }
+    return any;
+}
+
+/* Link `e` is getting its tracer, thread `tid` of one: said, and numbered,
+ * before a stop of it can be seen. Once: a followed child's is claimed by its
+ * creator and by itself. */
+static void pt_link_attached(struct pt_link *e, s32 tid) {
+    u32 none = 0, nth = __atomic_add_fetch(&g_tab->nattach, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->tracer_tid, tid, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->pgid,
+                     (s32)CNG_SYS(__NR_getpgid, e->tgid, 0, 0, 0, 0, 0),
+                     __ATOMIC_RELAXED);
+    __atomic_compare_exchange_n(&e->nth, &none, nth, 0, __ATOMIC_RELEASE,
+                                __ATOMIC_RELAXED);
 }
 
 /* The stop signal of a group stop in force in thread group `tgid`: one a
@@ -1541,8 +1607,8 @@ static char pt_task_stat(s32 tid, s32 *ppid_out) {
     char path[64];
     cng_snprintf(path, sizeof path, "/proc/%d/stat", (int)tid);
     long fd = sys_openat(CNG_AT_FDCWD, path, CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
-    if (fd < 0)
-        return 0; /* gone */
+    if (fd < 0) /* gone; no descriptor to look with says nothing of it */
+        return fd == -EMFILE || fd == -ENFILE || fd == -ENOMEM ? '?' : 0;
     char buf[256];
     long n = sys_read((int)fd, buf, sizeof buf - 1);
     sys_close((int)fd);
@@ -1616,6 +1682,33 @@ static void pt_restop_self(void) {
     CNG_SYS(__NR_kill, sys_getpid(), 19 /*SIGSTOP*/, 0, 0, 0, 0);
 }
 
+/* ---- tracee: a tracer that has ended ---- */
+
+/* Has the tracer of `e`, our link, let go of it (pt_let_go)? The link is ours
+ * to give back then, once that has written its last to it, the command that
+ * says so -- some instructions after what this reads first. */
+static int pt_is_let_go(const struct pt_link *e) {
+    if (__atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != PT_LET_GO)
+        return 0;
+    for (int spin = 0; spin < 4096 &&
+                       (s32)(__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) -
+                             (u32)e->arg) < 0;
+         spin++)
+        __asm__ volatile("yield");
+    return 1;
+}
+
+/* What a stop leaves its tracee when its tracer ends: the code it has at that
+ * moment, which exit_ptrace leaves alone. A signal-delivery stop's is its
+ * signal, until a wait collects the stop (wait_task_stopped): "the pending
+ * signal is injected" (ptrace(2)). It used to be dropped. A stop that is the
+ * tracer's alone leaves nothing. */
+static int pt_orphaned_sig(const struct pt_self *s, const struct pt_link *e) {
+    return s->stop_si && !__atomic_load_n(&e->reported, __ATOMIC_ACQUIRE)
+               ? (int)e->stop_sig
+               : 0;
+}
+
 /* ---- tracee: the service loop ---- */
 
 /* Answer tracer commands while parked. Returns the signal to inject on resume
@@ -1627,7 +1720,9 @@ static int pt_service_loop(struct pt_self *s, struct cng_uregs *r,
     int inject = 0, restop = 0;
     for (;;) {
         while (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) == seen) {
-            fx_wait(&e->cmd_seq, seen, 500);
+            /* Let go of just before the stop: nobody is to say so again. */
+            if (!pt_is_let_go(e))
+                fx_wait(&e->cmd_seq, seen, 500);
             if (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) != seen)
                 break;
             s32 tr = __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE);
@@ -1636,13 +1731,14 @@ static int pt_service_loop(struct pt_self *s, struct cng_uregs *r,
                  * them first under PTRACE_O_EXITKILL); do the same rather than
                  * park here forever. */
                 u32 opts = __atomic_load_n(&e->options, __ATOMIC_ACQUIRE);
+                inject = pt_orphaned_sig(s, e);
                 restop = pt_detach_restop(e);
                 pt_self_detach(s);
                 if (opts & CNG_PTRACE_O_EXITKILL)
-                    CNG_SYS(__NR_exit_group, 0, 0, 0, 0, 0, 0);
+                    CNG_SYS(__NR_kill, sys_getpid(), 9 /*SIGKILL*/, 0, 0, 0, 0);
                 if (restop)
                     pt_restop_self();
-                return 0;
+                return inject;
             }
             /* Still unreaped after 500 ms: our publish-time wake may have raced
              * the tracer's entry into its wait. Re-kick until it is collected. */
@@ -1702,6 +1798,13 @@ static int pt_service_loop(struct pt_self *s, struct cng_uregs *r,
             pt_self_detach(s);
             leave = 1;
             break;
+        case PT_CMD_LET_GO: /* as above, and with nobody there for an answer */
+            inject = pt_orphaned_sig(s, e);
+            restop = pt_detach_restop(e);
+            pt_self_detach(s);
+            if (restop)
+                pt_restop_self();
+            return inject;
         default:
             e->result = -EIO;
             break;
@@ -1757,6 +1860,12 @@ static int pt_stop(struct pt_self *s, struct cng_uregs *r, int stop_sig,
     struct pt_link *e = s ? s->link : 0;
     if (!e || s->in_stop)
         return stop_sig;
+    if (pt_is_let_go(e)) {
+        /* Nobody's tracee any more: a signal is its own, and a stop that is
+         * a tracer's alone is not made. */
+        pt_self_detach(s);
+        return s->stop_si ? stop_sig : 0;
+    }
     s->in_stop = 1;
     /* Our own step breakpoint must not be visible to the tracer's PEEKTEXT. */
     cng_pt_step_clear();
@@ -2030,6 +2139,7 @@ static void pt_child_claim(s32 pid, struct pt_link *parent) {
                      __atomic_load_n(&parent->options, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELAXED);
     e->seize = parent->seize;
+    pt_link_attached(e, __atomic_load_n(&parent->tracer_tid, __ATOMIC_ACQUIRE));
     s32 zero = 0;
     __atomic_compare_exchange_n(&e->tracer, &zero,
                                 __atomic_load_n(&parent->tracer, __ATOMIC_ACQUIRE),
@@ -2074,10 +2184,17 @@ void cng_pt_report_thread(struct cng_uregs *r, int event, long tid) {
  * child cannot look it up: the per-task table is keyed by tid, and in the child
  * that key is new. Plain memory, so the fork carries it across. */
 static struct {
-    s32 tracer;
+    s32 tracer, tracer_tid;
     u32 options;
     u32 seize;
 } g_fork_inherit;
+
+/* This process's own birth: the thread of its parent's that is its parent, a
+ * task, and so its tracer by a PTRACE_TRACEME; and its exit signal, SIGCHLD
+ * but for a clone child, which the kernel's wait finds as one only. */
+static s32 g_made_by;
+static u32 g_exit_sig = PT_SIGCHLD;
+static void pt_kids_none(void);
 
 /* The kernel's rule, in order: CLONE_UNTRACED disables following; a clone
  * carrying an exit signal other than SIGCHLD is a "clone" event -- a thread's
@@ -2104,6 +2221,8 @@ int cng_pt_clone_event(unsigned long flags) {
     if (ev) {
         g_fork_inherit.tracer =
             __atomic_load_n(&s->link->tracer, __ATOMIC_ACQUIRE);
+        g_fork_inherit.tracer_tid =
+            __atomic_load_n(&s->link->tracer_tid, __ATOMIC_ACQUIRE);
         g_fork_inherit.options = o;
         g_fork_inherit.seize = s->link->seize;
     }
@@ -2124,6 +2243,7 @@ int cng_pt_thread_follow(unsigned long flags, struct cng_pt_follow *f) {
     f->event = pt_clone_ev(o, flags);
     if (f->event) {
         f->tracer = __atomic_load_n(&s->link->tracer, __ATOMIC_ACQUIRE);
+        f->tracer_tid = __atomic_load_n(&s->link->tracer_tid, __ATOMIC_ACQUIRE);
         f->options = o;
         f->seize = s->link->seize;
     }
@@ -2147,6 +2267,7 @@ int cng_pt_thread_claim(struct cng_pt_follow *f) {
     }
     __atomic_store_n(&e->options, f->options, __ATOMIC_RELAXED);
     e->seize = f->seize;
+    pt_link_attached(e, f->tracer_tid);
     s32 zero = 0;
     __atomic_compare_exchange_n(&e->tracer, &zero, (s32)f->tracer, 0,
                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
@@ -2187,7 +2308,15 @@ void cng_pt_thread_child(struct cng_ucontext *uc, const struct cng_pt_follow *f)
         pt_stop(s, r, 19 /*SIGSTOP*/, 0, 0, 0, 0);
 }
 
-void cng_pt_fork_child(struct cng_uregs *r, int event) {
+void cng_pt_fork_child(struct cng_uregs *r, int event, long by,
+                       unsigned long flags) {
+    /* A process of its own, with no child yet, and by CLONE_PARENT its
+     * creator's sibling, the child of the thread that one is. */
+    pt_kids_none();
+    if (!(flags & CNG_CLONE_PARENT)) {
+        g_made_by = (s32)by;
+        g_exit_sig = (u32)(flags & 0xff);
+    }
     /* A single-step breakpoint planted in the parent came across the fork in
      * our copy-on-write text, and the bookkeeping that would take it out again
      * (g_step_addr/g_step_orig, plain BSS) came with it. The parent unplants
@@ -2219,7 +2348,7 @@ void cng_pt_fork_child(struct cng_uregs *r, int event) {
      * fork, not in a wait. */
     __atomic_store_n(&g_pt_tracer, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_pt_nwait, 0, __ATOMIC_SEQ_CST);
-    s32 tracer = g_fork_inherit.tracer;
+    s32 tracer = g_fork_inherit.tracer, tracer_tid = g_fork_inherit.tracer_tid;
     u32 opts = g_fork_inherit.options;
     u32 seize = g_fork_inherit.seize;
     if (!event || tracer <= 0) {
@@ -2236,6 +2365,7 @@ void cng_pt_fork_child(struct cng_uregs *r, int event) {
     }
     __atomic_store_n(&e->options, opts, __ATOMIC_RELAXED);
     e->seize = seize;
+    pt_link_attached(e, tracer_tid);
     __atomic_store_n(&e->tracer, tracer, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tab->any_trace, 1, __ATOMIC_RELEASE);
     struct pt_self *s = pt_self_get(1);
@@ -2301,13 +2431,21 @@ void cng_pt_exit_report(int wstatus) {
     /* Publish a synthetic exit whenever the tracer cannot reap this death
      * through its own wait4: a tracer that is not our parent (strace -p, an
      * auto-attached child) never sees the host notification. A direct child's
-     * tracer IS its parent and reaps it for real, so just drop the link. */
+     * tracer IS its parent and reaps it for real, so just drop the link -- but
+     * a clone child's, whose end a wait of any kind finds for its being a
+     * tracee: the tracer has that to know it by (pt_passed_ready), and frees
+     * the link once it has reaped us. */
     s32 tr = __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE);
     s32 me = (s32)sys_getpid();
     s32 tid = (s32)sys_gettid();
     long ppid = CNG_SYS(__NR_getppid, 0, 0, 0, 0, 0, 0);
+    if (tr > 0 && tid == me && tr == (s32)ppid && g_exit_sig != PT_SIGCHLD) {
+        cng_pt_wake_waiters();
+        return;
+    }
     if (tr > 0 && (tid != me || tr != (s32)ppid)) {
         e->exit_status = wstatus;
+        e->pgid = (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
         __atomic_store_n(&e->state, PT_ST_EXITED, __ATOMIC_RELEASE);
         pt_bump_gen();
         pt_wake_tracer(tr);
@@ -2445,7 +2583,7 @@ static int pt_is_stopsig(int sig) {
  * link's thread took: as do_notify_parent_cldstop does when the group stop is
  * complete, when the tracer is not that parent (ptrace_reparented; a tracer
  * that is the parent has the stop itself). The report waits in the link for
- * a wait of the parent's, which takes it with WUNTRACED (pt_collect_jc), and
+ * a wait of the parent's, which takes it with WUNTRACED (pt_jc_ready), and
  * the parent is woken as a tracer is: SIGCHLD, the poll's futex, the kick for
  * a native wait. A guest parent only -- the top guest's parent is not one --
  * and only one whose waits reach us (a tracer's, a tracee's): the
@@ -2719,6 +2857,10 @@ void cng_pt_service_kick(struct cng_ucontext *uc) {
      * pending stays so, for the next request to find. */
     if (s && s->active && s->in_stop)
         return;
+    if (s && s->active && s->link && pt_is_let_go(s->link)) {
+        pt_self_detach(s);
+        return;
+    }
     if (!s || !s->active) {
         /* A pending PTRACE_ATTACH/SEIZE keyed by this task's own tid. */
         struct pt_link *e = pt_find((s32)sys_gettid());
@@ -3207,8 +3349,9 @@ void cng_pt_group_stop(struct cng_ucontext *uc, int sig) {
 
 s32 cng_pt_tracer_pid(void) {
     struct pt_self *s = g_pt_local ? pt_self_get(0) : 0;
-    return s && s->link ? __atomic_load_n(&s->link->tracer, __ATOMIC_ACQUIRE)
-                        : 0;
+    s32 tr = s && s->link ? __atomic_load_n(&s->link->tracer, __ATOMIC_ACQUIRE)
+                          : 0;
+    return tr > 0 ? tr : 0;
 }
 
 /* Did the request this SIGSYS carries displace a trap? A thread takes the
@@ -3390,6 +3533,8 @@ static long pt_traceme(void) {
     struct pt_self *s = pt_self_get(1);
     if (!s)
         return -ENOMEM;
+    if (s->link && pt_is_let_go(s->link))
+        pt_self_detach(s);
     if (s->link)
         return -EPERM; /* already traced */
     s32 me = (s32)sys_getpid();
@@ -3397,6 +3542,9 @@ static long pt_traceme(void) {
     if (!e)
         return -ENOMEM;
     long ppid = CNG_SYS(__NR_getppid, 0, 0, 0, 0, 0, 0);
+    /* The tracer is real_parent, a task: the parent's thread that forked us,
+     * or, that one gone, the first there is (cng_thread_walk). */
+    pt_link_attached(e, g_made_by);
     __atomic_store_n(&e->tracer, (s32)ppid, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tab->any_trace, 1, __ATOMIC_RELEASE);
     s->link = e;
@@ -3653,13 +3801,23 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
             return -EPERM; /* our own thread group: the kernel's rule */
         if (zombie || cng_proc_zombie((int)pid))
             return -EPERM; /* it has ended, whether others of its group have */
-        struct pt_link *e = pt_claim((s32)pid, tgid);
+        /* One its last tracer has let go of by ending is free at once: here,
+         * once it has seen so. */
+        struct pt_link *e;
+        for (int i = 0; i < 200 && (e = pt_find((s32)pid)) != 0 &&
+                        __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) == PT_LET_GO;
+             i++) {
+            struct pt_timespec ts = {0, 1000000L};
+            CNG_SYS(__NR_nanosleep, &ts, 0, 0, 0, 0, 0);
+        }
+        e = pt_claim((s32)pid, tgid);
         if (!e)
             return -ENOMEM;
         s32 zero = 0;
         if (!__atomic_compare_exchange_n(&e->tracer, &zero, me, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             return -EPERM; /* already traced by someone */
+        pt_link_attached(e, (s32)sys_gettid());
         e->seize = (req == CNG_PTRACE_SEIZE);
         __atomic_store_n(&e->options, e->seize ? (u32)data : 0,
                          __ATOMIC_RELAXED);
@@ -3677,8 +3835,12 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
         return 0;
     }
 
+    /* The tracer is the thread that attached, and no other of its process
+     * (ptrace_check_attach). */
     struct pt_link *e = pt_find((s32)pid);
-    if (!e || __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me)
+    if (!e || __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me ||
+        cng_thread_walk(sys_gettid(),
+                        __atomic_load_n(&e->tracer_tid, __ATOMIC_ACQUIRE)))
         return -ESRCH;
 
     if (req == CNG_PTRACE_INTERRUPT) {
@@ -3693,11 +3855,14 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
      * on a tracee in any state (ptrace_check_attach's ignore_state). */
     if (req == CNG_PTRACE_KILL) {
         CNG_SYS(__NR_kill, e->tgid, 9 /*SIGKILL*/, 0, 0, 0, 0);
+        cng_pt_killed(pid);
         return 0;
     }
 
-    /* Everything else needs the tracee parked. */
-    if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_STOPPED)
+    /* Everything else needs the tracee parked, which one sent a SIGKILL is
+     * not any more. */
+    if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_STOPPED ||
+        __atomic_load_n(&e->killed, __ATOMIC_ACQUIRE) == (s32)pid)
         return -ESRCH;
 
     /* A listening tracee (post-LISTEN, parked awaiting SIGCONT) is stopped but
@@ -3892,128 +4057,842 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
     }
 }
 
+/* ---- the children this process has made ----
+ *
+ * Which thread's each is, and which of that thread's children came before it:
+ * what a tracer's wait goes by (below, "whose turn it is in a wait"), and what
+ * the kernel knows and does not say. (/proc/<pid>/task/<tid>/children is an
+ * option's, CONFIG_PROC_CHILDREN's, and in no order of ours.) Every fork's is
+ * noted, a process being free to become a tracer at any time.
+ *
+ * A child reaped by the kernel's own wait -- which a program that traces
+ * nothing makes without us -- leaves its entry here. Those are looked for when
+ * there is no other room, and an entry of ours is believed of a pid only once
+ * the kernel says that is a child (pt_child_found). A child there is no entry
+ * for -- an orphan that came to a subreaper, one forked before arm64emu was
+ * its process's program -- is taken for the youngest. */
+struct pt_kid {
+    s32 pid; /* 0: free, -1: being filled in */
+    s32 by;  /* the thread whose child it is */
+    u32 nth; /* when it became that, among the children there have been */
+    u32 sig; /* its exit signal: SIGCHLD, or another a clone child has */
+};
+static struct cng_tab g_kids = CNG_TAB_INIT(struct pt_kid);
+static u32 g_kids_made; /* pt_kid.nth */
+
+/* A fork child's copy is its parent's. */
+static void pt_kids_none(void) {
+    struct cng_tab_iter it;
+    for (struct pt_kid *k = cng_tab_first(&g_kids, &it); k;
+         k = cng_tab_next(&g_kids, &it))
+        k->pid = 0;
+}
+
+/* Does the kernel's waitid take this, or refuse it with EINVAL as one older
+ * than it does? Asked once, with a look that takes nothing. */
+static int pt_waitid_takes(int *known, long type, long id, u32 opts) {
+    int k = __atomic_load_n(known, __ATOMIC_RELAXED); /* 1: yes, 2: no */
+    if (!k) {
+        opts |= PT_WEXITED | PT_WNOHANG | PT_WNOWAIT;
+        k = CNG_SYS(__NR_waitid, type, id, 0, opts, 0, 0) == -EINVAL ? 2 : 1;
+        __atomic_store_n(known, k, __ATOMIC_RELAXED);
+    }
+    return k == 1;
+}
+
+/* __WALL, __WCLONE and __WNOTHREAD: from 4.7 on. No process is its own child. */
+int cng_pt_waitid_kinds(void) {
+    static int known;
+    return pt_waitid_takes(&known, 1 /*P_PID*/, sys_getpid(), PT_WALL);
+}
+
+/* P_PGID 0, for the caller's own process group: from 5.4 on. */
+int cng_pt_waitid_own_group(void) {
+    static int known;
+    return pt_waitid_takes(&known, CNG_P_PGID, 0, 0);
+}
+
+static struct pt_kid *pt_kid_find(s32 pid) {
+    struct cng_tab_iter it;
+    struct pt_kid *k;
+    for (k = cng_tab_first(&g_kids, &it); k; k = cng_tab_next(&g_kids, &it))
+        if (__atomic_load_n(&k->pid, __ATOMIC_ACQUIRE) == pid)
+            return k;
+    return 0;
+}
+
+/* Is the child of entry `k`, under the number `pid`, none any more? */
+static int pt_kid_gone(const struct pt_kid *k, s32 pid) {
+    return k->sig == PT_SIGCHLD || cng_pt_waitid_kinds()
+               ? !pt_our_child(pid)
+               : CNG_SYS(__NR_kill, pid, 0, 0, 0, 0, 0) == -ESRCH;
+}
+
+/* An entry to fill in: a free one, or one of a child that is none any more.
+ * Those take a call each to tell, so they are looked for only where nothing is
+ * free, and the table is given another page where they were few. */
+static struct pt_kid *pt_kid_slot(void) {
+    for (int swept = 0;;) {
+        struct cng_tab_iter it;
+        struct pt_kid *k;
+        unsigned long n = 0, gone = 0;
+        for (k = cng_tab_first(&g_kids, &it); k; k = cng_tab_next(&g_kids, &it)) {
+            s32 none = 0;
+            if (!__atomic_load_n(&k->pid, __ATOMIC_RELAXED) &&
+                __atomic_compare_exchange_n(&k->pid, &none, -1, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                return k;
+            n++;
+        }
+        for (k = swept ? 0 : cng_tab_first(&g_kids, &it); k;
+             k = cng_tab_next(&g_kids, &it)) {
+            s32 p = __atomic_load_n(&k->pid, __ATOMIC_ACQUIRE);
+            if (p > 0 && pt_kid_gone(k, p))
+                gone += __atomic_compare_exchange_n(&k->pid, &p, 0, 0,
+                                                    __ATOMIC_ACQ_REL,
+                                                    __ATOMIC_RELAXED);
+        }
+        swept = 1;
+        if ((!gone || gone * 4 < n) && !cng_tab_at(&g_kids, n))
+            return 0; /* no page for it: an unknown one */
+    }
+}
+
+void cng_pt_child_made(long pid, unsigned long flags) {
+    if (pid <= 0 || (flags & CNG_CLONE_PARENT))
+        return; /* the latter is its creator's sibling, not its child */
+    struct pt_kid *k = pt_kid_find((s32)pid); /* of one gone, by its number */
+    if (!k && !(k = pt_kid_slot()))
+        return;
+    k->sig = (u32)(flags & 0xff);
+    k->by = (s32)sys_gettid();
+    k->nth = __atomic_add_fetch(&g_kids_made, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&k->pid, (s32)pid, __ATOMIC_RELEASE);
+}
+
+/* The children of every thread but `not`, or those of `from` alone, become
+ * thread `to`'s, as its youngest, in the order they were in. */
+static void pt_kids_hand_on(s32 from, s32 not, s32 to) {
+    u32 upto = __atomic_load_n(&g_kids_made, __ATOMIC_RELAXED);
+    for (;;) {
+        struct cng_tab_iter it;
+        struct pt_kid *k, *first = 0;
+        for (k = cng_tab_first(&g_kids, &it); k; k = cng_tab_next(&g_kids, &it))
+            if (__atomic_load_n(&k->pid, __ATOMIC_ACQUIRE) > 0 &&
+                (from ? k->by == from : k->by != not) &&
+                (s32)(k->nth - upto) <= 0 &&
+                (!first || (s32)(k->nth - first->nth) < 0))
+                first = k;
+        if (!first)
+            return;
+        first->nth = __atomic_add_fetch(&g_kids_made, 1, __ATOMIC_RELAXED);
+        first->by = to;
+    }
+}
+
+/* ---- a tracing thread's end ----
+ *
+ * A tracer is a thread, not its process: its tracees are let go as it ends
+ * (exit_ptrace), whoever of its process goes on, and killed with
+ * PTRACE_O_EXITKILL. They used to be the process's here for as long as it
+ * lived, and a wait of another thread's was told of them.
+ *
+ * A tracee that lives gives its link back itself, being the one that uses it:
+ * in the stop it is in, at its next, or at the kick sent it here. Until then
+ * the link names PT_LET_GO for its tracer, which nobody is, and an attach waits
+ * it out. */
+static void pt_let_go(struct pt_link *e, s32 t) {
+    u32 pending = 1, seq;
+    s32 tgid = e->tgid;
+    int kill = (__atomic_load_n(&e->options, __ATOMIC_ACQUIRE) &
+                CNG_PTRACE_O_EXITKILL) != 0;
+    if (kill)
+        CNG_SYS(__NR_kill, tgid, 9 /*SIGKILL*/, 0, 0, 0, 0);
+    /* Killed, it runs no more. Nor does one that has ended, whose end is
+     * nobody's to hear of now; and one that has not taken its attach yet will
+     * not. */
+    if (kill || __atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_EXITED ||
+        pt_task_dead(t, 0) ||
+        __atomic_compare_exchange_n(&e->attach_pending, &pending, 0, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        pt_free(e);
+        return;
+    }
+    int stopped = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_STOPPED;
+    seq = __atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) + 1;
+    e->cmd = PT_CMD_LET_GO;
+    e->arg = seq;
+    __atomic_store_n(&e->tracer, PT_LET_GO, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->cmd_seq, seq, __ATOMIC_SEQ_CST); /* the last we write */
+    fx_wake(&e->cmd_seq);
+    if (!stopped)
+        pt_kick_attach(tgid, t);
+}
+
+void cng_pt_thread_ends(void) {
+    s32 me = (s32)sys_getpid(), self = (s32)sys_gettid();
+    s32 heir = (s32)cng_thread_first(self);
+    if (heir)
+        pt_kids_hand_on(self, 0, heir);
+    if (!g_tab || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
+        return;
+    int any = 0;
+    for (int i = 0; i < PT_MAX; i++) {
+        struct pt_link *e = &g_tab->links[i];
+        s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+        if (t <= 0 || __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me ||
+            cng_thread_walk(self,
+                            __atomic_load_n(&e->tracer_tid, __ATOMIC_ACQUIRE)))
+            continue;
+        pt_let_go(e, t);
+        any = 1;
+    }
+    if (any)
+        pt_bump_gen(); /* a sibling's wait may have nobody to wait for now */
+}
+
+void cng_pt_exec_alone(long from) {
+    s32 me = (s32)sys_getpid(), self = (s32)sys_gettid();
+    pt_kids_hand_on(0, (s32)from, (s32)from);
+    struct cng_tab_iter it;
+    for (struct pt_kid *k = cng_tab_first(&g_kids, &it); k;
+         k = cng_tab_next(&g_kids, &it))
+        if (k->by == (s32)from)
+            k->by = self;
+    if (!g_tab || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
+        return;
+    for (int i = 0; i < PT_MAX; i++) {
+        struct pt_link *e = &g_tab->links[i];
+        s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+        if (t <= 0 || __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me)
+            continue;
+        /* Those the others' own end did not let go of. */
+        if (__atomic_load_n(&e->tracer_tid, __ATOMIC_ACQUIRE) != (s32)from)
+            pt_let_go(e, t);
+        else
+            __atomic_store_n(&e->tracer_tid, self, __ATOMIC_RELEASE);
+    }
+}
+
 /* ---- tracer: wait4 / waitid ---- */
 
-static int pt_have_tracee(s32 wpid) {
+/* Where a wait comes to one it asks about (below, "whose turn it is in a
+ * wait"): how many threads on from the calling one, among that one's children
+ * or its tracees, and before which of them. */
+struct pt_place {
+    u32 thr, list, nth;
+};
+
+/* What a wait asks for: waitid's idtype and id, a pidfd's being the pid it
+ * names for the registry, and what the guest gave for the kernel; and the
+ * options, waitid's, which wait4's are as well but for WEXITED. And whose wait
+ * it is, asked once: a look at the tracees asks for each of them. */
+#define PT_P_ALL   0
+#define PT_P_PID   1
+#define PT_P_PGID  CNG_P_PGID
+#define PT_P_PIDFD 3
+struct pt_sel {
+    int type;
+    s32 id;
+    u32 opts;
+    s32 me, self; /* the process, the thread */
+    long htype, hid;
+    /* Of the children that have to be waited for to be looked at
+     * (pt_passed_ready): those up to here had nothing. */
+    int tried;
+    struct pt_place tried_at;
+};
+
+/* Does the wait ask about process `pid`, a child of ours? */
+static int pt_sel_child(const struct pt_sel *w, s32 pid) {
+    return w->type == PT_P_PID    ? pid == w->id
+           : w->type == PT_P_PGID ? CNG_SYS(__NR_getpgid, pid, 0, 0, 0, 0,
+                                            0) == w->id
+                                  : 1;
+}
+
+/* The process group a tracee is in: the kernel's word while it is there, a
+ * zombie's included, and what its link was left with once it is gone. */
+static s32 pt_link_pgid(const struct pt_link *e) {
+    long g = CNG_SYS(__NR_getpgid, e->tgid, 0, 0, 0, 0, 0);
+    return g > 0 && __atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_EXITED
+               ? (s32)g
+               : e->pgid;
+}
+
+/* ---- whose turn it is in a wait ----
+ *
+ * A wait for any child, or for a group's, is answered by the first it comes to
+ * that has something to report, and the kernel's (__do_wait) goes to the
+ * calling thread's children, the oldest first, whoever traces them; then to
+ * the tracees it attached, the latest first; and then to the same of every
+ * other thread of the process, those made after it first and round to those
+ * made before it (not under __WNOTHREAD).
+ *
+ * Here what there is to report is known in two places: to the kernel, the
+ * children's ends and what becomes of those that are not traced, and to the
+ * registry, the tracees' stops, the ends of those that are not our children
+ * and a traced child's group stop (pt_jc_stop). Each is asked for its own
+ * first, nothing being taken, and the one the wait comes to before the others
+ * is then taken. The registry used to be gone through as it lies, which is no
+ * order at all, and the kernel asked only once that had nothing: two tracees
+ * in their system calls were each back in the next stop before their tracer,
+ * having resumed the other, asked again, and whoever lay behind them was never
+ * heard -- a tracer's own child, dead, included.
+ *
+ * For one task a death goes before a stop, which it has made nothing of, and
+ * that before a continue (wait_consider_task). */
+static int pt_before(const struct pt_place *a, const struct pt_place *b) {
+    if (a->thr != b->thr)
+        return a->thr < b->thr;
+    if (a->list != b->list)
+        return a->list < b->list;
+    return a->nth < b->nth;
+}
+
+/* Is a child with exit signal `sig` one that a wait with `opts` finds among the
+ * children (eligible_child)? __WALL: any; __WCLONE: a clone child; neither: any
+ * other. As a tracee it finds one of any kind. */
+static int pt_kind_ok(u32 sig, u32 opts) {
+    return (opts & PT_WALL) ||
+           (sig != PT_SIGCHLD) == ((opts & PT_WCLONE) != 0);
+}
+
+/* Does the kernel's wait find `pid`, whose entry `k` is or is not there, among
+ * the children, under the kinds the wait names? Dead or alive: nothing is
+ * taken. */
+static int pt_child_found(s32 pid, const struct pt_kid *k,
+                          const struct pt_sel *w) {
+    u32 ask = PT_WEXITED | PT_WNOHANG | PT_WNOWAIT;
+    if (cng_pt_waitid_kinds())
+        return CNG_SYS(__NR_waitid, PT_P_PID, pid, 0,
+                       ask | (w->opts & PT_WKINDS), 0, 0) == 0;
+    u32 sig = k ? k->sig : PT_SIGCHLD;
+    if (!pt_kind_ok(sig, w->opts) ||
+        ((w->opts & PT_WNOTHREAD) && k && cng_thread_walk(w->self, k->by)))
+        return 0;
+    return sig != PT_SIGCHLD ||
+           CNG_SYS(__NR_waitid, PT_P_PID, pid, 0, ask, 0, 0) == 0;
+}
+
+/* Where the wait comes to `pid`, of entry `k` or none, among the children, if
+ * it is one of them. */
+static struct pt_place pt_kid_at(const struct pt_kid *k,
+                                 const struct pt_sel *w) {
+    struct pt_place at = {k ? cng_thread_walk(w->self, k->by) : 0, 0,
+                          k ? k->nth : ~0u};
+    return at;
+}
+
+/* ...and that it is: 0 when the wait does not find it there. */
+static int pt_kid_place(s32 pid, const struct pt_sel *w, struct pt_place *at) {
+    const struct pt_kid *k = pt_kid_find(pid);
+    if (!pt_child_found(pid, k, w))
+        return 0;
+    *at = pt_kid_at(k, w);
+    return 1;
+}
+
+/* ...and to link `e` among the tracees. */
+static struct pt_place pt_traced_place(const struct pt_link *e,
+                                       const struct pt_sel *w) {
+    struct pt_place at = {
+        cng_thread_walk(w->self,
+                        __atomic_load_n(&e->tracer_tid, __ATOMIC_ACQUIRE)),
+        1, ~__atomic_load_n(&e->nth, __ATOMIC_ACQUIRE)};
+    return at;
+}
+
+/* Does the wait ask about tracee `t` of link `e`? __WNOTHREAD: the calling
+ * thread's own, its children among them whoever of us traces those. */
+static int pt_selects(const struct pt_link *e, s32 t, const struct pt_sel *w) {
+    if (w->type == PT_P_PID ? t != w->id
+                            : w->type == PT_P_PGID && pt_link_pgid(e) != w->id)
+        return 0;
+    struct pt_place kid;
+    return !(w->opts & PT_WNOTHREAD) ||
+           !cng_thread_walk(w->self,
+                            __atomic_load_n(&e->tracer_tid, __ATOMIC_ACQUIRE)) ||
+           (t == e->tgid && pt_kid_place(t, w, &kid));
+}
+
+/* The tracee of link `e` where we are its tracer, else 0. */
+static s32 pt_tracee_of_ours(const struct pt_link *e, s32 me) {
+    s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+    return t > 0 && __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) == me ? t : 0;
+}
+
+/* Do we trace a task the wait asks about, or any (`w` 0)? One that has ended
+ * is nothing to wait for where stops alone are asked for. */
+static int pt_have_tracee(const struct pt_sel *w) {
     if (!g_tab)
         return 0;
-    s32 me = (s32)sys_getpid();
+    s32 me = w ? w->me : (s32)sys_getpid();
     for (int i = 0; i < PT_MAX; i++) {
-        struct pt_link *e = &g_tab->links[i];
-        if (__atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE) <= 0)
-            continue;
-        if (__atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me)
-            continue;
-        if (wpid > 0 && wpid != e->tracee)
-            continue;
-        return 1;
+        const struct pt_link *e = &g_tab->links[i];
+        s32 t = pt_tracee_of_ours(e, me);
+        if (t &&
+            (!w || (pt_selects(e, t, w) &&
+                    ((w->opts & (PT_WEXITED | PT_WCONTINUED)) ||
+                     __atomic_load_n(&e->state, __ATOMIC_ACQUIRE) !=
+                         PT_ST_EXITED))))
+            return 1;
     }
     return 0;
 }
 
-/* What a caller is willing to be handed. wait4 always takes both — the kernel
- * reports a *traced* child's stop whether or not WUNTRACED was given — but
- * waitid's flags are explicit, and it must be told each one separately. */
-#define PT_COLLECT_STOPS 1
-#define PT_COLLECT_EXITS 2
+/* What tracee `t` of link `e` has to tell a wait with `opts`: a stop no wait
+ * has had, whatever it asks for (wait_task_stopped); or its end, where that is
+ * the registry's to report, for one that asks for ends. A listening stop is
+ * none to a wait, nor is one its tracee is being killed in. */
+enum { PT_TELLS_NOTHING, PT_TELLS_STOP, PT_TELLS_END };
+static int pt_tells(const struct pt_link *e, s32 t, u32 opts) {
+    u32 st = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
+    if (st == PT_ST_EXITED)
+        return (opts & PT_WEXITED) &&
+                       !__atomic_load_n(&e->collected, __ATOMIC_ACQUIRE)
+                   ? PT_TELLS_END
+                   : PT_TELLS_NOTHING;
+    return st == PT_ST_STOPPED &&
+                   !__atomic_load_n(&e->reported, __ATOMIC_ACQUIRE) &&
+                   !__atomic_load_n(&e->listening, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&e->killed, __ATOMIC_ACQUIRE) != t
+               ? PT_TELLS_STOP
+               : PT_TELLS_NOTHING;
+}
 
-/* Consume one ready stop or synthetic exit matching wpid (<=0 means any), of a
- * kind the caller asked for. Fills *status with a wait-status word and returns
- * the tid, or 0. With `peek` (waitid's WNOWAIT) the event is reported but left
- * where it is — a stop stays unreported, an exit stays collectable — so the
- * next wait finds it again, as the kernel leaves a child's state in place for
- * that flag (measured: a WNOWAIT'd ptrace stop is handed over by the next
- * WNOHANG wait, and only then consumed). */
-static s32 pt_collect(s32 wpid, int *status, int want, int peek) {
-    if (!g_tab)
+/* Is link `e` that of a thread of process `pid`, not its main one, which we
+ * trace and whose end no wait has had yet? */
+static int pt_thread_left(const struct pt_link *e, s32 pid, s32 me) {
+    s32 t = pt_tracee_of_ours(e, me);
+    return t && t != pid && e->tgid == pid &&
+           !__atomic_load_n(&e->collected, __ATOMIC_ACQUIRE);
+}
+
+/* An end published for a tracee that could not (`status` where nobody of its
+ * group left one): killed outright, or with its group. */
+static void pt_end_found(struct pt_link *e, int status) {
+    u32 ge = __atomic_load_n(&e->group_exit, __ATOMIC_ACQUIRE);
+    e->exit_status = ge ? (int)(ge & 0xffff) : status;
+    e->pgid = pt_link_pgid(e);
+    __atomic_store_n(&e->state, PT_ST_EXITED, __ATOMIC_RELEASE);
+}
+
+/* Has child `pid`, dead by the kernel's word (its wait status `status`),
+ * threads that we trace and whose ends no wait has had? They come first: a
+ * kernel has no leader waited for before the last of its group's other threads
+ * is gone, and one that is traced goes when its tracer has waited for it
+ * (delay_group_leader). They have ended with it, and are found to have here
+ * where they could not say so. */
+static int pt_threads_due(s32 pid, int status) {
+    if (!g_tab || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
         return 0;
     s32 me = (s32)sys_getpid();
+    int due = 0;
     for (int i = 0; i < PT_MAX; i++) {
         struct pt_link *e = &g_tab->links[i];
-        if (__atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE) <= 0)
+        if (!pt_thread_left(e, pid, me))
             continue;
-        if (__atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me)
-            continue;
-        s32 t = e->tracee;
-        if (wpid > 0 && wpid != t)
-            continue;
-        u32 st = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
-        if (st == PT_ST_EXITED) {
-            if (!(want & PT_COLLECT_EXITS))
-                continue; /* leave it for a wait that asked for exits */
-            *status = e->exit_status;
-            if (!peek)
-                pt_free(e);
-            return t;
+        due = 1;
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_EXITED)
+            pt_end_found(e, status);
+    }
+    return due;
+}
+
+/* A siginfo's words, as waitid leaves them, and as it is given to a guest. */
+enum { PT_SI_SIGNO, PT_SI_ERRNO, PT_SI_CODE, PT_SI_PID = 4, PT_SI_UID,
+       PT_SI_STATUS, PT_SI_WORDS = 32 };
+#define PT_CLD_EXITED    1
+#define PT_CLD_KILLED    2
+#define PT_CLD_DUMPED    3
+#define PT_CLD_TRAPPED   4
+#define PT_CLD_STOPPED   5
+#define PT_CLD_CONTINUED 6
+
+static int pt_si_dead(const s32 *si) {
+    return si[PT_SI_CODE] >= PT_CLD_EXITED && si[PT_SI_CODE] <= PT_CLD_DUMPED;
+}
+
+/* A death's wait status, from its siginfo; and the code that says in one what a
+ * wait status does. */
+static int pt_si_wstatus(const s32 *si) {
+    int st = si[PT_SI_STATUS];
+    return si[PT_SI_CODE] == PT_CLD_EXITED
+               ? (st & 0xff) << 8
+               : (st & 0x7f) | (si[PT_SI_CODE] == PT_CLD_DUMPED ? 0x80 : 0);
+}
+
+static int pt_wstatus_code(int st) {
+    return st == 0xffff           ? PT_CLD_CONTINUED
+           : (st & 0xff) == 0x7f  ? PT_CLD_STOPPED
+           : (st & 0x7f) == 0     ? PT_CLD_EXITED
+           : (st & 0x80)          ? PT_CLD_DUMPED
+                                  : PT_CLD_KILLED;
+}
+
+/* A look at one child, or the wait's own at all of them: its siginfo into
+ * `si`, whose pid is 0 where nothing is ready. */
+static long pt_host_look(long type, long id, u32 opts, s32 *si) {
+    memset(si, 0, PT_SI_WORDS * sizeof *si);
+    return CNG_SYS(__NR_waitid, type, id, si, opts | PT_WNOHANG | PT_WNOWAIT, 0,
+                   0);
+}
+
+/* The first child of those this process has made that the kernel has something
+ * of to report to the wait, asked for one at a time: past one whose threads'
+ * ends are due first, and, before 4.7, for one thread's. */
+static s32 pt_kids_first(const struct pt_sel *w, u32 ask, s32 *si) {
+    u32 wall = cng_pt_waitid_kinds() ? PT_WALL : 0;
+    struct pt_place done = {0, 0, 0}, at = {0, 0, 0};
+    for (int any = 0;; any = 1, done = at) {
+        struct cng_tab_iter it;
+        s32 pid = 0;
+        for (const struct pt_kid *k = cng_tab_first(&g_kids, &it); k;
+             k = cng_tab_next(&g_kids, &it)) {
+            s32 p = __atomic_load_n(&k->pid, __ATOMIC_ACQUIRE);
+            if (p <= 0 || !pt_kind_ok(k->sig, w->opts) ||
+                (!wall && k->sig != PT_SIGCHLD))
+                continue;
+            struct pt_place pl = {cng_thread_walk(w->self, k->by), 0, k->nth};
+            if (((w->opts & PT_WNOTHREAD) && pl.thr) ||
+                (any && !pt_before(&done, &pl)) || (pid && !pt_before(&pl, &at)))
+                continue;
+            pid = p;
+            at = pl;
         }
-        if (st != PT_ST_STOPPED)
+        if (!pid)
+            return 0;
+        if (pt_sel_child(w, pid) &&
+            pt_host_look(PT_P_PID, pid, ask | wall, si) == 0 &&
+            si[PT_SI_PID] &&
+            !(pt_si_dead(si) && pt_threads_due(pid, pt_si_wstatus(si))))
+            return pid;
+    }
+}
+
+/* Is there a child the wait asks about at all, of those this process has made?
+ * For one that names kinds the kernel's waitid does not take. One that has
+ * ended is there only for its end (wait_consider_task). */
+static int pt_kids_there(const struct pt_sel *w) {
+    struct cng_tab_iter it;
+    for (struct pt_kid *k = cng_tab_first(&g_kids, &it); k;
+         k = cng_tab_next(&g_kids, &it)) {
+        s32 p = __atomic_load_n(&k->pid, __ATOMIC_ACQUIRE);
+        if (p > 0 && pt_kind_ok(k->sig, w->opts) &&
+            !((w->opts & PT_WNOTHREAD) && cng_thread_walk(w->self, k->by)) &&
+            pt_sel_child(w, p) && !pt_kid_gone(k, p) &&
+            ((w->opts & PT_WEXITED) || !pt_task_dead(p, 0)))
+            return 1;
+    }
+    return 0;
+}
+
+/* Before 4.7 no look finds a clone child: wait4 alone does, which takes what it
+ * finds, an end among it, and so is not asked for a wait that is to take
+ * nothing (WNOWAIT), or no end. May child `p`, of entry `k`, have something for
+ * such a one all the same? An end is seen, but not how it came; and of a stop
+ * or a continue it is not known whether it has been told already. */
+static int pt_kid_unseen(const struct pt_kid *k, s32 p, u32 opts) {
+    char st = pt_task_stat(p, 0);
+    int dead = !st || st == 'Z' || st == 'X' || st == 'x';
+    return ((dead && (opts & PT_WEXITED)) ||
+            (st == 'T' && (opts & PT_WSTOPPED)) ||
+            (!dead && (opts & PT_WCONTINUED))) &&
+           !pt_kid_gone(k, p);
+}
+
+/* The first child the kernel has something of to report to the wait, and that
+ * into `si`; 0 for none, with what the kernel's wait fails with in `*err`. */
+static s32 pt_host_first(const struct pt_sel *w, s32 *si, long *err) {
+    u32 ask = w->opts & (PT_WSTOPPED | PT_WCONTINUED | PT_WEXITED);
+    if ((w->opts & PT_WKINDS) && !cng_pt_waitid_kinds()) {
+        /* Asked without them, it finds the ordinary children, whoever's: the
+         * others are pt_passed_ready's to find. */
+        *err = pt_host_look(w->htype, w->hid, ask, si);
+        s32 pid = si[PT_SI_PID];
+        if (*err && *err != -ECHILD)
+            return 0; /* no such id, or none a wait takes */
+        if (!pt_kind_ok(PT_SIGCHLD, w->opts)) {
+            pid = 0;
+            *err = -ECHILD;
+        }
+        const struct pt_kid *k = pid ? pt_kid_find(pid) : 0;
+        if (pid &&
+            !((w->opts & PT_WNOTHREAD) && k && cng_thread_walk(w->self, k->by)) &&
+            !(pt_si_dead(si) && pt_threads_due(pid, pt_si_wstatus(si))))
+            return pid;
+        if (*err == -ECHILD || (w->opts & PT_WNOTHREAD))
+            *err = pt_kids_there(w) ? 0 : -ECHILD;
+        return pid ? pt_kids_first(w, ask, si) : 0;
+    }
+    *err = pt_host_look(w->htype, w->hid, w->opts, si);
+    s32 pid = si[PT_SI_PID];
+    if (*err < 0 || !pid ||
+        !(pt_si_dead(si) && pt_threads_due(pid, pt_si_wstatus(si))))
+        return *err < 0 ? 0 : pid;
+    return pt_kids_first(w, ask, si);
+}
+
+/* Whose turn it is: the kernel's to report of child `pid`, a tracee's (`e` its
+ * link), or a traced child's of another's, for its group stop. */
+struct pt_turn {
+    enum { PT_NOBODY, PT_HOST, PT_JC, PT_TRACEE } who;
+    s32 pid;
+    struct pt_link *e;
+    int dead;
+    int unsure; /* PT_HOST: asked for, it may have nothing */
+    struct pt_place at;
+};
+
+/* The first of the children that the kernel's look at all of them passes by, not
+ * asked for by the options the wait has -- a clone child, for one that names no
+ * kind, or another thread's, for one with __WNOTHREAD -- but found among the
+ * tracees, whichever they are, which the kernel does not know it is one of: its
+ * stops are the registry's, its end the kernel's to report, once asked for it by
+ * name. And before 4.7, any clone child: wait4 is asked when its turn comes, or
+ * it cannot be asked (pt_kid_unseen), and 1 is returned for one that may have
+ * something. */
+static int pt_passed_ready(const struct pt_sel *w, struct pt_turn *t) {
+    s32 si[PT_SI_WORDS];
+    int kinds = cng_pt_waitid_kinds(), unseen = 0;
+    int ends = (w->opts & PT_WEXITED) != 0;
+    struct cng_tab_iter it;
+    t->who = PT_NOBODY;
+    if (kinds && !ends)
+        return 0;
+    for (const struct pt_kid *k = cng_tab_first(&g_kids, &it); k;
+         k = cng_tab_next(&g_kids, &it)) {
+        s32 p = __atomic_load_n(&k->pid, __ATOMIC_ACQUIRE);
+        /* The usual child, whose every wait finds it. */
+        if (p <= 0 || (k->sig == PT_SIGCHLD &&
+                       !(w->opts & (PT_WNOTHREAD | PT_WCLONE))))
             continue;
-        if (!(want & PT_COLLECT_STOPS))
+        struct pt_place at = {cng_thread_walk(w->self, k->by), 0, k->nth};
+        int look = kinds || k->sig == PT_SIGCHLD;
+        if (look && !ends)
             continue;
-        if (__atomic_load_n(&e->reported, __ATOMIC_ACQUIRE))
-            continue;
-        if (__atomic_load_n(&e->listening, __ATOMIC_ACQUIRE))
-            continue;
-        int sig = (int)e->stop_sig;
-        int w;
-        if (e->event) {
-            /* A group-stop reports its own stop signal with EVENT_STOP in the
-             * high bits; every other event reports SIGTRAP. */
-            if (e->event == CNG_PTRACE_EVENT_STOP && sig != 5)
-                w = (CNG_PTRACE_EVENT_STOP << 16) | ((sig & 0xff) << 8) | 0x7f;
-            else
-                w = (((int)e->event << 8) | 5 /*SIGTRAP*/) << 8 | 0x7f;
+        if (pt_kind_ok(k->sig, w->opts) &&
+            !((w->opts & PT_WNOTHREAD) && at.thr)) {
+            if (look)
+                continue;
         } else {
-            if (e->syscall_stop &&
-                (__atomic_load_n(&e->options, __ATOMIC_ACQUIRE) &
-                 CNG_PTRACE_O_TRACESYSGOOD))
-                sig |= 0x80;
-            w = (sig << 8) | 0x7f;
+            const struct pt_link *e = pt_find(p);
+            if (!e || pt_tracee_of_ours(e, w->me) != p)
+                continue;
+            at = pt_traced_place(e, w);
+            if ((w->opts & PT_WNOTHREAD) && at.thr)
+                continue;
         }
-        if (!peek)
-            __atomic_store_n(&e->reported, 1, __ATOMIC_RELEASE);
-        *status = w;
-        return t;
+        if (!pt_sel_child(w, p))
+            continue;
+        if (!look && (!ends || (w->opts & PT_WNOWAIT))) {
+            unseen = unseen || pt_kid_unseen(k, p, w->opts);
+            continue;
+        }
+        if ((t->who != PT_NOBODY && !pt_before(&at, &t->at)) ||
+            (!look && w->tried && !pt_before(&w->tried_at, &at)))
+            continue;
+        if (look && (pt_host_look(PT_P_PID, p,
+                                  PT_WEXITED | (kinds ? PT_WALL : 0), si) != 0 ||
+                     !si[PT_SI_PID] || pt_threads_due(p, pt_si_wstatus(si))))
+            continue;
+        t->who = PT_HOST;
+        t->pid = p;
+        t->dead = 1;
+        t->unsure = !look;
+        t->at = at;
     }
-    return 0;
+    return unseen;
 }
 
-#define PT_WUNTRACED  2 /* WSTOPPED, for waitid */
-#define PT_WCONTINUED 8
-
-/* A job-control report of a traced child's (pt_jc_stop, pt_route_cont): its
- * group stopped, for a wait with WUNTRACED (WSTOPPED), or continued, for one
- * with WCONTINUED, which the kernel's own wait cannot see, the child never
- * having stopped in the kernel. `wpid` names the child (<= 0: any) and `pg`
- * a process group (0: any). Fills the wait status and the waitid code and
- * returns the child's pid, or 0; taken unless `peek` (WNOWAIT). */
-static s32 pt_collect_jc(s32 wpid, s32 pg, long options, int *status,
-                         int *code, int peek) {
-    if (!g_tab || !(options & (PT_WUNTRACED | PT_WCONTINUED)))
+/* A job-control report of a traced child's (pt_jc_stop, pt_route_cont), for its
+ * real parent: its group stopped, for a wait with WUNTRACED (WSTOPPED), or
+ * continued, for one with WCONTINUED, which the kernel's own wait cannot see,
+ * the child never having stopped in the kernel. The first the wait comes to. */
+static int pt_jc_ready(const struct pt_sel *w, struct pt_turn *t) {
+    t->who = PT_NOBODY;
+    if (!(w->opts & (PT_WSTOPPED | PT_WCONTINUED)))
         return 0;
-    s32 me = (s32)sys_getpid();
     for (int i = 0; i < PT_MAX; i++) {
         struct pt_link *e = &g_tab->links[i];
         u32 jc = __atomic_load_n(&e->jc_state, __ATOMIC_ACQUIRE);
-        if (!jc || e->jc_parent != me ||
-            !(options & (jc == PT_JC_STOPPED ? PT_WUNTRACED : PT_WCONTINUED)))
+        if (!jc || e->jc_parent != w->me ||
+            !(w->opts & (jc == PT_JC_STOPPED ? PT_WSTOPPED : PT_WCONTINUED)))
             continue;
         s32 c = e->tgid;
-        if (wpid > 0 && wpid != c)
+        struct pt_place at;
+        if (!pt_sel_child(w, c) || !pt_kid_place(c, w, &at) ||
+            (t->who != PT_NOBODY && !pt_before(&at, &t->at)))
             continue;
-        if (pg > 0 && CNG_SYS(__NR_getpgid, c, 0, 0, 0, 0, 0) != pg)
-            continue;
-        if (!peek && !__atomic_compare_exchange_n(&e->jc_state, &jc, 0, 0,
-                                                  __ATOMIC_ACQ_REL,
-                                                  __ATOMIC_RELAXED))
-            continue;
-        *status = jc == PT_JC_STOPPED ? ((int)e->jc_sig << 8) | 0x7f : 0xffff;
-        *code = jc == PT_JC_STOPPED ? 5 /*CLD_STOPPED*/ : 6 /*CLD_CONTINUED*/;
-        return c;
+        t->who = PT_JC;
+        t->pid = c;
+        t->e = e;
+        t->at = at;
     }
-    return 0;
+    return t->who != PT_NOBODY;
 }
 
+/* The first tracee the wait comes to with something to tell it. Its place is
+ * left out where it is the only one and there is nobody else (`alone`). Each is
+ * taken for a child of ours at first, which would put it before the place it
+ * has as a tracee, and the kernel is asked of the one that is first so: there
+ * may be many. */
+static int pt_tracee_ready(const struct pt_sel *w, int alone,
+                           struct pt_turn *t) {
+    u8 cand[PT_MAX], child[PT_MAX];
+    int n = 0;
+    t->who = PT_NOBODY;
+    for (int i = 0; i < PT_MAX; i++) {
+        const struct pt_link *e = &g_tab->links[i];
+        s32 p = pt_tracee_of_ours(e, w->me);
+        int tells = p ? pt_tells(e, p, w->opts) : PT_TELLS_NOTHING;
+        if (tells == PT_TELLS_NOTHING || !pt_selects(e, p, w))
+            continue;
+        /* A leader ends after the last of its group's other threads (see
+         * pt_threads_due). */
+        if (tells == PT_TELLS_END && p == e->tgid) {
+            int k = 0;
+            while (k < PT_MAX && !pt_thread_left(&g_tab->links[k], p, w->me))
+                k++;
+            if (k < PT_MAX)
+                continue;
+        }
+        child[n] = p == e->tgid;
+        cand[n++] = (u8)i;
+    }
+    for (;;) {
+        int first = -1;
+        t->who = PT_NOBODY;
+        for (int i = 0; i < n; i++) {
+            struct pt_link *e = &g_tab->links[cand[i]];
+            s32 p = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+            struct pt_place at = {0, 0, 0}, kid;
+            if (n > 1 || !alone) {
+                at = pt_traced_place(e, w);
+                if (child[i] && p > 0) {
+                    kid = pt_kid_at(pt_kid_find(p), w);
+                    if (pt_before(&kid, &at))
+                        at = kid;
+                }
+            }
+            if (t->who != PT_NOBODY && !pt_before(&at, &t->at))
+                continue;
+            first = i;
+            t->who = PT_TRACEE;
+            t->pid = p;
+            t->e = e;
+            t->at = at;
+        }
+        if (first < 0 || t->at.list || (n == 1 && alone) ||
+            pt_child_found(t->pid, pt_kid_find(t->pid), w))
+            return t->who != PT_NOBODY;
+        child[first] = 0;
+    }
+}
+
+/* Whose turn it is, of all of them. Returns what the kernel's wait fails with,
+ * which with a tracee to wait for is no failure of this one's. With nobody's
+ * but maybe that of one it cannot be told of, it is refused as that kernel
+ * refuses the options (EINVAL), rather than answered wrong or left to wait for
+ * good. */
+static long pt_wait_turn(const struct pt_sel *w, struct pt_turn *t) {
+    struct pt_turn o;
+    long err;
+    s32 si[PT_SI_WORDS];
+    memset(t, 0, sizeof *t);
+    memset(&o, 0, sizeof o);
+    /* The kernel before the registry: a leader it has dead says that the
+     * threads of its we trace are, which have their turn then. */
+    s32 h = pt_host_first(w, si, &err);
+    if (err && err != -ECHILD)
+        return err;
+    int unseen = pt_passed_ready(w, t);
+    if (g_tab && __atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE)) {
+        if (pt_jc_ready(w, &o) &&
+            (t->who == PT_NOBODY || pt_before(&o.at, &t->at)))
+            *t = o;
+        memset(&o, 0, sizeof o);
+        if (pt_tracee_ready(w, !h && t->who == PT_NOBODY, &o) &&
+            (t->who == PT_NOBODY || pt_before(&o.at, &t->at) ||
+             (o.pid == t->pid && !t->dead)))
+            *t = o;
+    }
+    if (!h)
+        return unseen && t->who == PT_NOBODY ? -EINVAL : err;
+    memset(&o, 0, sizeof o);
+    o.who = PT_HOST;
+    o.pid = h;
+    o.dead = pt_si_dead(si);
+    if (t->who != PT_NOBODY && !pt_kid_place(h, w, &o.at))
+        o.at.nth = ~0u; /* reaped meanwhile: the take will tell */
+    if (t->who == PT_NOBODY || pt_before(&o.at, &t->at) ||
+        (h == t->pid && o.dead))
+        *t = o;
+    return err;
+}
+
+/* What tracee or child `t` has to report, given to the wait, or only shown it
+ * (`keep`, WNOWAIT): the wait status, and waitid's code. 0 when another wait
+ * had it first. */
+static int pt_take(const struct pt_turn *t, u32 opts, int *status, int *code) {
+    struct pt_link *e = t->e;
+    int keep = (opts & PT_WNOWAIT) != 0;
+    if (t->who == PT_JC) {
+        u32 jc = __atomic_load_n(&e->jc_state, __ATOMIC_ACQUIRE);
+        if (!jc || e->tgid != t->pid ||
+            !(opts & (jc == PT_JC_STOPPED ? PT_WSTOPPED : PT_WCONTINUED)) ||
+            (!keep && !__atomic_compare_exchange_n(&e->jc_state, &jc, 0, 0,
+                                                   __ATOMIC_ACQ_REL,
+                                                   __ATOMIC_RELAXED)))
+            return 0;
+        *status = jc == PT_JC_STOPPED ? ((int)e->jc_sig << 8) | 0x7f : 0xffff;
+        *code = pt_wstatus_code(*status);
+        return 1;
+    }
+    if (__atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE) != t->pid)
+        return 0;
+    int tells = pt_tells(e, t->pid, opts);
+    if (tells == PT_TELLS_NOTHING)
+        return 0;
+    u32 none = 0;
+    if (tells == PT_TELLS_END) {
+        int st = e->exit_status;
+        if (!keep && !__atomic_compare_exchange_n(&e->collected, &none, 1, 0,
+                                                  __ATOMIC_ACQ_REL,
+                                                  __ATOMIC_RELAXED))
+            return 0;
+        *status = st;
+        *code = pt_wstatus_code(st);
+        if (!keep)
+            pt_free(e);
+        return 1;
+    }
+    int sig = (int)e->stop_sig;
+    if (e->event) {
+        /* A group-stop reports its own stop signal with EVENT_STOP in the
+         * high bits; every other event reports SIGTRAP. */
+        if (e->event == CNG_PTRACE_EVENT_STOP && sig != 5)
+            *status = (CNG_PTRACE_EVENT_STOP << 16) | ((sig & 0xff) << 8) | 0x7f;
+        else
+            *status = (((int)e->event << 8) | 5 /*SIGTRAP*/) << 8 | 0x7f;
+    } else {
+        if (e->syscall_stop && (__atomic_load_n(&e->options, __ATOMIC_ACQUIRE) &
+                                CNG_PTRACE_O_TRACESYSGOOD))
+            sig |= 0x80;
+        *status = (sig << 8) | 0x7f;
+    }
+    *code = PT_CLD_TRAPPED;
+    /* One wait has it, and a stop only shown is there for the next, as the
+     * kernel leaves a child's state in place for that flag (measured: a
+     * WNOWAIT'd ptrace stop is handed over by the next WNOHANG wait, and only
+     * then consumed). */
+    return keep || __atomic_compare_exchange_n(&e->reported, &none, 1, 0,
+                                               __ATOMIC_ACQ_REL,
+                                               __ATOMIC_RELAXED);
+}
+
+/* A job-control report there is for this process, of whichever child. */
 static int pt_have_jc(void) {
     if (!g_tab)
         return 0;
@@ -4030,33 +4909,24 @@ static int pt_have_jc(void) {
  * uncatchable SIGKILL (every catchable death is mediated), or died with its
  * process, at another thread's exit_group. Publish the exit it could not, a
  * synthetic WIFSIGNALED(SIGKILL), so that a tracer waiting for it does not hang
- * forever -- one whose last stop has been collected included, which died in that
- * stop. 1 when there is an exit for pt_collect to find that was not there
- * before. */
-static int pt_mark_dead(s32 wpid) {
+ * forever. A stop it died in, collected or not, is no more: so it is with one
+ * killed from outside, which nobody has marked (cng_pt_killed). 1 when there
+ * is an exit for a wait to find that was not there before. */
+static int pt_mark_dead(s32 me) {
     if (!g_tab)
         return 0;
-    s32 me = (s32)sys_getpid();
+    int found = 0;
     for (int i = 0; i < PT_MAX; i++) {
         struct pt_link *e = &g_tab->links[i];
-        s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
-        if (t <= 0)
-            continue;
-        if (__atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) != me)
-            continue;
-        if (wpid > 0 && wpid != t)
-            continue;
-        u32 was = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
-        if (was == PT_ST_EXITED ||
-            (was == PT_ST_STOPPED &&
-             !__atomic_load_n(&e->reported, __ATOMIC_ACQUIRE)))
+        s32 t = pt_tracee_of_ours(e, me);
+        if (!t || __atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_EXITED)
             continue;
         s32 par = 0;
         if (!pt_task_dead(t, &par))
             continue;
         /* "Dead" here includes a zombie, and a zombie child of ours is not ours
-         * to invent a death for: the host wait4 this call sits behind reports
-         * the real one, this turn or the next. Under qemu-user that takes a few
+         * to invent a death for: the kernel's wait reports the real one, this
+         * turn or the next. Under qemu-user that takes a few
          * more turns — /proc says Z long before its wait4 will hand the child
          * over, in 89% of zombie sightings (measured; a real kernel never
          * disagrees with itself that way) — and inventing one in the gap
@@ -4069,30 +4939,49 @@ static int pt_mark_dead(s32 wpid) {
          * pt_task_dead): on Android 8's 3.18 every child of ours that left as
          * a tracee was reported killed by SIGKILL, the window between its mm
          * going and wait4 finding a zombie being the one this runs in. Where
-         * there is no parent to read, the kernel's own wait is asked. */
-        if (par == me || (par == 0 && pt_our_child(t)))
+         * there is no parent to read, the kernel's own wait is asked -- and,
+         * of a clone child, which it does not name before 4.7, our table. */
+        const struct pt_kid *k;
+        if (t == e->tgid &&
+            (par == me ||
+             (par == 0 && (pt_our_child(t) ||
+                           ((k = pt_kid_find(t)) != 0 && !pt_kid_gone(k, t))))))
             continue;
         /* It may also have published an exit of its own while /proc was being
          * read — every check above is on state sampled before that. It is dead
          * by now and publishes nothing more, so what the link says now is
-         * what it says: a real status, for the next pt_collect, or none. */
-        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_EXITED)
-            return 1;
-        /* Killed with its group, by a sibling's exit_group or fatal
-         * signal: the group's status, as do_group_exit gives every thread
-         * of it. SIGKILL only where nobody left one. */
-        u32 ge = __atomic_load_n(&e->group_exit, __ATOMIC_ACQUIRE);
-        e->exit_status = ge ? (int)(ge & 0xffff) : 9 /* WIFSIGNALED(SIGKILL) */;
-        __atomic_store_n(&e->state, PT_ST_EXITED, __ATOMIC_RELEASE);
-        return 1;
+         * what it says: a real status, for the next look, or none. Killed with
+         * its group, by a sibling's exit_group or fatal signal, it has the
+         * group's status, as do_group_exit gives every thread of it: SIGKILL
+         * only where nobody left one. */
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != PT_ST_EXITED)
+            pt_end_found(e, 9 /* WIFSIGNALED(SIGKILL) */);
+        found = 1;
     }
-    return 0;
+    return found;
+}
+
+void cng_pt_killed(long pid) {
+    if (!g_tab || pid <= 1 ||
+        !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
+        return;
+    const struct pt_link *of = pt_find((s32)pid);
+    s32 tgid = of ? of->tgid : (s32)pid;
+    for (int i = 0; i < PT_MAX; i++) {
+        struct pt_link *e = &g_tab->links[i];
+        s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+        if (t > 0 && e->tgid == tgid)
+            __atomic_store_n(&e->killed, t, __ATOMIC_RELEASE);
+    }
 }
 
 void cng_pt_note_reaped(long pid) {
     struct pt_link *e = pt_find((s32)pid);
     if (e && __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) == (s32)sys_getpid())
         pt_free(e);
+    struct pt_kid *k = pt_kid_find((s32)pid);
+    if (k)
+        __atomic_store_n(&k->pid, 0, __ATOMIC_RELEASE);
 }
 
 /* Is a signal pending that the guest would have taken delivery of? Our handler
@@ -4117,10 +5006,9 @@ static int pt_signal_pending(const struct cng_ucontext *uc) {
  * while the task's own trap was pending was absorbed by that trap's. Asked
  * once per slice of a wait, and of the status file only for a request still
  * outstanding. */
-static void pt_rekick_blocked(void) {
+static void pt_rekick_blocked(s32 me) {
     if (!g_tab || !pt_sigsys_kickable())
         return;
-    s32 me = (s32)sys_getpid();
     for (int i = 0; i < PT_MAX; i++) {
         struct pt_link *e = &g_tab->links[i];
         s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
@@ -4146,9 +5034,6 @@ static int pt_kick_waiting(const struct cng_ucontext *uc) {
     return cng_sig_kick_pending(uc);
 }
 
-#define PT_WNOHANG   1
-#define PT_WPOLL_MS  50
-
 /* May a wait be left to the kernel? Only while it cannot be owed an emulated
  * stop: this process has never been a tracer, nothing in the registry names it
  * as one — a child's PTRACE_TRACEME does that before the kick that arms us
@@ -4162,15 +5047,20 @@ static int pt_wait_untraced(void) {
         return 0;
     if (!__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
         return 1;
-    return !pt_have_tracee(-1) && !pt_have_jc();
+    return !pt_have_tracee(0) && !pt_have_jc();
 }
 
 int cng_pt_wait_native(long nr, long a0, long a1, long a2, long a3, long a4,
                        long *out) {
-    if (!pt_wait_untraced())
-        return 0;
     long options = nr == __NR_wait4 ? a2 : a3;
     long r;
+    /* Options the kernel's waitid does not take (seccomp.c): served here. */
+    if (!pt_wait_untraced() || (nr == __NR_waitid && (options & PT_WKINDS) &&
+                                !cng_pt_waitid_kinds()))
+        return 0;
+    /* Its own group by the number, which every kernel's waitid takes. */
+    if (nr == __NR_waitid && (s32)a0 == PT_P_PGID && !(s32)a1)
+        a1 = CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
     if ((options & PT_WNOHANG) || !g_tab) {
         r = CNG_SYS(nr, a0, a1, a2, a3, a4, 0);
     } else {
@@ -4203,175 +5093,238 @@ int cng_pt_wait_native(long nr, long a0, long a1, long a2, long a3, long a4,
             return 0; /* a tracer now: the registry-aware wait takes over */
     }
     /* As the registry-aware wait does: a child reaped here may have been
-     * traced through a PTRACE_TRACEME whose kick this wait never needed. */
+     * traced through a PTRACE_TRACEME whose kick this wait never needed. A
+     * child whose stop or continue it was told of is one still. */
     if (nr == __NR_wait4 && r > 0 && g_tab &&
-        __atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
+        __atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE) &&
+        !pt_our_child((s32)r))
         cng_pt_note_reaped(r);
     *out = r;
     return 1;
 }
 
-long cng_pt_wait4(long pid, u64 status, long options, u64 rusage,
-                  const struct cng_ucontext *uc) {
+/* A wait's next turn (pt_wait_turn), slept for as it asks to: 1 with `t` filled
+ * in, for the caller to take -- where another thread's wait had it first, this
+ * is asked again --, 0 for one that only looks (WNOHANG) and found nothing, or
+ * what the wait fails with. */
+static long pt_wait_next(struct pt_sel *w, struct pt_turn *t,
+                         const struct cng_ucontext *uc) {
     for (;;) {
         u32 gen = g_tab ? __atomic_load_n(&g_tab->global_gen, __ATOMIC_ACQUIRE) : 0;
-        int st = 0, code;
-        s32 t = pt_collect((s32)pid, &st, PT_COLLECT_STOPS | PT_COLLECT_EXITS, 0);
-        if (t <= 0) {
-            s32 pg = pid == 0   ? (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0)
-                     : pid < -1 ? (s32)-pid
-                                : 0;
-            t = pt_collect_jc((s32)pid, pg, options, &st, &code, 0);
-        }
-        if (t > 0) {
-            if (status && cng_user_copyout((void *)status, &st, sizeof st) < 0)
-                return -EFAULT;
-            return t;
-        }
-        long r = CNG_SYS(__NR_wait4, pid, status, options | PT_WNOHANG, rusage,
-                         0, 0);
-        if (r > 0) {
-            cng_pt_note_reaped(r);
-            return r;
-        }
+        long err = pt_wait_turn(w, t);
+        if (t->who != PT_NOBODY)
+            return 1;
+        w->tried = 0;
         /* ECHILD is not terminal while we trace something: a tracee attached to
          * with PTRACE_ATTACH is not our child, so its stops arrive through the
          * registry and never through the host wait. */
-        if (r < 0 && !(r == -ECHILD && pt_have_tracee((s32)pid)))
-            return r;
-        if (pt_mark_dead((s32)pid))
+        if (err && !(err == -ECHILD && pt_have_tracee(w)))
+            return err;
+        if (pt_mark_dead(w->me))
             continue;
-        if (options & PT_WNOHANG)
-            return r == -ECHILD ? 0 : r;
-        if (pt_signal_pending(uc))
-            return -CNG_ESIGCUT;
-        if (pt_kick_waiting(uc))
-            return -CNG_ERESTART;
-        pt_rekick_blocked();
-        if (g_tab)
-            fx_wait(&g_tab->global_gen, gen, PT_WPOLL_MS);
-    }
-}
-
-#define PT_WSTOPPED  2
-#define PT_WEXITED   4
-#define PT_WNOWAIT   0x01000000
-#define PT_CLD_EXITED   1
-#define PT_CLD_KILLED   2
-#define PT_CLD_DUMPED   3
-#define PT_CLD_TRAPPED  4
-
-long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
-                   const struct cng_ucontext *uc) {
-    /* P_ALL = 0, P_PID = 1, P_PGID = 2. Only a specific pid narrows the
-     * registry scan; a process-group wait cannot match an emulated ptrace stop
-     * (a tracer's tracees are named by pid), only a child's job-control
-     * report, which is looked up by its group. */
-    s32 wpid = (idtype == 1) ? (s32)id : (idtype == 0) ? -1 : 0;
-    for (;;) {
-        u32 gen = g_tab ? __atomic_load_n(&g_tab->global_gen, __ATOMIC_ACQUIRE) : 0;
-        int st = 0;
-        s32 t = 0;
-        /* waitid names the states it wants and the kernel refuses a call that
-         * names none. Gating the whole registry on WSTOPPED meant a
-         * WEXITED-only wait — which is what a tracer reaping a dead tracee
-         * issues — never saw the synthetic exit at all: the host waitid answers
-         * ECHILD for a tracee that is not our child, and the loop below treats
-         * that as "keep waiting", so it spun until something else woke it. */
-        int want = ((options & PT_WSTOPPED) ? PT_COLLECT_STOPS : 0) |
-                   ((options & PT_WEXITED) ? PT_COLLECT_EXITS : 0);
-        /* WNOWAIT reports without consuming. The bit was known here and
-         * passed to the host wait below, but the registry side consumed the
-         * stop or freed the exit all the same, so the wait that was meant to
-         * follow found nothing. */
-        int peek = (options & PT_WNOWAIT) != 0;
-        if (wpid && want && (t = pt_collect(wpid, &st, want, peek)) > 0) {
-            if (infop) {
-                /* The siginfo the kernel's wait_task_stopped/zombie fill in.
-                 * For a stop, si_status is the whole exit code the wait status
-                 * carries above the 0x7f — (event << 8) | SIGTRAP for a ptrace
-                 * event, sig | 0x80 for a TRACESYSGOOD syscall stop — not its
-                 * low byte, which dropped the event and the marker (measured:
-                 * 0x605 for EVENT_EXIT, 0x85 for a syscall stop). A death by
-                 * signal is CLD_DUMPED when the status carries the core bit.
-                 * si_uid is the tracee's, which here is the same user as its
-                 * tracer, shown through the fake identity like every other
-                 * uid the guest is told. */
-                u8 si[128];
-                memset(si, 0, sizeof si);
-                s32 *w = (s32 *)si;
-                w[0] = 17; /* SIGCHLD */
-                int stopped = (st & 0xff) == 0x7f;
-                int exited = !stopped && (st & 0x7f) == 0;
-                w[2] = stopped  ? PT_CLD_TRAPPED
-                       : exited ? PT_CLD_EXITED
-                       : (st & 0x80) ? PT_CLD_DUMPED
-                                     : PT_CLD_KILLED;
-                w[4] = t;                                        /* si_pid */
-                w[5] = (s32)cng_remap_uid((unsigned)sys_getuid()); /* si_uid */
-                w[6] = stopped  ? (st >> 8) & 0xffff
-                       : exited ? (st >> 8) & 0xff
-                                : (st & 0x7f);                   /* si_status */
-                if (cng_user_copyout((void *)infop, si, sizeof si) < 0)
-                    return -EFAULT;
-            }
-            return 0;
-        }
-        /* A traced child's job-control stop or continue, for its parent:
-         * CLD_STOPPED with the stop signal, CLD_CONTINUED with SIGCONT. */
-        int code = 0;
-        if (idtype >= 0 && idtype <= 2 &&
-            (t = pt_collect_jc(idtype == 1 ? (s32)id : -1,
-                               idtype != 2 ? 0
-                               : id        ? (s32)id
-                                           : (s32)CNG_SYS(__NR_getpgid, 0, 0,
-                                                          0, 0, 0, 0),
-                               options, &st, &code, peek)) > 0) {
-            if (infop) {
-                u8 si[128];
-                memset(si, 0, sizeof si);
-                s32 *w = (s32 *)si;
-                w[0] = 17; /* SIGCHLD */
-                w[2] = code;
-                w[4] = t;
-                w[5] = (s32)cng_remap_uid((unsigned)sys_getuid());
-                w[6] = code == 5 ? (st >> 8) & 0xff : 18 /*SIGCONT*/;
-                if (cng_user_copyout((void *)infop, si, sizeof si) < 0)
-                    return -EFAULT;
-            }
-            return 0;
-        }
-        if (infop) {
-            u8 zero[128];
-            memset(zero, 0, sizeof zero);
-            cng_user_copyout((void *)infop, zero, sizeof zero);
-        }
-        long r = CNG_SYS(__NR_waitid, idtype, id, infop, options | PT_WNOHANG,
-                         rusage, 0);
-        if (r == 0) {
-            /* WNOHANG semantics: si_pid == 0 means nothing was ready — which is
-             * only readable because the buffer was zeroed just above. */
-            int got = 1;
-            int si_pid;
-            if (infop &&
-                cng_user_copyin(&si_pid, (char *)infop + 16, sizeof si_pid) == 0)
-                got = si_pid != 0;
-            if (got)
-                return 0;
-        } else if (!(r == -ECHILD && pt_have_tracee(wpid))) {
-            return r;
-        }
-        if (wpid && (want & PT_COLLECT_EXITS) && pt_mark_dead(wpid))
-            continue;
-        if (options & PT_WNOHANG)
+        if (w->opts & PT_WNOHANG)
             return 0; /* a tracee that is no child of ours included: no ECHILD */
         if (pt_signal_pending(uc))
             return -CNG_ESIGCUT;
         if (pt_kick_waiting(uc))
             return -CNG_ERESTART;
-        pt_rekick_blocked();
-        if (g_tab)
+        pt_rekick_blocked(w->me);
+        if (g_tab) {
             fx_wait(&g_tab->global_gen, gen, PT_WPOLL_MS);
+        } else {
+            struct pt_timespec ts = {0, PT_WPOLL_MS * 1000000L};
+            CNG_SYS(__NR_nanosleep, &ts, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
+/* The child whose turn it is, by wait4, of whatever kind and whoever's: the
+ * look found it for this wait. 0 when another wait had it first, or it had
+ * nothing (`unsure`), which is gone on from. */
+static long pt_host_wait4(struct pt_sel *w, const struct pt_turn *t, int *status,
+                          u64 rusage) {
+    long r = CNG_SYS(__NR_wait4, t->pid, status,
+                     (w->opts & (PT_WSTOPPED | PT_WCONTINUED)) | PT_WNOHANG |
+                         PT_WALL,
+                     rusage, 0, 0);
+    if (r == -ECHILD || r == 0) {
+        if (r)
+            cng_pt_note_reaped(t->pid);
+        w->tried = t->unsure;
+        w->tried_at = t->at;
+        return 0;
+    }
+    /* A bad `rusage` is told of once the child is reaped. */
+    if ((*status & 0xff) != 0x7f && *status != 0xffff)
+        cng_pt_note_reaped(t->pid);
+    return r;
+}
+
+long cng_pt_wait4(long pid, u64 status, long options, u64 rusage,
+                  const struct cng_ucontext *uc) {
+    s32 p = (s32)pid;
+    struct pt_sel w;
+    memset(&w, 0, sizeof w);
+    w.me = (s32)sys_getpid();
+    w.self = (s32)sys_gettid();
+    if ((u32)options & ~(PT_WNOHANG | PT_WSTOPPED | PT_WCONTINUED | PT_WKINDS))
+        return -EINVAL;
+    if (p == -0x7fffffff - 1)
+        return -ESRCH; /* there is no such group (kernel_wait4) */
+    w.opts = (u32)options | PT_WEXITED;
+    w.type = p > 0 ? PT_P_PID : p == -1 ? PT_P_ALL : PT_P_PGID;
+    w.id = p > 0 ? p : p ? -p : (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
+    w.htype = w.type;
+    w.hid = w.id;
+    for (;;) {
+        struct pt_turn t;
+        int st = 0, code;
+        long r = pt_wait_next(&w, &t, uc);
+        if (r <= 0)
+            return r;
+        r = t.who == PT_HOST                 ? pt_host_wait4(&w, &t, &st, rusage)
+            : pt_take(&t, w.opts, &st, &code) ? t.pid
+                                             : 0;
+        if (!r)
+            continue;
+        if (status && cng_user_copyout((void *)status, &st, sizeof st) < 0)
+            return -EFAULT;
+        return r;
+    }
+}
+
+/* The process a pidfd names, and whether a wait for it is not to block
+ * (PIDFD_NONBLOCK): its fdinfo's, in the calling thread's table. 0 for what is
+ * no pidfd, or one of a process that is gone, which the kernel answers for. */
+static s32 pt_pidfd_pid(long fd, int *nonblock) {
+    char path[64], buf[512];
+    *nonblock = 0;
+    cng_snprintf(path, sizeof path, "/proc/self/task/%d/fdinfo/%d",
+                 (int)sys_gettid(), (int)fd);
+    long f = sys_openat(CNG_AT_FDCWD, path, CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
+    if (f < 0)
+        return 0;
+    long n = sys_read((int)f, buf, sizeof buf - 1);
+    sys_close((int)f);
+    buf[n > 0 ? n : 0] = 0;
+    const char *p = pt_strfind(buf, "\nPid:"), *fl = pt_strfind(buf, "flags:");
+    long pid = 0, flags = 0;
+    if (!p)
+        return 0;
+    for (p += 5; *p == ' ' || *p == '\t'; p++)
+        ;
+    for (; *p >= '0' && *p <= '9'; p++)
+        pid = pid * 10 + (*p - '0');
+    if (fl) {
+        for (fl += 6; *fl == ' ' || *fl == '\t'; fl++)
+            ;
+        for (; *fl >= '0' && *fl <= '7'; fl++)
+            flags = flags * 8 + (*fl - '0');
+    }
+    *nonblock = (flags & CNG_O_NONBLOCK) != 0;
+    return (s32)pid;
+}
+
+long cng_pt_pidfd(long fd) {
+    int nb;
+    return g_tab && __atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE)
+               ? pt_pidfd_pid(fd, &nb)
+               : 0;
+}
+
+/* What a waitid tells, as far as the kernel writes it: zeros when there is
+ * nothing, or it fails. */
+static long pt_si_give(u64 infop, const s32 *si) {
+    return infop && (cng_user_copyout((void *)infop, si, 3 * sizeof *si) < 0 ||
+                     cng_user_copyout((void *)(infop + PT_SI_PID * sizeof *si),
+                                      si + PT_SI_PID, 3 * sizeof *si) < 0)
+               ? -EFAULT
+               : 0;
+}
+
+long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
+                   const struct cng_ucontext *uc) {
+    struct pt_sel w;
+    s32 si[PT_SI_WORDS];
+    int nonblock = 0;
+    memset(&w, 0, sizeof w);
+    w.me = (s32)sys_getpid();
+    w.self = (s32)sys_gettid();
+    memset(si, 0, sizeof si);
+    /* Judged first (kernel_waitid_prepare): the kernel is not always given
+     * them as they are. */
+    if (((u32)options & ~(PT_WNOHANG | PT_WNOWAIT | PT_WEXITED | PT_WSTOPPED |
+                          PT_WCONTINUED | PT_WKINDS)) ||
+        !((u32)options & (PT_WEXITED | PT_WSTOPPED | PT_WCONTINUED)))
+        return pt_si_give(infop, si) ? -EFAULT : -EINVAL;
+    w.opts = (u32)options;
+    w.htype = (s32)idtype;
+    w.hid = (s32)id;
+    w.type = (int)w.htype;
+    w.id = (s32)id;
+    if (w.type == PT_P_PGID && !w.id) /* to an older kernel too, by the number */
+        w.hid = w.id = (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
+    if (w.type == PT_P_PIDFD) {
+        w.type = PT_P_PID;
+        w.id = pt_pidfd_pid(w.hid, &nonblock);
+        nonblock &= !(w.opts & PT_WNOHANG);
+        w.opts |= nonblock ? PT_WNOHANG : 0;
+    }
+    for (;;) {
+        struct pt_turn t;
+        int st = 0, code = 0;
+        long r = pt_wait_next(&w, &t, uc);
+        memset(si, 0, sizeof si);
+        if (r <= 0) {
+            if (!r && nonblock)
+                r = -EAGAIN;
+            return r != -CNG_ERESTART && pt_si_give(infop, si) ? -EFAULT : r;
+        }
+        if (t.who == PT_HOST && !t.unsure) {
+            r = CNG_SYS(__NR_waitid, PT_P_PID, t.pid, si,
+                        (w.opts & ~PT_WKINDS) | PT_WNOHANG |
+                            (cng_pt_waitid_kinds() ? PT_WALL : 0),
+                        rusage, 0);
+            if (r == -ECHILD || (!r && !si[PT_SI_PID]))
+                continue; /* another wait had it */
+            if ((t.dead || pt_si_dead(si)) && !(w.opts & PT_WNOWAIT))
+                cng_pt_note_reaped(t.pid);
+            if (r)
+                return r; /* the rusage's EFAULT */
+            si[PT_SI_UID] = (s32)cng_remap_uid((unsigned)si[PT_SI_UID]);
+            return pt_si_give(infop, si);
+        }
+        if (t.who == PT_HOST) {
+            r = pt_host_wait4(&w, &t, &st, rusage);
+            if (!r)
+                continue;
+            if (r < 0)
+                return r;
+            code = pt_wstatus_code(st);
+        } else if (!pt_take(&t, w.opts, &st, &code)) {
+            continue;
+        }
+        /* The siginfo the kernel's wait_task_stopped/zombie fill in. For a
+         * stop, si_status is the whole exit code the wait status
+         * carries above the 0x7f — (event << 8) | SIGTRAP for a ptrace
+         * event, sig | 0x80 for a TRACESYSGOOD syscall stop — not its
+         * low byte, which dropped the event and the marker (measured:
+         * 0x605 for EVENT_EXIT, 0x85 for a syscall stop). A death by
+         * signal is CLD_DUMPED when the status carries the core bit.
+         * si_uid is the tracee's, which here is the same user as its
+         * tracer, shown through the fake identity like every other
+         * uid the guest is told. */
+        si[PT_SI_SIGNO] = PT_SIGCHLD;
+        si[PT_SI_CODE] = code;
+        si[PT_SI_PID] = t.pid;
+        si[PT_SI_UID] = (s32)cng_remap_uid((unsigned)sys_getuid());
+        si[PT_SI_STATUS] = code == PT_CLD_TRAPPED     ? (st >> 8) & 0xffff
+                           : code == PT_CLD_CONTINUED ? 18 /*SIGCONT*/
+                           : code == PT_CLD_EXITED ||
+                                   code == PT_CLD_STOPPED
+                               ? (st >> 8) & 0xff
+                               : st & 0x7f;
+        return pt_si_give(infop, si);
     }
 }
 

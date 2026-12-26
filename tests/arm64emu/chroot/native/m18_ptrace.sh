@@ -334,6 +334,43 @@ else
         "openat path /cng-probe-path" "$out"
 fi
 
+# What a wait answers, by chroot mode's own programs (tests/arm64emu/chroot/ptrace):
+# whose turn it is among several children and tracees, what a tracing thread's
+# end and an execve leave of them, and what a wait's arguments choose among
+# them. Each checks itself against what a kernel says, says OK, and is the
+# same to a guest of either tier. They need no oracle, but for waitsel's pidfds,
+# which are the host kernel's own. Once more as on a kernel before 4.7, whose
+# waitid takes none of the options that say whose children it is for, and which
+# kind (seccomp_wrap -w). There a clone child's end cannot be looked at without
+# being taken, and waitorder is told so ("blind").
+guest_cc "$PT_DIR/oldwait" tests/arm64emu/chroot/seccomp_wrap.c || rm -f "$PT_DIR/oldwait"
+for t in waitorder letgo waitid_tracer waitsel; do
+    guest_cc_report "$PT_DIR/$t" "tests/arm64emu/chroot/ptrace/$t.c" -lpthread || continue
+    if [ "$t" = waitsel ] && [ "$(emu_t 60 "$PT_DIR/$t" 2>/dev/null)" != OK ]; then
+        skip "ptrace $t: this kernel has no pidfd to wait for, or no nonblocking one (5.10+)"
+        continue
+    fi
+    for old in "" "$PT_DIR/oldwait"; do
+        [ -z "$old" ] || [ -x "$old" ] || continue
+        blind=
+        [ "$t" = waitorder ] &&
+            [ "$(emu_t 30 ${old:+"$old" -w} "$PT_DIR/$t" kinds 2>/dev/null)" = refused ] &&
+            blind=blind
+        # shellcheck disable=SC2086  # $PT_TIER is a deliberately split arg list
+        out=$(emu_t 90 ${old:+"$old" -w} "$ARM64EMU_NATIVE_BIN" chroot --native \
+            $PT_TIER / "$PT_DIR/$t" $blind 2>/dev/null)
+        what="ptrace: chroot mode's $t${old:+ (old-waitid tier)}"
+        if [ "$out" = OK ]; then
+            pass=$((pass + 1))
+            printf '  ok   %s\n' "$what"
+        else
+            fail=$((fail + 1))
+            printf '  FAIL %s\n' "$what"
+            printf '%s\n' "$out" | sed 's/^/       /' | head -30
+        fi
+    done
+done
+
 # Which options are worth installing a monitor for, over a rootfs that needs no
 # translation at all. An option that turns an emulation of ours OFF is already
 # honoured by there being no monitor; one whose whole effect is a trap of ours is

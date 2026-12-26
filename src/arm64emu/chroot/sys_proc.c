@@ -58,6 +58,7 @@ static int fork_child_delay_ms(void);
 #define FUTEX_WAKE_PRIVATE 129
 
 static void futex_wake_addr(CPU *c, u64 va);
+static void ck_hand_on(struct Machine *m);
 
 /* Bump the counter every guest thread compares once per run-loop iteration,
  * and wake anyone sleeping on it. A running thread finds it by polling, but a
@@ -184,6 +185,7 @@ SYSDEF(exit) {
         proctab_leader_ended_set(code);
         ptrace_leader_zombie();
         ptrace_tracer_thread_exit();   /* ...and what it traced is released */
+        ck_hand_on(m);                 /* ...and its children another's */
         robust_list_exit_self(c);   /* before the tid clear, as mm_release */
         if (g_tls.clear_child_tid) futex_wake_addr(c, g_tls.clear_child_tid);
         g_tls.clear_child_tid = 0;
@@ -409,9 +411,10 @@ SYSDEF(set_tid_address) {
  * longer has whenever it is looked at. */
 static pthread_mutex_t thr_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct ThrEnt {
-    s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart; u32 fheld;
+    s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart; u32 fheld; u32 nth;
 } *thr_tab;
 static int thr_n, thr_cap;
+static u32 thr_made;   /* threads so far: an entry's `nth`, for their order */
 #define THR_GONE_MAX 64
 static s32 thr_gone[THR_GONE_MAX];
 static int thr_gone_n;
@@ -432,8 +435,49 @@ static struct ThrEnt *thr_ent(s32 tid) {
     }
     struct ThrEnt *e = &thr_tab[thr_n++];
     e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->jcpart = 0;
-    e->fheld = 0;
+    e->fheld = 0; e->nth = ++thr_made;
     return e;
+}
+
+/* The first of the threads there are, in the order they were made, `but` that
+ * one and a main thread that has ended: whose the children of one that ends
+ * are from then on (find_alive_thread). NULL for none. Under thr_lock. */
+static const struct ThrEnt *thr_first(s32 but) {
+    s32 ended = __atomic_load_n(&g_machine.leader_parked, __ATOMIC_ACQUIRE)
+                    ? (s32)getpid() : 0;
+    const struct ThrEnt *f = NULL;
+    for (int i = 0; i < thr_n; i++) {
+        const struct ThrEnt *e = &thr_tab[i];
+        if (e->tid != but && e->tid != ended && (!f || e->nth < f->nth)) f = e;
+    }
+    return f;
+}
+
+/* A wait goes through the threads of its process from the calling one on, in
+ * the order they were made, and round (while_each_thread; ptrace.h,
+ * WaitPlace). One that is gone -- an execve ends threads as it finds them --
+ * stands for the first there is. */
+u32 thr_walk(s32 tid) {
+    if (tid == g_tls.tid) return 0;
+    const struct ThrEnt *it = NULL;
+    u32 self = 0, nth = 0;
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n; i++) {
+        if (thr_tab[i].tid == g_tls.tid) self = thr_tab[i].nth;
+        if (thr_tab[i].tid == tid) it = &thr_tab[i];
+    }
+    if (!it) it = thr_first(0);
+    if (it) nth = it->nth;
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    return nth - self;
+}
+
+/* Is the calling thread the only one there is? */
+static int thr_only(void) {
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    int n = thr_n;
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    return n <= 1;
 }
 
 void thr_reg_add(s32 tid, u32 pers) {
@@ -1015,8 +1059,10 @@ static void *thread_entry(void *arg) {
     emu_loop(c);
     /* Thread exited via exit()/exit_group(): CLONE_CHILD_CLEARTID wakes
      * joiners. A tracer is a task, so what this thread traced is released
-     * with it (exit_ptrace), however long its process goes on. */
+     * with it (exit_ptrace), however long its process goes on; and a parent
+     * is one. */
     ptrace_tracer_thread_exit();
+    ck_hand_on(t->m);
     jit_cpu_release(c);
     pd_cache_free(c);
     cpu_diag_release(c); /* and the step diagnostics' ring */
@@ -1326,10 +1372,14 @@ enum { CK_FREE = 0, CK_CLAIMING, CK_BORN, CK_LIVE, CK_REAPED };
  * for the death, its own or one it went behind, and 2 when one was sent for it
  * here, the host's having gone behind one that was none of the guest's, so
  * that the host's, should it come after all, is a second (clonekid_chld_next,
- * ck_chld_owed). */
-struct CloneKid { s32 pid; s32 sig; u32 state; u32 age; u32 pgen; u32 told; };
+ * ck_chld_owed); `nth` its fork among the process's, by thread `by`: the order
+ * a wait looks at the children in (wait_child_place). */
+struct CloneKid {
+    s32 pid; s32 sig; u32 state; u32 age; u32 pgen; u32 told; u32 nth; s32 by;
+};
 struct CloneKids {
     u32 age;                     /* reap counter: the oldest reaped slot goes first */
+    u32 nforked;                 /* children so far (`nth`) */
     u32 nlive;                   /* clone children in CK_LIVE, for the fast
                                   * paths; `nborn` until the parent counts one
                                   * (ck_clones) */
@@ -1466,6 +1516,8 @@ static int clonekid_claim(struct Machine *m, int exitsig) {
     k->sig = exitsig;
     k->pgen = __atomic_load_n(&m->image_gen, __ATOMIC_ACQUIRE);
     k->told = 0;
+    k->nth = __atomic_add_fetch(&t->nforked, 1, __ATOMIC_RELAXED);
+    k->by = g_tls.tid;
     __atomic_store_n(&k->state, CK_BORN, __ATOMIC_RELEASE);
     return slot;
 }
@@ -1581,6 +1633,30 @@ static struct CloneKid *ck_entry(struct Machine *m, s32 pid) {
             t->e[i].pid == pid)
             return &t->e[i];
     return NULL;
+}
+
+/* The calling thread has ended, and its children are the first other thread's
+ * of the process: as its youngest, in the order they were its own
+ * (forget_original_parent, reparent_leader's list_splice_tail). */
+static void ck_hand_on(struct Machine *m) {
+    struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
+    if (!t) return;
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    const struct ThrEnt *f = thr_first(g_tls.tid);
+    s32 heir = f ? f->tid : 0;
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    while (heir) {
+        struct CloneKid *k = NULL;
+        for (int i = 0; i < CK_MAX; i++) {
+            struct CloneKid *e = &t->e[i];
+            if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == CK_LIVE &&
+                e->by == g_tls.tid && (!k || e->nth < k->nth))
+                k = e;
+        }
+        if (!k) return;
+        k->nth = __atomic_add_fetch(&t->nforked, 1, __ATOMIC_RELAXED);
+        k->by = heir;
+    }
 }
 
 /* The live entry for `pid` if it is a clone child, or NULL. */
@@ -1785,9 +1861,8 @@ void clonekids_tell_dead(int quick) {
  * the __WCLONE it overrides: a kernel before 4.7 refuses all three of __WALL,
  * __WCLONE and __WNOTHREAD in waitid (EINVAL), which the waits here are made
  * of (held_waitid, ck_waitid_any) -- a tracer's wait4(__WALL), the everyday
- * one, failed there with EINVAL. What is left of the three reaches such a
- * kernel still: __WCLONE alone, for a child that is not a clone child, and
- * __WNOTHREAD. */
+ * one, failed there with EINVAL. The other two do not reach such a kernel
+ * (waitid_takes_kinds). */
 static u32 host_wait_opts(u32 opts) {
     return (opts & G_WALL) ? opts & ~(G_WALL | G_WCLONE) : opts;
 }
@@ -1847,14 +1922,83 @@ static int ck_kind_ok(const struct CloneKid *k, u32 opts) {
     return (k->sig != SIGCHLD) == ((opts & G_WCLONE) != 0);
 }
 
+int wait_child_place(s32 pid, u32 opts, WaitPlace *at) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    const struct CloneKid *k = t ? ck_entry(&g_machine, pid) : NULL;
+    if (k) {
+        if (!ck_kind_ok(k, opts)) return 0;
+        *at = (WaitPlace){ thr_walk(k->by), 0, k->nth };
+        return 1;
+    }
+    /* One the table had no room for: the youngest, for all it knows. */
+    if (!t || !__atomic_load_n(&t->lost, __ATOMIC_ACQUIRE) || ck_not_child(pid)) return 0;
+    *at = (WaitPlace){ 0, 0, ~0u };
+    return 1;
+}
+
+int proc_own_child(s32 pid) {
+    return ck_entry(&g_machine, pid) != NULL || !ck_not_child(pid);
+}
+
+/* Does a wait with `opts` come to child `k`, and where (ptrace.h, WaitPlace)?
+ * `held`, a wait in a traced session: a child this process traces is found
+ * whatever its kind (eligible_child), as a tracee if not as a child. */
+static int ck_wanted(const struct CloneKid *k, u32 opts, int held, WaitPlace *at) {
+    WaitPlace tr;
+    int kid = ck_kind_ok(k, opts);
+    if (kid) *at = (WaitPlace){ thr_walk(k->by), 0, k->nth };
+    if (held && (!kid || at->thr) && ptrace_place(k->pid, &tr) &&
+        (!kid || wait_before(&tr, at))) {
+        *at = tr;
+        kid = 1;
+    }
+    return kid && !((opts & G_WNOTHREAD) && at->thr);
+}
+
+/* The live children such a wait comes to, in its order: their entries'
+ * numbers, and how many. */
+static int ck_in_order(const struct CloneKids *t, u32 opts, int held, u8 *out) {
+    WaitPlace at[CK_MAX], p;
+    int n = 0;
+    for (int i = 0; i < CK_MAX; i++) {
+        if (__atomic_load_n(&t->e[i].state, __ATOMIC_ACQUIRE) != CK_LIVE ||
+            !ck_wanted(&t->e[i], opts, held, &p))
+            continue;
+        int j = n++;
+        for (; j > 0 && wait_before(&p, &at[j - 1]); j--) {
+            at[j] = at[j - 1];
+            out[j] = out[j - 1];
+        }
+        at[j] = p;
+        out[j] = (u8)i;
+    }
+    return n;
+}
+
+/* Is the death of child `x`, as the host has it in `si`, not one to report
+ * yet? Its tracer has to collect it first (ptrace_death_held); or it has
+ * threads that this process traces, whose ends are to be collected before it
+ * (ptrace_threads_due). */
+static int ck_death_held(s32 x, const siginfo_t *si) {
+    int status = si->si_code == CLD_EXITED ? (si->si_status & 0xff) << 8
+               : (si->si_status & 0x7f) | (si->si_code == CLD_DUMPED ? 0x80 : 0);
+    return ptrace_death_held(x, 1) || ptrace_threads_due(x, status);
+}
+
+static int cld_dead(const siginfo_t *si) {
+    return si->si_code == CLD_EXITED || si->si_code == CLD_KILLED ||
+           si->si_code == CLD_DUMPED;
+}
+
 /* waitid(P_ALL or P_PGID `id`) answered a child at a time, from the table of
  * children: as the kernel answers it with a clone child live
  * (ck_wait_any_here) -- of the children of the kind `opts` selects, clone
- * children under __WCLONE, the others without it -- and, `held`, past the
- * deaths held back from us until a tracer has collected them
- * (ptrace_death_held), which a wait here passes by: each child is looked at
- * (WNOWAIT) before it is taken. In the group for P_PGID, the first with
- * something to report, asked of the host one pid at a time; -1 and ECHILD
+ * children under __WCLONE, the others without it, and of the calling thread's
+ * under __WNOTHREAD -- and, `held`, past the deaths that are not for this
+ * wait to report yet (ck_death_held), which a wait here passes by: each child
+ * is looked at (WNOWAIT) before it is taken. In the group for P_PGID, the
+ * first with something to report, in the order the kernel's wait looks at
+ * them (ck_in_order), asked of the host one pid at a time; -1 and ECHILD
  * when there is none of that kind at all -- a child whose death is held is
  * one. Returns as the raw syscall does: 0, with `si` zeroed when WNOHANG
  * found nothing ready, or -1 and errno.
@@ -1863,12 +2007,12 @@ static int ck_kind_ok(const struct CloneKid *k, u32 opts) {
  * (WNOWAIT) -- the wait sleeps in the kernel as it would, and a signal ends
  * it with EINTR as it would -- and goes round again. A child of the other
  * kind that has something to report makes that return at once, and goes on
- * making it, as does a death held back; the wait then naps between rounds
- * (10 ms, growing to 50) rather than spin on it, which is the latency a wait
- * here can see. */
+ * making it, as does another thread's under __WNOTHREAD, or a death held
+ * back; the wait then naps between rounds (10 ms, growing to 50) rather than
+ * spin on it, which is the latency a wait here can see. */
 static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
                          u32 opts, KRusage *ru, int held) {
-    int hopts = (int)(opts & ~(G_WCLONE | G_WALL));
+    int hopts = (int)(opts & ~(G_WCLONE | G_WALL | G_WNOTHREAD));
     int nap_ms = 10;
     for (;;) {
         struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
@@ -1882,10 +2026,10 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
             (((opts & (G_WALL | G_WCLONE)) && __atomic_load_n(&t->nborn, __ATOMIC_ACQUIRE)) ||
              ((opts & G_WALL || !(opts & G_WCLONE)) &&
               __atomic_load_n(&t->nordborn, __ATOMIC_ACQUIRE)));
-        for (int i = 0; t && i < CK_MAX; i++) {
-            struct CloneKid *k = &t->e[i];
+        u8 ord[CK_MAX];
+        for (int i = 0, n = t ? ck_in_order(t, opts, held, ord) : 0; i < n; i++) {
+            struct CloneKid *k = &t->e[ord[i]];
             if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) != CK_LIVE) continue;
-            if (!ck_kind_ok(k, opts)) continue;
             s32 x = k->pid;
             if (idtype == P_PGID) {
                 pid_t g = getpgid((pid_t)x);   /* a zombie still has one */
@@ -1899,8 +2043,7 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
             int r = (int)syscall(SYS_waitid, P_PID, (id_t)x, si,
                                  hopts | WNOHANG | (held ? WNOWAIT : 0), ru);
             if (r == 0 && si->si_pid != 0 && held) {
-                if ((si->si_code == CLD_EXITED || si->si_code == CLD_KILLED ||
-                     si->si_code == CLD_DUMPED) && ptrace_death_held(x, 1)) {
+                if (cld_dead(si) && ck_death_held(x, si)) {
                     any = 1;   /* a child, with nothing to report to us yet */
                     continue;
                 }
@@ -1911,28 +2054,25 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
             if (r == 0 && si->si_pid != 0) return 0;
             if (r == 0) { any = 1; continue; }
             if (errno != ECHILD) return -1;
-            /* Not ours to wait for: another thread's child under __WNOTHREAD,
-             * or no child at all any more -- whose entry goes. */
-            if (!(opts & G_WNOTHREAD) || ck_not_child(x)) {
-                if (k->sig == SIGCHLD) ck_drop_stale(k);
-                else clonekid_reaped(m, x, 0, 0, 0);
-            }
+            /* No child of ours any more: its entry goes. */
+            if (k->sig == SIGCHLD) ck_drop_stale(k);
+            else clonekid_reaped(m, x, 0, 0, 0);
         }
         if (!any) { errno = ECHILD; return -1; }
         memset(si, 0, sizeof *si);
         if (opts & G_WNOHANG) return 0;
         siginfo_t w;
+        WaitPlace p;
         memset(&w, 0, sizeof w);
-        int kinds = hopts & (WEXITED | WSTOPPED | WCONTINUED | (int)G_WNOTHREAD);
+        int kinds = hopts & (WEXITED | WSTOPPED | WCONTINUED);
         if (syscall(SYS_waitid, P_ALL, 0, &w, kinds | WNOWAIT, NULL) < 0) {
             if (errno == ECHILD) continue;     /* gone meanwhile: look again */
             return -1;                         /* EINTR: the caller's to handle */
         }
         struct CloneKid *k = ck_entry(m, (s32)w.si_pid);
-        if (k && ck_kind_ok(k, opts) &&
+        if (k && ck_wanted(k, opts, held, &p) &&
             (idtype != P_PGID || getpgid(w.si_pid) == (pid_t)id) &&
-            !(held && (w.si_code == CLD_EXITED || w.si_code == CLD_KILLED ||
-                       w.si_code == CLD_DUMPED) && ptrace_death_held((s32)w.si_pid, 1))) {
+            !(held && cld_dead(&w) && ck_death_held((s32)w.si_pid, &w))) {
             nap_ms = 10;
             continue;                          /* one of ours: take it */
         }
@@ -1942,9 +2082,25 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
     }
 }
 
+/* Does this host take __WCLONE and __WNOTHREAD in waitid, as one does from 4.7
+ * on (EINVAL before)? No process is its own child: ECHILD, where it does. */
+static int waitid_takes_kinds(void) {
+    static int known;   /* 1: it does, 2: it does not */
+    int k = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (!k) {
+        siginfo_t x;
+        k = syscall(SYS_waitid, P_PID, (id_t)getpid(), &x,
+                    WEXITED | WNOHANG | (int)(G_WCLONE | G_WNOTHREAD), NULL) < 0 &&
+                    errno == EINVAL ? 2 : 1;
+        __atomic_store_n(&known, k, __ATOMIC_RELAXED);
+    }
+    return k == 1;
+}
+
 /* A wait in a session where something is traced: the host's, but one that
- * never reaps a child whose death is held back from us until its tracer has
- * collected it (ptracetab.c, "a traced child's death"), and so never a
+ * never reaps a child whose death is not to be reported yet (ck_death_held:
+ * held back from us until its tracer has collected it, ptracetab.c, "a traced
+ * child's death", or behind its threads' ends), and so never a
  * blocking host wait that takes what it finds -- the child it would take
  * might be traced by the time it dies. It looks first (WNOWAIT, the
  * caller's own WNOHANG or not), then takes the child it found, by its pid,
@@ -1954,19 +2110,44 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
  * release or 50 ms and answers EINTR -- the caller's cue to look at its
  * signals and come back. `hopts` is what to ask the host with
  * (clonekid_wait_ok); `ck_any`, a wait the host cannot answer at all
- * (ck_wait_any_here), goes to the table from the start. Returns as the raw
- * syscall does. */
+ * (ck_wait_any_here), goes to the table from the start -- and so does one for
+ * the calling thread's children (__WNOTHREAD), where there is another thread:
+ * the table knows who forked them, and a child that thread traces is among
+ * them whoever did. No child of ours is a clone child to the host, so one
+ * that asks it for those alone finds none. A host that takes neither flag in
+ * waitid (waitid_takes_kinds) is asked here in an untraced session as well.
+ * Returns as the raw syscall does. */
 static int held_waitid(struct Machine *m, int idtype, s32 id, siginfo_t *si, u32 opts,
                        u32 hopts, KRusage *ru, int ck_any) {
     if (ck_any) return ck_waitid_any(m, idtype, id, si, opts, ru, 1);
+    if (hopts & G_WCLONE) {
+        errno = ECHILD;
+        return -1;
+    }
+    if (opts & G_WNOTHREAD) {
+        struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
+        int only = thr_only();
+        if (only || (t && !__atomic_load_n(&t->lost, __ATOMIC_ACQUIRE) &&
+                     idtype != P_PIDFD)) {
+            if (!only && idtype != P_PID)
+                return ck_waitid_any(m, idtype, id, si, opts, ru, 1);
+            struct CloneKid *k = only ? NULL : ck_entry(m, id);
+            WaitPlace p;
+            if (!only && (!k || !ck_wanted(k, opts | G_WALL, 1, &p))) {
+                errno = ECHILD;
+                return -1;
+            }
+            opts &= ~G_WNOTHREAD;
+            hopts &= ~G_WNOTHREAD;
+        }
+    }
     for (;;) {
         u32 gen = ptrace_wait_gen();   /* before the look: no release missed */
         memset(si, 0, sizeof *si);
         if (syscall(SYS_waitid, idtype, (id_t)id, si, (int)hopts | WNOWAIT, ru) < 0) return -1;
         if (si->si_pid == 0) return 0;          /* WNOHANG: nothing ready */
         s32 x = (s32)si->si_pid;
-        if ((si->si_code == CLD_EXITED || si->si_code == CLD_KILLED ||
-             si->si_code == CLD_DUMPED) && ptrace_death_held(x, 1)) {
+        if (cld_dead(si) && ck_death_held(x, si)) {
             if (idtype == P_ALL || idtype == P_PGID) {
                 int r = ck_waitid_any(m, idtype, id, si, opts | G_WNOHANG, ru, 1);
                 if (r < 0 && errno != ECHILD) return -1;
@@ -4823,6 +5004,95 @@ static int jc_waitid_artefact(const siginfo_t *si, u32 options) {
     return 1;
 }
 
+/* ---- whose turn it is in a wait ------------------------------------------
+ *
+ * What a wait reports is known in three places: by the host, the children's
+ * deaths and what it does to those no tracer holds; in the registry, the group
+ * stops and continues the emulator runs itself (jc_wait_model); and in the
+ * ptrace registry, the tracees' stops and the ends of those that are not our
+ * children. A kernel has one walk for them all, and gives the first it comes
+ * to that has something to report (ptrace.h, WaitPlace) -- so each place is
+ * asked for its own first, and the one the walk comes to before the others is
+ * then asked for it again, to take it. They used to be gone through in turn,
+ * the host last: a tracer with a tracee in a stop, any tracee, was not told
+ * that its own child was dead, and two that kept it busy had it never hear.
+ *
+ * For one task a death goes before a stop, which it has made nothing of, and
+ * that before a continue (wait_consider_task). Another thread's wait may be
+ * first to take what was found: the look is then made again. */
+typedef struct {
+    enum { WT_NONE, WT_HOST, WT_JC, WT_PTRACE } who;
+    s32 pid;              /* the child (WT_HOST, WT_JC), */
+    PtReady pt;           /* the tracee (WT_PTRACE) */
+    int err;              /* what the host's wait failed with, or 0 */
+} WaitTurn;
+
+/* The first child the host has something to report of to a wait with these
+ * options (waitid's, and as the host is to be asked), and whether that is its
+ * death; 0 for none. Nothing is taken that a wait is to see: what none is -- a
+ * stop or a continue of the emulator's own making, a child the kernel would
+ * have reaped -- goes, as wherever a wait meets it. */
+static s32 wait_host_first(struct Machine *m, int idtype, s32 id, u32 opts, u32 hopts,
+                           int ck_any, int *dead, int *err) {
+    for (;;) {
+        siginfo_t si;
+        KRusage ru;
+        memset(&si, 0, sizeof si);
+        *err = 0;
+        if (held_waitid(m, idtype, id, &si, opts | G_WNOHANG | G_WNOWAIT,
+                        hopts | G_WNOHANG | G_WNOWAIT, &ru, ck_any) < 0) {
+            *err = errno;
+            return 0;
+        }
+        if (!si.si_pid) return 0;
+        if (jc_waitid_artefact(&si, opts | G_WNOWAIT)) continue;
+        *dead = cld_dead(&si);
+        if (*dead && chld_autoreaped(m, (s32)si.si_pid, 1)) continue;
+        return (s32)si.si_pid;
+    }
+}
+
+/* `tracer`: we trace a task the wait selects. Of a wait that has nothing to
+ * hear from the registries the host's own, blocking, is the whole of it, and
+ * is left to the caller (WT_NONE, for no tracer). */
+static WaitTurn wait_turn(struct Machine *m, PtWaitSel sel, int idtype, s32 id, u32 opts,
+                          u32 hopts, int ck_any, int tracer) {
+    WaitTurn t;
+    WaitPlace at, best = { 0, 0, 0 };
+    s32 jp = 0, one = 0;
+    int jk, jc, dead = 0;
+    memset(&t, 0, sizeof t);
+    int j = jc_wait_model(sel, opts, 1, &jp, &jk, &jc);
+    if (!tracer && !j) return t;
+    /* The host before the tracees: a leader it has dead says that the threads
+     * of its we trace are, which have their turn then (ck_death_held). */
+    s32 h = wait_host_first(m, idtype, id, opts, hopts, ck_any, &dead, &t.err);
+    if (tracer && ptrace_ready(sel, ((opts & G_WEXITED) ? PT_WAIT_EXITS : 0) |
+                                    ((opts & G_WNOWAIT) ? PT_WAIT_KEEP : 0), &t.pt)) {
+        t.who = WT_PTRACE;
+        one = t.pt.pid;
+        best = t.pt.at;
+    }
+    if (j) {
+        at = (WaitPlace){ 0, 0, ~0u };           /* the youngest, where unknown */
+        wait_child_place(jp, G_WALL, &at);
+        if (t.who == WT_NONE || wait_before(&at, &best)) {
+            t.who = WT_JC;
+            t.pid = one = jp;
+            best = at;
+        }
+    }
+    if (h > 0) {
+        at = (WaitPlace){ 0, 0, ~0u };
+        if (!wait_child_place(h, opts, &at)) ptrace_place(h, &at);
+        if (t.who == WT_NONE || wait_before(&at, &best) || (h == one && dead)) {
+            t.who = WT_HOST;
+            t.pid = h;
+        }
+    }
+    return t;
+}
+
 SYSDEF(wait4) {
     pid_t wpid = (pid_t)(s32)a0;
     int options = (int)a2;
@@ -4835,12 +5105,13 @@ SYSDEF(wait4) {
     if (wpid == INT_MIN) return (u64)(s64)-ESRCH;   /* -INT_MIN is undefined */
     /* Which tracees it asks about (kernel_wait4): one pid, a process group --
      * -pid, or the caller's own for 0, taken now -- or any. */
-    PtWaitSel sel = { PT_SEL_ANY, 0, 0 };
+    PtWaitSel sel = { PT_SEL_ANY, 0, 0, (u32)options };
     if (wpid > 0) { sel.type = PT_SEL_PID; sel.id = (s32)wpid; }
     else if (wpid < -1) { sel.type = PT_SEL_PGID; sel.id = (s32)-wpid; }
     else if (wpid == 0) { sel.type = PT_SEL_PGID; sel.id = (s32)getpgid(0); }
-    /* __WNOTHREAD: this thread's own tracees only (a tracer is a task). */
+    /* __WNOTHREAD: this thread's own only (a parent, a tracer is a task). */
     if ((u32)options & G_WNOTHREAD) sel.thread = (s32)g_tls.tid;
+    int idtype = wpid > 0 ? P_PID : wpid == -1 ? P_ALL : P_PGID;
 
     /* Two modes, re-evaluated every pass (a kick can flip us between them).
      *
@@ -4855,104 +5126,56 @@ SYSDEF(wait4) {
      * EINTR the wait and we re-evaluate from the top.
      *
      * Tracer path -- poll, because a cooperative ptrace-stop is not a
-     * host-visible child state change: registry check + host WNOHANG, then a
-     * sleep on the state-change generation (sampled *before* the checks, so a
-     * stop/exit published in between is never a lost wakeup). The backstop
-     * timeout covers uncooperative deaths (a host SIGKILL runs no guest code
-     * to bump the generation). */
+     * host-visible child state change: a look at the host and at the registry
+     * (wait_turn), then a sleep on the state-change generation (sampled
+     * *before* the looks, so a stop/exit published in between is never a lost
+     * wakeup). The backstop timeout covers uncooperative deaths (a host
+     * SIGKILL runs no guest code to bump the generation). */
     for (;;) {
-        /* A group stop or continue the emulator ran, which the host cannot
-         * report (jc_wait_model). */
-        {
-            s32 jp;
-            int jk, jcode;
-            if (jc_wait_model(sel, (u32)options, 0, &jp, &jk, &jcode)) {
-                if (a1) {
-                    s32 gs = jk == JCW_STOPPED ? (jcode << 8) | 0x7f : 0xffff;
-                    if (copy_to_guest(c, a1, &gs, 4) < 0) return (u64)(s64)-EFAULT;
-                }
-                if (a3) {
-                    GRusage g;
-                    jc_rusage(jp, &g);
-                    if (copy_to_guest(c, a3, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
-                }
-                return (u64)(u32)jp;
-            }
-        }
-        /* A clone child is found only where the kernel's rule would find it,
-         * and the host is never asked with __WCLONE (clonekid_wait_ok). */
+        u32 gen = ptrace_wait_gen();   /* before the looks: lost-wakeup guard */
+        int tracer = ptrace_available() && ptrace_any_trace() &&
+                     ptrace_have_tracee(sel, 1);
+        /* A clone child is found only where the kernel's rule would find it --
+         * a tracee wherever it is asked for -- and the host is never asked
+         * with __WCLONE (clonekid_wait_ok). */
         u32 hopts = host_wait_opts((u32)options);
         int ck_any = 0;   /* a wait for any child the host cannot answer */
         if (wpid > 0) {
-            if (!clonekid_wait_ok(c->m, (s32)wpid, (u32)options, &hopts))
+            if (!clonekid_wait_ok(c->m, (s32)wpid, (u32)options, &hopts) && !tracer)
                 return (u64)(s64)-ECHILD;
         } else if (ck_wait_any_here(c->m, (u32)options)) {
             ck_any = 1;
         } else {
             clonekid_wait_note(c->m, (u32)options);
         }
-        if (!ptrace_available() || !ptrace_any_trace() ||
-            !ptrace_have_tracee(sel, 1)) {
-            int status;
-            struct rusage ru;   /* always taken: children_reaped needs it */
-            /* In a traced session, a child's death may be its tracer's to
-             * collect first: looked at before it is taken (held_waitid). */
-            int held = ptrace_any_trace();
-            pid_t pid = ck_any || held
-                ? wait4_via(c->m, wpid, &status, (u32)options, hopts, &ru, ck_any, held)
-                : wait4(wpid, &status, (int)hopts, &ru);
-            if (pid < 0) {
-                if (errno == EINTR) {
-                    if (g_ptrace_kick) ptrace_service_kick(c);
-                    if (g_sig_npend && sig_pending_deliverable(c->m))
-                        return (u64)(s64)-EINTR;   /* guest signal: deliver */
-                    /* Called out to a safepoint (execve's de_thread): stop
-                     * waiting and get there, or the thread that is dismantling
-                     * this group waits on us until it gives up. */
-                    if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;
-                    /* A sibling's fork holding the group: held here, and
-                     * on waiting after it (fork_gate_pass). */
-                    fork_gate_pass(c->m);
-                    continue;   /* wake kick / undeliverable: re-evaluate mode */
-                }
-                return host_err();
-            }
-            /* A stop or continue the emulator made, not the child's own. */
-            if (pid > 0 && (WIFSTOPPED(status) || WIFCONTINUED(status))) {
-                if (jc_host_artefact((s32)pid, WIFSTOPPED(status))) continue;
-                if (WIFSTOPPED(status)) jc_host_seen((s32)pid, WSTOPSIG(status), 1);
-            }
-            /* Defensive: a link keyed to this pid with us as tracer can only
-             * appear in a race window (TRACEME after the gate check); drop it
-             * with the child, so it cannot go stale. No-op otherwise. */
-            if (pid > 0 && (WIFEXITED(status) || WIFSIGNALED(status))) {
-                if (chld_autoreaped(c->m, (s32)pid, 0)) {
-                    proctab_helper_charge(&ru);
-                    continue;
-                }
-                if (ptrace_any_trace() && ptrace_note_reaped((s32)pid))
-                    sig_host_update(c->m, SIGCHLD);   /* maybe its last traced child */
-                ck_wait4_reaped(c->m, (s32)pid, status, &ru);
-                proctab_reaped((s32)pid);   /* its zombie's slot goes with it */
-                children_reaped((s64)ru.ru_maxrss, tv_us(ru.ru_utime), tv_us(ru.ru_stime));
-            }
+        /* The options are waitid's as well, but for the exits, which that one
+         * asks for (WSTOPPED is WUNTRACED's bit). */
+        WaitTurn turn = wait_turn(c->m, sel, idtype,
+                                  idtype == P_PGID ? sel.id : (s32)wpid,
+                                  (u32)options | G_WEXITED, hopts | G_WEXITED, ck_any, tracer);
+        if (turn.who == WT_JC) {
+            /* A group stop or continue the emulator ran, which the host cannot
+             * report (jc_wait_model). */
+            PtWaitSel one = { PT_SEL_PID, turn.pid, 0, 0 };
+            s32 jp;
+            int jk, jcode;
+            if (!jc_wait_model(one, (u32)options, 0, &jp, &jk, &jcode)) continue;
             if (a1) {
-                s32 gs = status;
+                s32 gs = jk == JCW_STOPPED ? (jcode << 8) | 0x7f : 0xffff;
                 if (copy_to_guest(c, a1, &gs, 4) < 0) return (u64)(s64)-EFAULT;
             }
-            if (a3 && pid > 0) {
+            if (a3) {
                 GRusage g;
-                rusage_out(&g, &ru);
+                jc_rusage(jp, &g);
                 if (copy_to_guest(c, a3, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
             }
-            return (u64)pid;
+            return (u64)(u32)jp;
         }
-
-        u32 gen = ptrace_wait_gen();   /* before the checks: lost-wakeup guard */
-        int st;
-        s32 rp;
-        PtRusage pru;
-        if (ptrace_collect(sel, PT_WAIT_EXITS, &st, &rp, a3 ? &pru : NULL)) {
+        if (turn.who == WT_PTRACE) {
+            int st;
+            s32 rp;
+            PtRusage pru;
+            if (!ptrace_take(&turn.pt, PT_WAIT_EXITS, &st, &rp, a3 ? &pru : NULL)) continue;
             if (a1) {
                 s32 gs = st;
                 if (copy_to_guest(c, a1, &gs, 4) < 0) return (u64)(s64)-EFAULT;
@@ -4964,95 +5187,119 @@ SYSDEF(wait4) {
             if (a3 && rusage_pt_to_guest(c, a3, &pru) < 0) return (u64)(s64)-EFAULT;
             return (u64)(u32)rp;
         }
+        if (turn.who == WT_NONE && tracer) {
+            /* Host ECHILD is expected when tracing a non-child
+             * (PTRACE_ATTACH/SEIZE): the tracee is another parent's child and
+             * its stop/exit reaches us only through the registry, not the host
+             * wait. Keep polling while a live tracee remains; a real ECHILD
+             * (no children AND no tracees) still returns. */
+            if (turn.err && !(turn.err == ECHILD && ptrace_have_tracee(sel, 1)))
+                return (u64)(s64)(-turn.err);
+            /* What the host did to them -- a tracee killed outright says
+             * nothing -- looked at before a wait gives up or goes to sleep:
+             * for one that only looks (WNOHANG) while there are children to
+             * hear of from the host, the watchdog does it. */
+            if ((turn.err || !(options & WNOHANG)) && ptrace_watch_tracees()) continue;
+            if (options & WNOHANG) return 0;     /* nothing ready yet */
+            ptrace_tracer_wait(gen, 100);        /* sleep until an event or backstop */
+            if (g_ptrace_kick) ptrace_service_kick(c);
+            if (g_sig_npend && sig_pending_deliverable(c->m))
+                return (u64)(s64)-EINTR;         /* guest signal: let it deliver */
+            if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;   /* safepoint */
+            fork_gate_pass(c->m);                /* a sibling's fork: held here */
+            continue;
+        }
+
+        /* The host's: the child whose turn it is, or -- no tracer -- whatever
+         * the wait asks for, slept for as it asks to. */
         int status;
-        struct rusage ru;
-        pid_t pid = wait4_via(c->m, wpid, &status, (u32)options | G_WNOHANG,
-                              hopts | G_WNOHANG, &ru, ck_any, 1);
-        int werr = errno;
+        struct rusage ru;   /* always taken: children_reaped needs it */
+        /* In a traced session, a child's death may be its tracer's to
+         * collect first: looked at before it is taken (held_waitid). */
+        int held = ptrace_any_trace();
+        pid_t pid = turn.who == WT_HOST
+            ? wait4_via(c->m, (pid_t)turn.pid, &status, (u32)options | G_WNOHANG,
+                        (hopts & ~G_WCLONE) | G_WNOHANG, &ru, 0, 1)
+            : ck_any || held
+            ? wait4_via(c->m, wpid, &status, (u32)options, hopts, &ru, ck_any, held)
+            : wait4(wpid, &status, (int)hopts, &ru);
+        if (turn.who == WT_HOST && pid <= 0) continue;   /* another wait had it */
+        if (pid < 0) {
+            if (errno == EINTR) {
+                if (g_ptrace_kick) ptrace_service_kick(c);
+                if (g_sig_npend && sig_pending_deliverable(c->m))
+                    return (u64)(s64)-EINTR;   /* guest signal: deliver */
+                /* Called out to a safepoint (execve's de_thread): stop
+                 * waiting and get there, or the thread that is dismantling
+                 * this group waits on us until it gives up. */
+                if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;
+                /* A sibling's fork holding the group: held here, and
+                 * on waiting after it (fork_gate_pass). */
+                fork_gate_pass(c->m);
+                continue;   /* wake kick / undeliverable: re-evaluate mode */
+            }
+            return host_err();
+        }
+        /* A stop or continue the emulator made, not the child's own. */
         if (pid > 0 && (WIFSTOPPED(status) || WIFCONTINUED(status))) {
             if (jc_host_artefact((s32)pid, WIFSTOPPED(status))) continue;
             if (WIFSTOPPED(status)) jc_host_seen((s32)pid, WSTOPSIG(status), 1);
         }
-        if (pid > 0) {
-            /* A reaped child's link goes with it; a stop or a continue
-             * reported leaves the child, and its link, where they are. */
-            if (WIFEXITED(status) || WIFSIGNALED(status)) {
-                if (chld_autoreaped(c->m, (s32)pid, 0)) {
-                    proctab_helper_charge(&ru);
-                    continue;
-                }
-                if (ptrace_note_reaped((s32)pid)) sig_host_update(c->m, SIGCHLD);
-                ck_wait4_reaped(c->m, (s32)pid, status, &ru);
-                proctab_reaped((s32)pid);   /* its zombie's slot goes with it */
-                children_reaped((s64)ru.ru_maxrss, tv_us(ru.ru_utime), tv_us(ru.ru_stime));
+        /* A reaped child's link goes with it -- one keyed to it with us as its
+         * tracer, which outside the tracer path only a race leaves (a TRACEME
+         * after the look above) -- so it cannot go stale. A stop or a continue
+         * reported leaves the child, and its link, where they are. */
+        if (pid > 0 && (WIFEXITED(status) || WIFSIGNALED(status))) {
+            if (chld_autoreaped(c->m, (s32)pid, 0)) {
+                proctab_helper_charge(&ru);
+                continue;
             }
-            if (a1) {
-                s32 gs = status;
-                if (copy_to_guest(c, a1, &gs, 4) < 0) return (u64)(s64)-EFAULT;
-            }
-            if (a3) {
-                GRusage g;
-                rusage_out(&g, &ru);
-                if (copy_to_guest(c, a3, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
-            }
-            return (u64)pid;
+            if (ptrace_any_trace() && ptrace_note_reaped((s32)pid))
+                sig_host_update(c->m, SIGCHLD);   /* maybe its last traced child */
+            ck_wait4_reaped(c->m, (s32)pid, status, &ru);
+            proctab_reaped((s32)pid);   /* its zombie's slot goes with it */
+            children_reaped((s64)ru.ru_maxrss, tv_us(ru.ru_utime), tv_us(ru.ru_stime));
         }
-        /* Host ECHILD is expected when tracing a non-child (PTRACE_ATTACH/SEIZE):
-         * the tracee is another parent's child and its stop/exit reaches us only
-         * through the registry above, not the host wait. Keep polling while a live
-         * tracee remains; a real ECHILD (no children AND no tracees) still returns. */
-        if (pid < 0 && !(werr == ECHILD && ptrace_have_tracee(sel, 1)))
-            return (u64)(s64)(-werr);
-        /* A non-child tracee killed by an uncatchable SIGKILL vanishes at the host
-         * level with no registry event; detect its dead/zombie process and report
-         * the synthetic WIFSIGNALED(SIGKILL) so we do not poll forever. */
-        if (pid < 0 && werr == ECHILD &&
-            ptrace_reap_dead(sel, 0, &st, &rp, a3 ? &pru : NULL)) {
-            if (a1) {
-                s32 gs = st;
-                if (copy_to_guest(c, a1, &gs, 4) < 0) return (u64)(s64)-EFAULT;
-            }
-            if (a3 && rusage_pt_to_guest(c, a3, &pru) < 0) return (u64)(s64)-EFAULT;
-            return (u64)(u32)rp;
+        if (a1) {
+            s32 gs = status;
+            if (copy_to_guest(c, a1, &gs, 4) < 0) return (u64)(s64)-EFAULT;
         }
-        if (options & WNOHANG) return 0;     /* nothing ready yet */
-        ptrace_watch_tracees();              /* what the host did to them */
-        ptrace_tracer_wait(gen, 100);        /* sleep until an event or backstop */
-        if (g_ptrace_kick) ptrace_service_kick(c);
-        if (g_sig_npend && sig_pending_deliverable(c->m))
-            return (u64)(s64)-EINTR;         /* guest signal: let it deliver */
-        if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;   /* safepoint */
-        fork_gate_pass(c->m);                /* a sibling's fork: held here */
+        if (a3 && pid > 0) {
+            GRusage g;
+            rusage_out(&g, &ru);
+            if (copy_to_guest(c, a3, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
+        }
+        return (u64)pid;
     }
 }
 
-/* Fill a 128-byte guest siginfo (LP64 _sigchld layout) from a host siginfo.
- * Its si_uid is the child's real uid as the guest knows it (wait_task_zombie
- * and the rest report task_uid): under --fake-id the host's is the uid the
- * emulator runs as, never the child's fake one; and a siginfo made up here
- * (a tracee's stop or death the host knows nothing of) has none at all. The
- * child is reaped by now, which the registry remembers (proctab_ident). */
+/* Fill a guest siginfo (LP64 _sigchld layout) from a host siginfo: the fields
+ * waitid has, and no byte of the rest, as the kernel does. Its si_uid is the
+ * child's real uid as the guest knows it (wait_task_zombie and the rest report
+ * task_uid): under --fake-id the host's is the uid the emulator runs as, never
+ * the child's fake one; and a siginfo made up here (a tracee's stop or death
+ * the host knows nothing of) has none at all. The child is reaped by now,
+ * which the registry remembers (proctab_ident). */
 static int waitid_out(CPU *c, u64 infop, const siginfo_t *si) {
     if (!infop) return 0;
-    u8 gsi[128];
-    memset(gsi, 0, sizeof gsi);
-    s32 *w = (s32 *)gsi;
+    s32 w[7];
     u32 uid = (u32)si->si_uid;
     if (si->si_pid && (c->m->fake_id || !uid)) uid = sig_ruid_of((s32)si->si_pid);
     w[0] = si->si_signo;                 /* si_signo @0 */
+    w[1] = 0;                            /* si_errno  @4 */
     w[2] = si->si_code;                  /* si_code   @8 */
     w[4] = (s32)si->si_pid;              /* si_pid    @16 */
     w[5] = (s32)uid;                     /* si_uid    @20 */
     w[6] = si->si_status;                /* si_status @24 */
-    return copy_to_guest(c, infop, gsi, sizeof gsi) < 0 ? -EFAULT : 0;
+    return copy_to_guest(c, infop, w, 12) < 0 ||
+           copy_to_guest(c, infop + 16, w + 4, 12) < 0 ? -EFAULT : 0;
 }
 
-SYSDEF(waitid) {
+static u64 waitid_found(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4) {
     idtype_t idtype = (idtype_t)a0;
     id_t id = (id_t)a1;
     u64 infop = a2;
     int options = (int)a3;
-    (void)a5;
 
     /* The kernel's argument checks (kernel_waitid), made here because the
      * tracer path below answers from the registry before any host waitid
@@ -5078,7 +5325,7 @@ SYSDEF(waitid) {
      * with the kernel's refusal of a descriptor that is not a pidfd (EBADF),
      * which the host would give too. A pidfd opened O_NONBLOCK makes the wait
      * WNOHANG, and one that finds nothing then says EAGAIN. */
-    PtWaitSel sel = { PT_SEL_ANY, 0, 0 };
+    PtWaitSel sel = { PT_SEL_ANY, 0, 0, (u32)options };
     int nonblock = 0;
     s32 who = 0;
     /* A host whose waitid has no P_PIDFD (host_waitid_pidfd): the wait is the
@@ -5120,116 +5367,60 @@ SYSDEF(waitid) {
         nonblock = (fcntl((int)id, F_GETFL) & O_NONBLOCK) != 0;
     }
     if ((u32)options & G_WNOTHREAD) sel.thread = (s32)g_tls.tid;   /* see wait4 */
-    /* A clone child is found only where the kernel's rule would find it, and
-     * the host is never asked with __WCLONE (clonekid_wait_ok). */
+    int dead_too = ((u32)options & (G_WEXITED | G_WCONTINUED)) != 0;
+    /* A clone child is found only where the kernel's rule would find it -- a
+     * tracee wherever it is asked for -- and the host is never asked with
+     * __WCLONE (clonekid_wait_ok). */
     u32 hopts = host_wait_opts((u32)options);
     if (pidfd_nb) hopts |= WNOHANG;
     int ck_any = 0;   /* a wait for any child the host cannot answer */
-    {
-        if (who > 0) {
-            if (!clonekid_wait_ok(c->m, who, (u32)options, &hopts))
-                return (u64)(s64)-ECHILD;
-        } else if (idtype == P_ALL || idtype == P_PGID) {
-            if (ck_wait_any_here(c->m, (u32)options)) ck_any = 1;
-            else clonekid_wait_note(c->m, (u32)options);
-        }
+    if (who > 0) {
+        if (!clonekid_wait_ok(c->m, who, (u32)options, &hopts) &&
+            !(ptrace_any_trace() && ptrace_have_tracee(sel, dead_too)))
+            return (u64)(s64)-ECHILD;
+    } else if (idtype == P_ALL || idtype == P_PGID) {
+        if (ck_wait_any_here(c->m, (u32)options)) ck_any = 1;
+        else clonekid_wait_note(c->m, (u32)options);
     }
-    int pflags = ((u32)options & G_WEXITED ? PT_WAIT_EXITS : 0) |
-                 ((u32)options & G_WNOWAIT ? PT_WAIT_KEEP : 0);
-    int dead_too = ((u32)options & (G_WEXITED | G_WCONTINUED)) != 0;
+    /* What the host is asked for: the caller's own group by its number, since
+     * a waitid before 5.4 takes no 0 for it. */
+    s32 hid = idtype == P_PGID ? sel.id : (s32)id;
     for (;;) {
-        /* A group stop or continue the emulator ran, which the host cannot
-         * report (jc_wait_model; WSTOPPED is WUNTRACED's bit). */
-        {
+        u32 gen = ptrace_wait_gen();   /* before the looks: lost-wakeup guard */
+        int tracer = ptrace_available() && ptrace_any_trace() &&
+                     ptrace_have_tracee(sel, dead_too);
+        WaitTurn turn = wait_turn(c->m, sel, (int)idtype, hid, (u32)options, hopts,
+                                  ck_any, tracer);
+        if (turn.who == WT_JC) {
+            /* A group stop or continue the emulator ran, which the host cannot
+             * report (jc_wait_model; WSTOPPED is WUNTRACED's bit). */
+            PtWaitSel one = { PT_SEL_PID, turn.pid, 0, 0 };
             s32 jp;
             int jk, jcode;
-            if (jc_wait_model(sel, (u32)options, ((u32)options & G_WNOWAIT) != 0,
-                              &jp, &jk, &jcode)) {
-                siginfo_t ji;
-                memset(&ji, 0, sizeof ji);
-                ji.si_signo = SIGCHLD;
-                ji.si_pid = (pid_t)jp;
-                ji.si_code = jk == JCW_STOPPED ? CLD_STOPPED : CLD_CONTINUED;
-                ji.si_status = jk == JCW_STOPPED ? jcode : SIGCONT;
-                if (a4) {
-                    GRusage g;
-                    jc_rusage(jp, &g);
-                    if (copy_to_guest(c, a4, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
-                }
-                int e = waitid_out(c, infop, &ji);
-                return e ? (u64)(s64)e : 0;
-            }
-        }
-        if (!ptrace_available() || !ptrace_any_trace() ||
-            !ptrace_have_tracee(sel, dead_too)) {
-            siginfo_t si;
-            KRusage ru;
-            memset(&si, 0, sizeof si);
-            memset(&ru, 0, sizeof ru);
-            /* Raw syscall, not the libc wrapper: waitid(2) takes a fifth
-             * rusage argument that no libc exposes (glibc/musl/Bionic all pass
-             * NULL), and a guest that supplies one expects it filled -- this is
-             * the wait4-less way to get a child's accounting. Kernel layout, so
-             * see KRusage. */
-            int held = ptrace_any_trace();   /* see wait4 */
-            u32 wopts = (u32)options | (pidfd_nb ? G_WNOHANG : 0);
-            int r = held ? held_waitid(c->m, (int)idtype,
-                                       idtype == P_PGID ? sel.id : (s32)id, &si,
-                                       wopts, hopts, &ru, ck_any)
-                  : ck_any ? ck_waitid_any(c->m, (int)idtype, sel.id, &si,
-                                           wopts, &ru, 0)
-                           : (int)syscall(SYS_waitid, (int)idtype, (int)id, &si,
-                                          (int)hopts, &ru);   /* always taken:
-                                                               * children_reaped */
-            if (r < 0) {
-                if (errno == EINTR) {
-                    if (g_ptrace_kick) ptrace_service_kick(c);
-                    if (g_sig_npend && sig_pending_deliverable(c->m))
-                        return (u64)(s64)-EINTR;   /* guest signal: deliver */
-                    if (guest_stop_pending(c->m))
-                        return (u64)(s64)-EINTR;   /* safepoint: see wait4 */
-                    fork_gate_pass(c->m);          /* ...and a fork: see wait4 */
-                    continue;   /* wake kick / undeliverable: re-evaluate mode */
-                }
-                return host_err();
-            }
-            if (jc_waitid_artefact(&si, (u32)options)) continue;
-            if (si.si_pid != 0 &&
-                (si.si_code == CLD_EXITED || si.si_code == CLD_KILLED ||
-                 si.si_code == CLD_DUMPED) &&
-                chld_autoreaped(c->m, (s32)si.si_pid, (options & WNOWAIT) != 0)) {
-                if (!(options & WNOWAIT)) proctab_helper_charge_k(&ru);
+            if (!jc_wait_model(one, (u32)options, ((u32)options & G_WNOWAIT) != 0,
+                               &jp, &jk, &jcode))
                 continue;
-            }
-            /* Defensive: see the matching wait4 comment. */
-            if (si.si_pid != 0 && !(options & WNOWAIT) &&
-                (si.si_code == CLD_EXITED || si.si_code == CLD_KILLED ||
-                 si.si_code == CLD_DUMPED)) {
-                if (ptrace_any_trace() && ptrace_note_reaped((s32)si.si_pid))
-                    sig_host_update(c->m, SIGCHLD);   /* see wait4 */
-                ck_waitid_reaped(c->m, &si, &ru);
-                proctab_reaped((s32)si.si_pid);
-                children_reaped((s64)ru.maxrss, (s64)ru.utime_sec * 1000000 + ru.utime_usec,
-                                (s64)ru.stime_sec * 1000000 + ru.stime_usec);
-            }
-            /* Only a wait that found a child writes rusage (the kernel copies it
-             * out under `err > 0`), so a WNOHANG that found nothing must not. */
-            if (a4 && si.si_pid != 0) {
+            siginfo_t ji;
+            memset(&ji, 0, sizeof ji);
+            ji.si_signo = SIGCHLD;
+            ji.si_pid = (pid_t)jp;
+            ji.si_code = jk == JCW_STOPPED ? CLD_STOPPED : CLD_CONTINUED;
+            ji.si_status = jk == JCW_STOPPED ? jcode : SIGCONT;
+            if (a4) {
                 GRusage g;
-                rusage_out_k(&g, &ru);
+                jc_rusage(jp, &g);
                 if (copy_to_guest(c, a4, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
             }
-            if (pidfd_nb && si.si_pid == 0)
-                return (u64)(s64)-EAGAIN;   /* O_NONBLOCK pidfd, nothing ready */
-            int e = waitid_out(c, infop, &si);
+            int e = waitid_out(c, infop, &ji);
             return e ? (u64)(s64)e : 0;
         }
-
-        u32 gen = ptrace_wait_gen();   /* before the checks: lost-wakeup guard */
-        int st;
-        s32 rp;
-        PtRusage pru;
-        if (ptrace_collect(sel, pflags, &st, &rp, a4 ? &pru : NULL)) {
+        if (turn.who == WT_PTRACE) {
+            int st;
+            s32 rp;
+            PtRusage pru;
+            int pflags = ((u32)options & G_WEXITED ? PT_WAIT_EXITS : 0) |
+                         ((u32)options & G_WNOWAIT ? PT_WAIT_KEEP : 0);
+            if (!ptrace_take(&turn.pt, pflags, &st, &rp, a4 ? &pru : NULL)) continue;
             siginfo_t si;
             memset(&si, 0, sizeof si);
             si.si_signo = SIGCHLD;
@@ -5249,72 +5440,100 @@ SYSDEF(waitid) {
             return e ? (u64)(s64)e : 0;
         }
         siginfo_t si;
-        KRusage ru;
         memset(&si, 0, sizeof si);
+        if (turn.who == WT_NONE && tracer) {
+            /* Host ECHILD is not terminal while we trace a live non-child, and
+             * one killed outright is found by a look at it (see wait4). */
+            if (turn.err && !(turn.err == ECHILD && ptrace_have_tracee(sel, dead_too)))
+                return (u64)(s64)(-turn.err);
+            if ((turn.err || !(options & WNOHANG)) && ptrace_watch_tracees()) continue;
+            if (nonblock && !(options & WNOHANG))
+                return (u64)(s64)-EAGAIN;      /* O_NONBLOCK pidfd, nothing ready */
+            if (options & WNOHANG) {           /* nothing ready: zeroed siginfo */
+                int e = waitid_out(c, infop, &si);
+                return e ? (u64)(s64)e : 0;
+            }
+            ptrace_tracer_wait(gen, 100);
+            if (g_ptrace_kick) ptrace_service_kick(c);
+            if (g_sig_npend && sig_pending_deliverable(c->m))
+                return (u64)(s64)-EINTR;
+            if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;   /* safepoint */
+            fork_gate_pass(c->m);                /* a sibling's fork: held here */
+            continue;
+        }
+
+        /* The host's: see wait4. */
+        KRusage ru;
         memset(&ru, 0, sizeof ru);
-        int r = held_waitid(c->m, (int)idtype, idtype == P_PGID ? sel.id : (s32)id, &si,
-                            (u32)options | G_WNOHANG, hopts | G_WNOHANG, &ru, ck_any);
-        int werr = errno;
-        if (r == 0 && jc_waitid_artefact(&si, (u32)options)) continue;
-        if (r == 0 && si.si_pid != 0 &&
-            (si.si_code == CLD_EXITED || si.si_code == CLD_KILLED ||
-             si.si_code == CLD_DUMPED) &&
+        int held = ptrace_any_trace() ||
+                   ((hopts & (G_WCLONE | G_WNOTHREAD)) && !ck_any && !waitid_takes_kinds());
+        u32 wopts = (u32)options | (pidfd_nb ? G_WNOHANG : 0);
+        /* Raw syscall, not the libc wrapper: waitid(2) takes a fifth
+         * rusage argument that no libc exposes (glibc/musl/Bionic all pass
+         * NULL), and a guest that supplies one expects it filled -- this is
+         * the wait4-less way to get a child's accounting. Kernel layout, so
+         * see KRusage. */
+        int r = turn.who == WT_HOST
+                  ? held_waitid(c->m, P_PID, turn.pid, &si, wopts | G_WNOHANG,
+                                (hopts & ~G_WCLONE) | G_WNOHANG, &ru, 0)
+              : held ? held_waitid(c->m, (int)idtype, hid, &si, wopts, hopts, &ru, ck_any)
+              : ck_any ? ck_waitid_any(c->m, (int)idtype, sel.id, &si, wopts, &ru, 0)
+                       : (int)syscall(SYS_waitid, (int)idtype, (int)hid, &si,
+                                      (int)hopts, &ru);   /* always taken:
+                                                           * children_reaped */
+        if (turn.who == WT_HOST && (r < 0 || !si.si_pid)) continue;   /* another wait had it */
+        if (r < 0) {
+            if (errno == EINTR) {
+                if (g_ptrace_kick) ptrace_service_kick(c);
+                if (g_sig_npend && sig_pending_deliverable(c->m))
+                    return (u64)(s64)-EINTR;   /* guest signal: deliver */
+                if (guest_stop_pending(c->m))
+                    return (u64)(s64)-EINTR;   /* safepoint: see wait4 */
+                fork_gate_pass(c->m);          /* ...and a fork: see wait4 */
+                continue;   /* wake kick / undeliverable: re-evaluate mode */
+            }
+            return host_err();
+        }
+        if (jc_waitid_artefact(&si, (u32)options)) continue;
+        if (si.si_pid != 0 && cld_dead(&si) &&
             chld_autoreaped(c->m, (s32)si.si_pid, (options & WNOWAIT) != 0)) {
             if (!(options & WNOWAIT)) proctab_helper_charge_k(&ru);
             continue;
         }
-        if (r == 0 && si.si_pid != 0) {
-            /* As in wait4: only a reap takes the child's link with it. */
-            if (!(options & WNOWAIT) &&
-                (si.si_code == CLD_EXITED || si.si_code == CLD_KILLED ||
-                 si.si_code == CLD_DUMPED)) {
-                if (ptrace_note_reaped((s32)si.si_pid)) sig_host_update(c->m, SIGCHLD);
-                ck_waitid_reaped(c->m, &si, &ru);
-                proctab_reaped((s32)si.si_pid);
-                children_reaped((s64)ru.maxrss, (s64)ru.utime_sec * 1000000 + ru.utime_usec,
-                                (s64)ru.stime_sec * 1000000 + ru.stime_usec);
-            }
-            if (a4) {
-                GRusage g;
-                rusage_out_k(&g, &ru);
-                if (copy_to_guest(c, a4, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
-            }
-            int e = waitid_out(c, infop, &si);
-            return e ? (u64)(s64)e : 0;
+        /* As in wait4: only a reap takes the child's link with it. */
+        if (si.si_pid != 0 && !(options & WNOWAIT) && cld_dead(&si)) {
+            if (ptrace_any_trace() && ptrace_note_reaped((s32)si.si_pid))
+                sig_host_update(c->m, SIGCHLD);   /* see wait4 */
+            ck_waitid_reaped(c->m, &si, &ru);
+            proctab_reaped((s32)si.si_pid);
+            children_reaped((s64)ru.maxrss, (s64)ru.utime_sec * 1000000 + ru.utime_usec,
+                            (s64)ru.stime_sec * 1000000 + ru.stime_usec);
         }
-        /* Host ECHILD is not terminal while we trace a live non-child (see wait4). */
-        if (r < 0 && !(werr == ECHILD && ptrace_have_tracee(sel, dead_too)))
-            return (u64)(s64)(-werr);
-        /* Uncatchable SIGKILL of a non-child tracee: report the synthetic death as
-         * a CLD_KILLED SIGCHLD siginfo so waitid does not poll forever (see wait4). */
-        int dst, drp;
-        if (r < 0 && werr == ECHILD && ((u32)options & G_WEXITED) &&
-            ptrace_reap_dead(sel, (u32)options & G_WNOWAIT, &dst, &drp,
-                             a4 ? &pru : NULL)) {
-            siginfo_t ki;
-            memset(&ki, 0, sizeof ki);
-            ki.si_signo = SIGCHLD;
-            ki.si_code = CLD_KILLED;
-            ki.si_pid = drp;
-            ki.si_status = dst;        /* SIGKILL */
-            if (a4 && rusage_pt_to_guest(c, a4, &pru) < 0) return (u64)(s64)-EFAULT;
-            int e = waitid_out(c, infop, &ki);
-            return e ? (u64)(s64)e : 0;
+        /* Only a wait that found a child writes rusage (the kernel copies it
+         * out under `err > 0`), so a WNOHANG that found nothing must not. */
+        if (a4 && si.si_pid != 0) {
+            GRusage g;
+            rusage_out_k(&g, &ru);
+            if (copy_to_guest(c, a4, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
         }
-        if (nonblock && !(options & WNOHANG))
-            return (u64)(s64)-EAGAIN;      /* O_NONBLOCK pidfd, nothing ready */
-        if (options & WNOHANG) {           /* nothing ready: zeroed siginfo */
-            int e = waitid_out(c, infop, &si);
-            return e ? (u64)(s64)e : 0;
-        }
-        ptrace_watch_tracees();   /* what the host did to them */
-        ptrace_tracer_wait(gen, 100);
-        if (g_ptrace_kick) ptrace_service_kick(c);
-        if (g_sig_npend && sig_pending_deliverable(c->m))
-            return (u64)(s64)-EINTR;
-        if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;   /* safepoint */
-        fork_gate_pass(c->m);                /* a sibling's fork: held here */
+        if (pidfd_nb && si.si_pid == 0)
+            return (u64)(s64)-EAGAIN;   /* O_NONBLOCK pidfd, nothing ready */
+        int e = waitid_out(c, infop, &si);
+        return e ? (u64)(s64)e : 0;
     }
+}
+
+SYSDEF(waitid) {
+    (void)a5;
+    u64 r = waitid_found(c, a0, a1, a2, a3, a4);
+    /* One that fails, for whatever reason, tells of nobody: zeros, as where
+     * nothing was ready -- but where it is the memory it could not write. */
+    if ((s64)r < 0 && (s64)r != -EFAULT) {
+        siginfo_t none;
+        memset(&none, 0, sizeof none);
+        if (waitid_out(c, a2, &none) < 0) return (u64)(s64)-EFAULT;
+    }
+    return r;
 }
 
 /* The process-group / session calls name a pid the guest supplies, and every

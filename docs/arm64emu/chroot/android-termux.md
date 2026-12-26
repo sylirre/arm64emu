@@ -692,6 +692,12 @@ the path and thread tests, for reasons of its kernel's and its libc's:
   phone here, not this one alone. The emulator makes the call as `futimens`,
   and by the descriptor's link for an `O_PATH` one (`sys_file.c`,
   `host_utime_fd`; `c/atflags`).
+* **`waitid` with `__WALL`, `__WCLONE` or `__WNOTHREAD`** is `EINVAL` before
+  4.7 -- on the S7 too; `wait4` always took them. The emulator finds the
+  children such a wait is for itself (`sys_proc.c`, `held_waitid`;
+  `ptrace/waitorder`, `ptrace/waitid_tracer`). And **`waitid(P_PGID, 0)`**, the
+  caller's own process group, is `EINVAL` before 5.4 -- on the Pixel 5 as well:
+  the host is asked for the group by its number.
 * **`/proc/thread-self`** is 3.17's. The path walk follows it itself where the
   host has none (`procfs_no_thread_self`; `ARM64EMU_PROCFS_FORCE_OLD` hides
   the host's, and `fixtures/persthread` runs over it).
@@ -724,8 +730,10 @@ the path and thread tests, for reasons of its kernel's and its libc's:
   cut, 2^32 seconds were none, and such a wait was over at once (`host_sec`;
   `fixtures/longwait`).
 
-`seccomp_wrap` answers `fchdir` and the empty-path `utimensat` as such a
-kernel does, so `test-arm64emu-chroot-seccomp` covers those two off the device.
+`seccomp_wrap` answers `fchdir`, the empty-path `utimensat` and such a `waitid`
+as such a kernel does, so `test-arm64emu-chroot-seccomp` covers those three off
+the device. (`seccomp_wrap -w` refuses the `waitid` alone; the native tier's
+suite runs its wait programs under it.)
 
 What such a kernel does not have, the guest does not get either, and the tests
 of it are skipped there by name (`hostenv.sh`'s probes, in parentheses):
