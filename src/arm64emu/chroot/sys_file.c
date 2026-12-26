@@ -2358,9 +2358,10 @@ SYSDEF(getdents64) {
     s32 foreign[PROCTAB_FOREIGN];
     int nforeign = 0;
     /* A process's fd or fdinfo directory: the emulator's held descriptors are
-     * in it and are not the guest's (path.c, "the rootfs, held"). */
+     * in it and are not the guest's (path.c, "the rootfs, held"), and one of
+     * a main thread that has ended is empty (proc_held_dirent). */
     HeldSnap hide;
-    int hidefd = 0;
+    int hidefd = 0, hideall = 0;
     {
         char link[64], hpath[PATH_MAX];
         snprintf(link, sizeof link, "%s/%d", self_fd_dir(), (int)a0);
@@ -2379,7 +2380,9 @@ SYSDEF(getdents64) {
                 nforeign = proc_foreign_tasks(g > 0 ? g : (s32)tp, foreign,
                                               PROCTAB_FOREIGN);
             }
-            hidefd = !c->m->no_proc && proc_held_dirent(hpath, &hide) == 0;
+            int hd = c->m->no_proc ? -1 : proc_held_dirent(hpath, &hide);
+            hidefd = hd >= 0;
+            hideall = hd > 0;
         }
     }
 
@@ -2439,7 +2442,7 @@ SYSDEF(getdents64) {
 #endif
                 if (keep && is_proc && !proc_keep_name(nm)) keep = 0;
                 if (keep && hidefd && nm[0] >= '0' && nm[0] <= '9' &&
-                    held_snap_has(&hide, atoi(nm)))
+                    (hideall || held_snap_has(&hide, atoi(nm))))
                     keep = 0;
                 if (keep && nforeign) {
                     s32 t = (s32)atoi(nm);

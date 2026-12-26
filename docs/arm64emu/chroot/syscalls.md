@@ -2288,7 +2288,9 @@ then make the consequences the caller depends on true:
   answered as a kernel answers one: no `cmdline`, no address space (empty
   `maps`/`smaps`/`numa_maps`, zero sizes, `smaps_rollup` `ESRCH`), `environ`
   and `auxv` root's alone, `mounts` `EINVAL`, its `exe`/`cwd`/`root` `ENOENT`
-  (`proctab_zombie`). **This process's own are
+  (`proctab_zombie`). So is a main thread that has ended while others of its
+  process run on, under `/proc/<pid>` and, for its own process, under
+  `/proc/self` (`proctab_leader_ended`). **This process's own are
   refused the same way**, `maps` and `mem` excepted: those two are served from
   the guest address space, and the rest have no guest answer either, so passing
   them through handed the guest `/proc/self/map_files/`, whose symlinks reopen

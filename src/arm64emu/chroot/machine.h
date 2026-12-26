@@ -1540,10 +1540,12 @@ void held_unguard(int token);
  * allocated together, closing the ones it replaces. */
 int  held_owed(int fd, int min, int cap, int ours);
 void held_owed_list(int *fds, size_t n, int cap);
-/* A held number's entry in /proc/<pid>/fd or fdinfo, or below it (path_walk
- * answers ENOENT); and for a listing of a host directory that is one of
- * those, the held set to leave out (0), or -1. */
-int  proc_held_hidden(const char *host);
+/* The errno a lookup of a host /proc path is refused with, 0 for none: a held
+ * number's entry in /proc/<pid>/fd or fdinfo, or below it, and anything
+ * there (or in net) of a main thread that has ended; and for a listing of a
+ * host directory that is one of those two, the held set to leave out (0), 1
+ * to leave every number out, or -1. */
+int  proc_name_refused(const char *host);
 int  proc_held_dirent(const char *hdir, HeldSnap *s);
 /* Each process's held set, in its registry entry, for the others' views of
  * its /proc fd directories and its bindings' spellings (proctab.c). */
@@ -1623,6 +1625,10 @@ const char *proc_self_tail(const char *canon);
  * own task/<tid>/ sub-path (same per-process files); *pid gets the pid. NULL
  * if canon does not name "/proc/<digits>/...". */
 const char *proc_other_tail(const char *canon, s32 *pid);
+/* The task whose directory that `tail` of `canon` is in, for process `pid`;
+ * and is it a main thread that has ended while its process goes on (path.c)? */
+s32 proc_tail_task(const char *canon, const char *tail, s32 pid);
+int proc_tail_ended(const char *canon, const char *tail, s32 pid);
 /* The guest path of a directory the emulator serves in the host's place
  * (sys_procfs.c, "a zombie the host hides"): its backing has no name, so an
  * *at call relative to it goes by this one. 1 when fd is one. */
@@ -1918,6 +1924,17 @@ u64  proctab_ctxsw(s32 pid);                     /* moves only while it runs */
  * /proc/<pid> find it, as a kernel's do -- but no longer the cmdline,
  * environ, exe and the rest it published (proctab_get answers nothing). */
 int  proctab_zombie(s32 pid);
+/* ...or one whose main thread alone has, by exit(2) (sys_proc.c, leader_park):
+ * a zombie leader, to whoever asks about that task -- /proc/<pid> and
+ * /proc/<pid>/task/<pid> (path.c, "a main thread that has ended"), an attach
+ * to it -- while the process lives on in its other threads? 0, or LEADER_END
+ * and the exit code it ended with. _set is the owner's, about itself; _any
+ * says whether there was ever one in the session, for a reader to skip the
+ * rest by. */
+#define LEADER_END 0x100
+int  proctab_leader_ended(s32 pid);
+void proctab_leader_ended_set(int code);
+int  proctab_leader_any(void);
 /* ...and one the host's /proc does not show: a hidepid /proc before 4.10
  * shows a task only to whoever may ptrace it, which nobody but
  * CAP_SYS_PTRACE may of a task with no mm. What it is told by in its place

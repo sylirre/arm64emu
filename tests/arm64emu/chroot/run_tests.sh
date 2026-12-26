@@ -4605,6 +4605,103 @@ fi
 # Self-checking: the block is the kernel's.
 check_fixture zombieproc "$(printf '%s\n' exited: '  /proc/<pid>: listed' $'  its listing has status: yes, openat(dir, "status"): State:\tZ (zombie)' '  stat /proc/<pid>: a directory, 555' '  in the /proc listing: 1 time' '  task: itself alone' '  cmdline: 0 bytes' '  environ: open Permission denied' '  auxv: open Permission denied' $'  status: State:\tZ (zombie), Vm lines 0' '  stat: state Z, vsize 0, rss 0' '  statm: 0 0 0 0 0 0 0' '  maps: 0 bytes' '  smaps: 0 bytes' '  smaps_rollup: open No such process' '  numa_maps: 0 bytes' '  mem: open Permission denied' '  pagemap: open Permission denied' '  mounts: open Invalid argument' '  mountinfo: open Invalid argument' '  exe: readlink No such file or directory' '  cwd: readlink No such file or directory' '  root: readlink No such file or directory' '  kill(pid, 0): 0' '  getpgid: ours' '  getsid: ours' '  ptrace attach: Operation not permitted' '  reaped: 1, then kill: No such process' 'killed by SIGKILL:' '  /proc/<pid>: listed' $'  its listing has status: yes, openat(dir, "status"): State:\tZ (zombie)' '  stat /proc/<pid>: a directory, 555' '  in the /proc listing: 1 time' '  task: itself alone' '  cmdline: 0 bytes' '  environ: open Permission denied' '  auxv: open Permission denied' $'  status: State:\tZ (zombie), Vm lines 0' '  stat: state Z, vsize 0, rss 0' '  statm: 0 0 0 0 0 0 0' '  maps: 0 bytes' '  smaps: 0 bytes' '  smaps_rollup: open No such process' '  numa_maps: 0 bytes' '  mem: open Permission denied' '  pagemap: open Permission denied' '  mounts: open Invalid argument' '  mountinfo: open Invalid argument' '  exe: readlink No such file or directory' '  cwd: readlink No such file or directory' '  root: readlink No such file or directory' '  kill(pid, 0): 0' '  getpgid: ours' '  getsid: ours' '  ptrace attach: Operation not permitted' '  reaped: 1, then kill: No such process' done)" \
     "ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE=1" "hidden-zombie tier"
+# A main thread that has called exit(2) while others of its process run on is a
+# zombie as well, to everybody and to its own process, whose /proc/self it is;
+# the threads that run on are not. The emulator keeps the host's thread, parked
+# (sys_proc.c, leader_park), and /proc showed that one: asleep, with its memory
+# and its files. A program that waited for such a thread to be gone waited for
+# good, the native tier's execve inside the emulator among them. Once more where
+# the host's /proc is an old one, and where it refuses a stat of what the
+# emulator writes itself. Self-checking: the block is the kernel's.
+check_fixture mainzombie "$(cat <<'MZEOF'
+/proc/self, to another thread:
+  status: Z (zombie), Threads 2, FDSize 0, Umask -, VmSize -, VmRSS -
+  stat: Z, threads 2, vsize 0, rss 0, code 0, stack 0, brk 0, exit code 768
+  statm: 0 0 0 0 0 0 0
+  cmdline: 0 bytes
+  environ: open Permission denied
+  auxv: open Permission denied
+  maps: 0 bytes
+  smaps: 0 bytes
+  smaps_rollup: open No such process
+  mem: open Permission denied
+  pagemap: open Permission denied
+  personality: open Permission denied
+  mounts: open Invalid argument
+  mountinfo: open Invalid argument
+  exe: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  cwd: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  root: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  fd/0: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  ns/mnt: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  task/: 2 entries
+  fd/: 0 entries
+  fdinfo/: 0 entries
+  environ: root's, access Permission denied
+  the directory: ours, access ok
+its task directory, to another thread:
+  status: Z (zombie), Threads 2, FDSize 0, Umask -, VmSize -, VmRSS -
+  stat: Z, threads 2, vsize 0, rss 0, code 0, stack 0, brk 0, exit code 768
+  statm: 0 0 0 0 0 0 0
+  cmdline: 0 bytes
+  environ: open Permission denied
+  auxv: open Permission denied
+  maps: 0 bytes
+  smaps: 0 bytes
+  smaps_rollup: open No such process
+  mem: open Permission denied
+  pagemap: open Permission denied
+  personality: open Permission denied
+  mounts: open Invalid argument
+  mountinfo: open Invalid argument
+  exe: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  cwd: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  root: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  fd/0: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  ns/mnt: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  task/: No such file or directory
+  fd/: 0 entries
+  fdinfo/: 0 entries
+  environ: root's, access Permission denied
+  the directory: ours, access ok
+  memory by the pid: No such process
+  /proc/mounts: Invalid argument
+/proc/thread-self: alive, VmSize there, cmdline there, exe ok, cwd ok, fd/0 ok, maps there
+/proc/<tid>: alive, VmSize there, cmdline there, exe ok, cwd ok, fd/0 ok, maps there
+/proc/<pid>, to its parent:
+  status: Z (zombie), Threads 2, FDSize 0, Umask -, VmSize -, VmRSS -
+  stat: Z, threads 2, vsize 0, rss 0, code 0, stack 0, brk 0, exit code 768
+  statm: 0 0 0 0 0 0 0
+  cmdline: 0 bytes
+  environ: open Permission denied
+  auxv: open Permission denied
+  maps: 0 bytes
+  smaps: 0 bytes
+  smaps_rollup: open No such process
+  mem: open Permission denied
+  pagemap: open Permission denied
+  personality: open Permission denied
+  mounts: open Invalid argument
+  mountinfo: open Invalid argument
+  exe: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  cwd: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  root: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  fd/0: readlink Permission denied, stat Permission denied, open Permission denied
+  ns/mnt: readlink No such file or directory, stat No such file or directory, open No such file or directory
+  task/: 2 entries
+  fd/: Permission denied
+  fdinfo/: 0 entries
+  environ: root's, access Permission denied
+  the directory: ours, access ok
+  kill ok, tgkill ok, getpgid ours, waitpid 0
+  attach Operation not permitted, seize Operation not permitted
+its other thread's task directory, to its parent: alive, VmSize there, cmdline there, exe ok, cwd ok, fd/0 ok
+waited: 1, status 0
+done
+MZEOF
+)" \
+    "ARM64EMU_PROCFS_FORCE_OLD=1" "old-procfs tier" \
+    "ARM64EMU_PROCSYNTH_FORCE_STAT_DENY=1" "stat-denied tier"
 # ...and once it is reaped where the emulator does not see it -- by the
 # host, for a parent that ignores SIGCHLD -- or dies without a word (SIGKILL),
 # its registry entry outlives it, and a new guest process the host gives the

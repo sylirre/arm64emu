@@ -89,6 +89,14 @@ struct ProcEnt {
                                   * siginfo it sent and the notice of its death
                                   * (proctab_zombie). Its cmdline, environ, exe
                                   * and the rest are no longer answers. */
+    u16 leader_end;              /* the owner's main thread has ended, with
+                                  * exit(2), and other threads run on: a
+                                  * kernel's zombie leader, which the host's
+                                  * thread -- parked, for an execve to come
+                                  * back to (sys_proc.c, leader_park) -- does
+                                  * not show itself to be. LEADER_END and
+                                  * exit(2)'s code; the owner's to write
+                                  * (proctab_leader_ended) */
     u32 len;                     /* cmdline byte length (<= PROCTAB_CMDLINE) */
     u32 env_len;                 /* environ byte length (<= PROCTAB_ENVIRON) */
     u32 auxv_len;                /* auxv byte length (<= PROCTAB_AUXV) */
@@ -371,6 +379,11 @@ struct ProcGrave {
                                         * every search for a pid stops here
                                         * (slots_used); only the searches for
                                         * a free slot go past it */
+    u32 leaders;                       /* a main thread has ended with its
+                                        * process going on, once at least:
+                                        * until then none is looked for
+                                        * (proctab_leader_any) */
+    u32 pad;                           /* what follows is 8-aligned */
 };
 static struct ProcGrave *g_grave;
 
@@ -493,7 +506,7 @@ _Static_assert((sizeof(struct SunName) * SUN_NAMES) % 8 == 0 && sizeof(struct Mf
 
 /* The table's layout, as a version both of its shared backings are named by
  * (proctab_open_shared, broker_addr): the history is at the first. */
-#define PROCTAB_LAYOUT "24"
+#define PROCTAB_LAYOUT "25"
 
 static void tab_adopt(void *p) {
     g_tab = p;
@@ -647,7 +660,8 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * blocked sets; v21 its image generation; v22 its comm, parent and CPU
      * time, for a zombie the host hides; v23 the future-write seals of
      * memfds on a host that has none, past the names; v24 a reservation's
-     * number, in the place of its child's.) */
+     * number, in the place of its child's; v25 the end of a main thread whose
+     * process lives on.) */
     snprintf(path, sizeof path, "%s/arm64emu-proctab.v" PROCTAB_LAYOUT ".%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
@@ -3114,6 +3128,7 @@ static void slot_clear(struct ProcEnt *e) {
     memset(&e->mem, 0, sizeof e->mem);
     ent_write_end(e);
     __atomic_store_n(&e->exited, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->leader_end, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&e->userns, 0, __ATOMIC_RELAXED);
     e->sg_deny = e->uid_claim = e->gid_claim = 0;
     __atomic_store_n(&e->uid_n, 0, __ATOMIC_RELAXED);
@@ -3337,6 +3352,9 @@ void proctab_register(const char *cmd, u32 len,
     __atomic_store_n(&e->pers_npub, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->pers_main, g_tls.personality, __ATOMIC_RELEASE);
     __atomic_store_n(&e->pers_base, g_tls.personality, __ATOMIC_RELEASE);
+    /* ...and that main thread is there, whatever became of the one before
+     * the exec (proctab_leader_ended). */
+    __atomic_store_n(&e->leader_end, 0, __ATOMIC_RELEASE);
     /* The image runs on the main thread, which is this one. */
     g_tls.sigmask_pub = &e->sigblk;
     guest_sigmask_set(g_tls.sigmask);
@@ -4055,6 +4073,30 @@ void proctab_jc_live_set(int live) {
 int proctab_jc_live(s32 pid) {
     struct ProcEnt *e = pid == (s32)getpid() && g_tab ? own_entry() : pid_entry(pid);
     return e && __atomic_load_n(&e->jc_live, __ATOMIC_ACQUIRE);
+}
+
+/* Our main thread ends with exit code `code`, others living on. It has ended
+ * until an execve of theirs gives the process a main thread again, which the
+ * image's registration says (proctab_register). */
+void proctab_leader_ended_set(int code) {
+    struct ProcEnt *e = g_tab ? own_entry() : NULL;
+    if (!e) return;
+    __atomic_store_n(&g_grave->leaders, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->leader_end, (u16)(LEADER_END | (code & 0xff)),
+                     __ATOMIC_RELEASE);
+}
+
+int proctab_leader_any(void) {
+    return g_grave && __atomic_load_n(&g_grave->leaders, __ATOMIC_ACQUIRE);
+}
+
+/* Has the main thread of guest process `pid` ended, the process living on in
+ * its other threads? 0, or LEADER_END and its exit code. A zombie to whoever
+ * asks about that one task: its process is not one (proctab_zombie). */
+int proctab_leader_ended(s32 pid) {
+    if (!proctab_leader_any()) return 0;
+    struct ProcEnt *e = pid == (s32)getpid() ? own_entry() : pid_entry(pid);
+    return e ? __atomic_load_n(&e->leader_end, __ATOMIC_ACQUIRE) : 0;
 }
 
 int proctab_jc_any(void) {

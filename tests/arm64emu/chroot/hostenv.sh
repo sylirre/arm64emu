@@ -677,6 +677,12 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   holds pending signals in queues of its own, or a host
 #                   without that file, cannot say.
 #
+#   self-stat       /proc/self/stat says how many threads the process has.
+#                   qemu-arm answers that file itself, for the program it runs,
+#                   with a few fields of its own and 0 for the rest, the
+#                   threads among them; and what the emulator says of its own
+#                   process there is the host's line with the guest's sizes.
+#
 # And three name what the host lets the emulator do at all:
 #
 #   pidfd           pidfd_open works: a kernel since 5.3, and no sandbox that
@@ -1161,6 +1167,19 @@ int main(void) {
     while (f && fgets(l, sizeof l, f))
         if (!strncmp(l, "SigPnd:", 7)) v = strtoull(l + 7, NULL, 16);
     return (v >> (SIGUSR1 - 1)) & 1 ? 0 : 1;
+}
+EOF
+        ;;
+    self-stat) cat <<'EOF'
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    FILE *f = fopen("/proc/self/stat", "r");
+    char l[1024], *p;
+    int n = 0;
+    if (!f || !fgets(l, sizeof l, f) || !(p = strrchr(l, ')'))) return 1;
+    for (int i = 2; p && i < 20; i++) p = strchr(p + 1, ' ');
+    return p && sscanf(p, "%d", &n) == 1 && n == 1 ? 0 : 1;
 }
 EOF
         ;;

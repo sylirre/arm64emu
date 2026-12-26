@@ -2092,8 +2092,10 @@ long ptrace_syscall(CPU *c, long req, s32 pid, u64 addr, u64 data) {
             if (r) return r;
         }
         if (tgid == (s32)getpid()) return -EPERM;   /* own thread group (kernel rule) */
-        /* An exited task, not yet reaped: ptrace_attach's exit_state test. */
-        if (proctab_zombie(tgid)) return -EPERM;
+        /* An exited task, not yet reaped: ptrace_attach's exit_state test. A
+         * main thread that has ended is one, its process living on. */
+        if (proctab_zombie(tgid) || (pid == tgid && proctab_leader_ended(pid)))
+            return -EPERM;
         PtLink *e = pt_claim(pid, tgid);
         if (!e) return -ENOMEM;
         s32 zero = 0;

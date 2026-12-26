@@ -761,8 +761,9 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret);
  * synthesized file and the host refused it -- EACCES/EPERM, as Android's
  * policy does for the very files the open is served -- fills *st with the
  * attributes of the kernel's own file and returns 1, and the caller treats the
- * call as having succeeded; otherwise returns 0 with errno unchanged and the
- * host's answer stands. */
+ * call as having succeeded; and so for a file of a main thread that has ended,
+ * which is root's where the host's is its parked thread's. Otherwise returns 0
+ * with errno unchanged and the host's answer stands. */
 int procfs_stat_fallback(CPU *c, const char *canon, int nofollow, int host_rc,
                          struct stat *st);
 

@@ -103,11 +103,14 @@ static __attribute__((noreturn)) void process_exit(CPU *c) {
  * as a zombie -- running nothing, but still listed in /proc/<pid>/task, still
  * counted in Threads:, still signalable -- and the process lives until its
  * last thread goes. So the host thread parks rather than exits: exiting it
- * would not reproduce any of that, and parking keeps it available as the
- * carrier for a later multithreaded execve. (The kernel gets that by
- * renumbering -- de_thread releases the zombie leader and the exec'ing thread
- * takes its pid. We cannot renumber, so we keep alive the one thread whose tid
- * already *is* the pid.)
+ * would leave nobody to carry a later multithreaded execve. (The kernel gets
+ * that by renumbering -- de_thread releases the zombie leader and the
+ * exec'ing thread takes its pid. We cannot renumber, so we keep alive the one
+ * thread whose tid already *is* the pid.) What the host then shows as a
+ * thread asleep, with all its process has, the registry says is a zombie
+ * (proctab_leader_ended): to whoever reads its /proc files (path.c, "a main
+ * thread that has ended"), would attach to it, or asks for its descriptors or
+ * its memory.
  *
  * Every host signal is blocked first. The kernel never picks a zombie to
  * receive a process-directed signal, and the capture ring is per-thread, so a
@@ -175,7 +178,10 @@ SYSDEF(exit) {
          * (leader_park). Its tracer is not told yet: a kernel does not let a
          * zombie leader be waited for while its group has other threads
          * (delay_group_leader), and reports the death when the group's last
-         * thread is gone -- or never, if an execve revives the pid. */
+         * thread is gone -- or never, if an execve revives the pid. Everyone
+         * else may know, and before a thread waiting for this one's tid to
+         * clear is woken: it may look at once. */
+        proctab_leader_ended_set(code);
         ptrace_leader_zombie();
         ptrace_tracer_thread_exit();   /* ...and what it traced is released */
         robust_list_exit_self(c);   /* before the tid clear, as mm_release */
@@ -2462,8 +2468,10 @@ SYSDEF(pidfd_getfd) {
     if (e < 0) return (u64)(s64)e;
     if (pid <= 0 || !proctab_has(pid)) return (u64)(s64)-ESRCH;
     if (targetfd < 0 || targetfd >= guest_fd_ceiling()) return (u64)(s64)-EBADF;
-    /* That process's held descriptors are not open, to it (path.c). */
-    if (path_held_of(pid, targetfd) > 0) return (u64)(s64)-EBADF;
+    /* That process's held descriptors are not open, to it (path.c), and its
+     * main thread, which the pidfd is for, has none once it has ended. */
+    if (path_held_of(pid, targetfd) > 0 || proctab_leader_ended(pid))
+        return (u64)(s64)-EBADF;
     /* The host's own call where it has one; where it has not (ENOSYS, a
      * kernel before 5.6), the target's emulator, asked (pidfd_getfd_relay). */
     static int host_none;
@@ -6150,12 +6158,13 @@ SYSDEF(times) {
  * ptrace mailbox, see ptrace_vm_block). Any other live guest process's memory is
  * out of reach and yields EPERM, as it does on a kernel whose policy keeps it
  * from us (Yama); ESRCH is for no such process, or one with no memory left (a
- * zombie), and a caller takes it for exactly that. proot/strace use these to
- * read a tracee's argv/paths in bulk instead of word-by-word PTRACE_PEEKDATA.
- * flags must be 0. */
+ * zombie, or one whose main thread, which the pid names, has ended: the
+ * calling process too), and a caller takes it for exactly that. proot/strace
+ * use these to read a tracee's argv/paths in bulk instead of word-by-word
+ * PTRACE_PEEKDATA. flags must be 0. */
 static int vm_refusal(s32 pid, int e) {
-    return e == ESRCH && pid > 0 && proctab_has_task(pid) && !proctab_zombie(pid)
-               ? EPERM : e;
+    return e == ESRCH && pid > 0 && proctab_has_task(pid) &&
+           !proctab_zombie(pid) && !proctab_leader_ended(pid) ? EPERM : e;
 }
 
 /* The remote side in the calling process's own memory: the kernel's GUP, as a
@@ -6172,6 +6181,13 @@ static long vm_self(CPU *c, u64 va, u8 *buf, size_t n, int is_write) {
     g_tls.nogrow = nogrow;
     g_tls.uaccess = ua;
     return (long)r;
+}
+
+/* Is `pid` this process, by its own number or a guest thread's of it? */
+static int own_task(s32 pid) {
+    return pid == (s32)getpid() ||
+           (pid > 0 && syscall(SYS_tgkill, getpid(), (pid_t)pid, 0) == 0 &&
+            !proc_task_is_foreign(pid));
 }
 
 static u64 do_process_vm(CPU *c, int is_write, u64 pid, u64 liov, u64 liovcnt,
@@ -6235,7 +6251,13 @@ static u64 do_process_vm(CPU *c, int is_write, u64 pid, u64 liov, u64 liovcnt,
             free(lv); free(rv); return (u64)(s64)-EINVAL;
         }
 
-    int is_self = ((s32)pid == (s32)getpid());
+    /* A task is found by any number it has, so the caller's own memory is what
+     * a thread of its own names as well as its pid -- which names the main
+     * thread, and that one has no memory any more once it has ended. */
+    int is_self = own_task((s32)pid);
+    if (is_self && proctab_leader_ended((s32)pid)) {
+        free(lv); free(rv); return (u64)(s64)-ESRCH;
+    }
     u8 bounce[1024];
     size_t li = 0, ri = 0, total = 0;
     u64 loff = 0, roff = 0;

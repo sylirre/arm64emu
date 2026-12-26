@@ -93,14 +93,30 @@ static void *exec_worker(void *a) {
     _exit(9);
 }
 
+/* The state letter and the VmSize line of /proc/self/status: is the main thread
+ * a zombie there (fixtures/mainzombie.c has the whole of that), or alive? */
+static int self_alive(void) {
+    char b[4096];
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    size_t n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    b[n] = 0;
+    char *s = strstr(b, "\nState:\t");
+    return s && s[8] != 'Z' && strstr(b, "\nVmSize:") != NULL &&
+           readlink("/proc/self/exe", b, sizeof b) > 0;
+}
+
 /* The new image: it must be running on the main thread (tid == pid, which is
  * how the hand-over substitutes for the kernel's renumbering) and the thread
  * that asked for the exec must already be gone -- de_thread does not let the
- * new program start while any of them is still around. Distinct statuses, so a
- * failure says which of the two broke rather than just "not 4". */
+ * new program start while any of them is still around. The zombie the main
+ * thread was is one no more. Distinct statuses, so a failure says which of the
+ * three broke rather than just "not 4". */
 static int child_role(int argc, char **argv) {
     if (self_tid() != (int)getpid()) return 5;              /* wrong thread */
     if (argc >= 3 && tid_live(atoi(argv[2]))) return 8;     /* execer lingers */
+    if (!self_alive()) return 10;                           /* still a zombie */
     return 4;
 }
 

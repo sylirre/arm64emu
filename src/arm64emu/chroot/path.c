@@ -490,6 +490,45 @@ const char *proc_other_tail(const char *canon, s32 *pid) {
     return tail;
 }
 
+/* ---- a main thread that has ended ----
+ *
+ * exit(2) ends the thread that calls it. A main thread that does so while
+ * others of its process run on is kept by the kernel as a zombie, the group's
+ * leader, until the last of them goes or an execve gives the process a main
+ * thread again -- and that one task has no memory any more, no descriptors,
+ * no working or root directory, no namespaces but its user and pid one. What
+ * /proc has under its name says so, to everyone who asks, its own process
+ * included: /proc/self, which is a link to it whichever thread follows it,
+ * /proc/<pid>, and task/<pid>. What is under /proc/thread-self, another
+ * thread's task/<tid> or its /proc/<tid> goes on as it was.
+ *
+ * Here the host's thread is parked, with all it had (sys_proc.c,
+ * leader_park), and it is the registry that knows (proctab_leader_ended).
+ * The names that lead nowhere then are refused by the walk (path_proc_magic,
+ * proc_name_refused); what the files say is in sys_procfs.c ("a task that has
+ * ended"). */
+
+/* The task whose directory a name is in: `tail` is what proc_self_tail or
+ * proc_other_tail made of `canon`, for process `pid`, and the component
+ * before it is self, thread-self or the task's own number. */
+s32 proc_tail_task(const char *canon, const char *tail, s32 pid) {
+    const char *b = tail - 1;                       /* the slash before it */
+    while (b > canon && b[-1] != '/') b--;
+    if (*b >= '0' && *b <= '9') return (s32)strtol(b, NULL, 10);
+    return *b == 't' ? (s32)g_tls.tid : pid;
+}
+
+/* Is that the main thread of `pid`, ended while the process goes on? */
+int proc_tail_ended(const char *canon, const char *tail, s32 pid) {
+    return proctab_leader_ended(pid) && proc_tail_task(canon, tail, pid) == pid;
+}
+
+/* The links of a task's directory that lead nowhere once it has ended. */
+static int ended_link(const char *t) {
+    if (!strncmp(t, "ns/", 3)) return strcmp(t + 3, "user") && strcmp(t + 3, "pid");
+    return !strcmp(t, "exe") || !strcmp(t, "cwd") || !strcmp(t, "root");
+}
+
 /* See machine.h. */
 static const char *volatile fd_dir = "/proc/self/fd";
 const char *self_fd_dir(void) { return fd_dir; }
@@ -685,6 +724,8 @@ int path_proc_magic(struct Machine *m, const char *canon, char *tgt, int *delete
     /* self / own-pid / thread-self / our own task/<tid>: this Machine's state. */
     const char *tail = proc_self_tail(canon);
     if (tail) {
+        if (ended_link(tail) && proc_tail_ended(canon, tail, (s32)getpid()))
+            return -ENOENT;
         if (!strcmp(tail, "exe"))  { strcpy(tgt, m->exec_path); return 1; }
         if (!strcmp(tail, "cwd"))  {
             int gone = 0;
@@ -704,6 +745,7 @@ int path_proc_magic(struct Machine *m, const char *canon, char *tgt, int *delete
     if (!ot) return 0;
     if (pid == (s32)getpid() || !proctab_has(pid)) return 0;
     if (proc_map_files_link(ot)) return -EACCES;
+    if (ended_link(ot) && proc_tail_ended(canon, ot, pid)) return -ENOENT;
     int want_exe = !strcmp(ot, "exe"), want_cwd = !strcmp(ot, "cwd");
     int want_root = !strcmp(ot, "root");
     if (!want_exe && !want_cwd && !want_root) return 0;
@@ -1762,7 +1804,7 @@ unsigned path_host_root(struct Machine *m, const char *canon) {
  *     (syscall.c, names_held; SCM_RIGHTS, sys_net.c; another process's,
  *     pidfd_getfd), close, dup3 and fcntl where they act (sys_file.c);
  *     /proc/<pid>/fd and fdinfo neither list it nor resolve it
- *     (proc_held_hidden, proc_held_dirent: another process's set is
+ *     (proc_name_refused, proc_held_dirent: another process's set is
  *     published in the registry, proctab_held_set); execve's
  *     close-on-exec sweep passes it by. (fixtures/heldfd.c asks them, at
  *     every number the rootfs passes through; fixtures/bindheld.c of the
@@ -2622,31 +2664,44 @@ void path_held_forget(void) {
         __atomic_store_n(&g_bindbits[i], 0, __ATOMIC_RELEASE);
 }
 
-/* Is `host`, a path in the passthrough /proc zone, a held number's entry in
- * a process's fd or fdinfo directory, or anything below it? Those are not the
- * guest's (path_walk answers them ENOENT). */
-int proc_held_hidden(const char *host) {
-    if (strncmp(host, "/proc/", 6) ||
-        (!strstr(host + 5, "/fd/") && !strstr(host + 5, "/fdinfo/")))
+/* What a lookup of `host`, a path in the passthrough /proc zone, is refused
+ * with, or 0 for a name the host may answer. A held number's entry in a
+ * process's fd or fdinfo directory, and anything below it, is not the
+ * guest's: ENOENT. Neither is anything in those directories of a main thread
+ * that has ended ("a main thread that has ended"), or in its net: it has no
+ * descriptors and no network namespace. Another process's then stops at the
+ * fd directory itself, which with the thread's memory gone is root's alone
+ * (0500, task_dump_owner): EACCES, but for a process's own
+ * (proc_fd_permission). */
+int proc_name_refused(const char *host) {
+    if (strncmp(host, "/proc/", 6)) return 0;
+    if (!strstr(host + 5, "/fd/") && !strstr(host + 5, "/fdinfo/") &&
+        !strstr(host + 5, "/net/"))
         return 0;
     s32 pid = (s32)getpid();
-    const char *tail = proc_self_tail(host);
+    if (!strncmp(host + 6, "net/", 4))              /* the link to self/net */
+        return proctab_leader_ended(pid) ? ENOENT : 0;
+    const char *tail = proc_self_tail(host), *num;
     if (!tail && !(tail = proc_other_tail(host, &pid))) return 0;
-    if (!strncmp(tail, "fd/", 3)) tail += 3;
-    else if (!strncmp(tail, "fdinfo/", 7)) tail += 7;
+    int net = !strncmp(tail, "net/", 4), fd = !strncmp(tail, "fd/", 3);
+    if (fd) num = tail + 3;
+    else if (!strncmp(tail, "fdinfo/", 7)) num = tail + 7;
+    else if (net) num = NULL;
     else return 0;
-    if (*tail < '0' || *tail > '9' || proc_num_bad(tail)) return 0;
+    if (proc_tail_ended(host, tail, pid))
+        return fd && pid != (s32)getpid() && !fake_root(&g_machine) ? EACCES : ENOENT;
+    if (!num || *num < '0' || *num > '9' || proc_num_bad(num)) return 0;
     long n = 0;
-    for (; *tail >= '0' && *tail <= '9'; tail++)
-        if ((n = n * 10 + (*tail - '0')) > 0x7fffffff) return 0;
-    if (*tail && *tail != '/') return 0;
+    for (; *num >= '0' && *num <= '9'; num++)
+        if ((n = n * 10 + (*num - '0')) > 0x7fffffff) return 0;
+    if (*num && *num != '/') return 0;
     HeldSnap s;
-    return path_held_snap(pid, &s) == 0 && held_snap_has(&s, (int)n);
+    return path_held_snap(pid, &s) == 0 && held_snap_has(&s, (int)n) ? ENOENT : 0;
 }
 
-/* For a listing of host directory `hdir`: when it is a process's fd or fdinfo
- * directory, that process's held set -- the entries to leave out -- in *s,
- * and 0; -1 otherwise. */
+/* For a listing of host directory `hdir`, when it is a process's fd or fdinfo
+ * directory: 0 with that process's held set, the entries to leave out, in
+ * *s; 1 when every one is, a main thread's that has ended. -1 otherwise. */
 int proc_held_dirent(const char *hdir, HeldSnap *s) {
     char p[PATH_MAX];
     if (strncmp(hdir, "/proc/", 6) || strlen(hdir) + 3 > sizeof p) return -1;
@@ -2655,6 +2710,7 @@ int proc_held_dirent(const char *hdir, HeldSnap *s) {
     const char *tail = proc_self_tail(p);
     if (!tail && !(tail = proc_other_tail(p, &pid))) return -1;
     if (strcmp(tail, "fd/0") && strcmp(tail, "fdinfo/0")) return -1;
+    if (proc_tail_ended(p, tail, pid)) return 1;
     return path_held_snap(pid, s);
 }
 
@@ -2849,7 +2905,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         ssize_t tn;
         r = canon_to_host(m, canon, hostbuf, NULL, NULL);
         if (r < 0) return r;
-        if (proc_held_hidden(hostbuf)) return -ENOENT;   /* not the guest's */
+        if ((r = proc_name_refused(hostbuf)) != 0) return -r;
         /* /proc self-link: splice in the guest target. The zone can be reached
          * under another name -- a sandbox that bound or pivot_root'd the rootfs
          * elsewhere asks for /newroot/proc/self/exe -- and the host path a
@@ -2953,9 +3009,10 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
     int r = canon_to_host(m, canon, host_out, NULL, &plain);   /* -bind > /dev,/proc > rootfs */
     if (r < 0) return r;
     /* The emulator's held descriptors in a /proc fd directory are none of
-     * the guest's (proc_held_hidden); a final component the walk did not
-     * look at above (one not to be followed) is asked here. */
-    if (proc_held_hidden(host_out)) return -ENOENT;
+     * the guest's, and an ended main thread has none (proc_name_refused); a
+     * final component the walk did not look at above (one not to be
+     * followed) is asked here. */
+    if ((r = proc_name_refused(host_out)) != 0) return -r;
     if (fast && (!plain || want_dir)) { *fast = 0; return 0; }
     if (want_dir && !((flags & PATH_CREATE_NAME) && slash_last)) {
         struct stat st;

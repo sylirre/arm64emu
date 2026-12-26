@@ -40,9 +40,11 @@
  * through -- but for mem, the address space itself, which is a guest answer:
  * this process's own, and a tracee's, moved through the ptrace mailbox while
  * one of its threads is parked at a stop (procfs_mem_rw, "/proc/<pid>/mem").
- * Everything else under /proc stays host-passthrough. So does stat() of a synthesized name, until the host
- * refuses it: Android's SELinux denies an app getattr and access on the very
- * files it denies the open of (version, stat, loadavg, ...), and a file the
+ * Everything else under /proc stays host-passthrough -- but for a main thread
+ * that has ended while its process goes on, whose host thread is only parked
+ * ("a task that has ended"). So does stat() of a synthesized name, until the
+ * host refuses it: Android's SELinux denies an app getattr and access on the
+ * very files it denies the open of (version, stat, loadavg, ...), and a file the
  * guest can cat but not stat is a file `ls -l`, `test -r` and every stat-first
  * tool trips over. procfs_stat_fallback answers from the view then. */
 #include <fcntl.h>
@@ -104,6 +106,7 @@ static int put_statm(int fd, struct Machine *m, const ProcMem *pm,
                      const AsMem *mi, const char *canon);
 /* A synthesized file's own attributes, with the stat half at the end. */
 static void synth_attrs(int kind, const char *canon, int link, struct stat *st);
+static int ended_owner(const char *canon, mode_t mode);
 static int stat_forced_deny(void);
 /* Leaf lock for the /proc/stat busy estimate — the writers run both with
  * and without pf_lock held (open vs refresh path). */
@@ -1224,6 +1227,7 @@ int procfs_fd_stat(struct Machine *m, int fd, struct stat *st) {
     struct stat h;
     if (!name[0] || stat_forced_deny() || stat(name, &h) != 0 || !S_ISREG(h.st_mode))
         synth_attrs(kind, name[0] ? name : "/proc", 0, &h);
+    if (ended_owner(name, h.st_mode)) h.st_uid = h.st_gid = 0;
     *st = h;
     errno = e;
     return 1;
@@ -1342,10 +1346,17 @@ int procfs_track_dup(struct Machine *m, int oldfd, int newfd) {
 
 /* The thread group of task `t`: ours when it is one of our threads (the
  * kernel's own pairing test), else the registry's answer. */
-static s32 pers_group_of(s32 t) {
+static s32 task_group_of(s32 t) {
     s32 self = (s32)getpid();
     if (t == self || syscall(SYS_tgkill, (pid_t)self, (pid_t)t, 0) == 0) return self;
     return proctab_has(t) ? t : proctab_task_tgid(t);
+}
+
+/* Has task `tid` of process `tgid` ended, the process going on without it? Of
+ * its threads only the main one leaves something behind that says so (path.c,
+ * "a main thread that has ended"). */
+static int task_ended(s32 tid, s32 tgid) {
+    return tid == tgid && proctab_leader_ended(tgid);
 }
 
 /* "<digits>/" at *pp: the number, with *pp moved past the slash; 0 if not. */
@@ -1382,11 +1393,11 @@ static int pers_target(const char *canon, s32 *tgid, s32 *tid) {
         p += 5;
         s32 n = pers_num(&p);
         if (!n) return 0;
-        if (!g) g = pers_group_of(t);
+        if (!g) g = task_group_of(t);
         t = n;
     }
     if (strcmp(p, "personality")) return 0;
-    if (!g) g = pers_group_of(t);
+    if (!g) g = task_group_of(t);
     if (g <= 0) return 0;
     *tgid = g; *tid = t;
     return 1;
@@ -1400,7 +1411,7 @@ static int put_pers(int fd, struct Machine *m, s32 tid, int self) {
     if (self) {
         if (!thr_reg_pers(tid, &v)) return -ESRCH;
     } else {
-        s32 tgid = pers_group_of(tid);
+        s32 tgid = task_group_of(tid);
         char tp[64];
         snprintf(tp, sizeof tp, "/proc/%d/task/%d", (int)tgid, (int)tid);
         if (tgid <= 0 || access(tp, F_OK) != 0 ||
@@ -1466,27 +1477,30 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
         break;
     }
     /* As PF_STATUS: what these say changes as the process runs, the figures
-     * for another guest come from its registry entry and the rest from its
-     * host file, and the tid the open resolved names that file directly. */
+     * for another guest come from its registry entry -- its process's, when
+     * the file is a thread's -- and the rest from its host file, and the tid
+     * the open resolved names that file directly. */
     case PF_STATM: case PF_PIDSTAT: {
         int self = m->pf_fds[i].self;
+        s32 tid = m->pf_fds[i].pid;
+        s32 tgid = self ? (s32)getpid() : task_group_of(tid);
         char path[64];
         AsMem lm, *mi = NULL;
         ProcMem pm;
-        snprintf(path, sizeof path, "/proc/%d/%s", (int)m->pf_fds[i].pid,
+        snprintf(path, sizeof path, "/proc/%d/%s", (int)tid,
                  m->pf_fds[i].kind == PF_STATM ? "statm" : "stat");
-        if (self) {
+        if (task_ended(tid, tgid) || (!self && proctab_zombie(tgid))) {
+            memset(&pm, 0, sizeof pm);   /* ended since the open: no mm */
+        } else if (self) {
             as_procmem(&m->as, &pm);
             as_meminfo(&m->as, &lm);
             if (lm.rss_ok) mi = &lm;
-        } else if (proctab_zombie(m->pf_fds[i].pid)) {
-            memset(&pm, 0, sizeof pm);   /* exited since the open: no mm */
-        } else if (!proctab_mem_get(m->pf_fds[i].pid, &pm)) {
-            break;                       /* keep the snapshot we have */
+        } else if (!proctab_mem_get(tgid, &pm)) {
+            break;                       /* gone: so is what it said */
         }
         int st = m->pf_fds[i].kind == PF_STATM
                      ? put_statm(fd, m, &pm, mi, path)
-                     : put_pidstat(fd, m, &pm, mi, self, self ? 0 : m->pf_fds[i].pid,
+                     : put_pidstat(fd, m, &pm, mi, self, self ? 0 : tgid,
                                    path, NULL);
         if (st < 0) m->pf_fds[i] = m->pf_fds[--m->pf_fds_count];
         break;
@@ -1565,7 +1579,7 @@ static s64 synth_denied(void) {
  * holds the mm: once that process has exited, or exec'd another image, it
  * moves nothing (0, end of file: gdb's sign that the address space is gone).
  * Which one it was is the registry's starttime and image generation at the
- * open (proctab_image_of) -- for a zombie's, none at all.
+ * open (proctab_image_of) -- for a task's that has ended, none at all.
  *
  * The position is any u64 (FMODE_UNSIGNED_OFFSET: past 2^63 is a position
  * too, a tagged address) and the open description's, shared by its dups and
@@ -1603,23 +1617,23 @@ static int mem_fd(struct Machine *m, int fd, struct PfFd *out) {
 }
 
 /* The open of /proc/<tgid>/mem, this process's own (`self`) or another's,
- * in the kernel's order: the walk's ENOTDIR, the inode's permission (0600,
- * the owner's -- a zombie's root's, task_dump_owner finding no mm), then
- * mem_open's mm_access. Sets *ret, returns 1, as procfs_open's callers
- * expect. */
-static int mem_open(CPU *c, s32 tgid, int self, int gflags, s64 *ret) {
+ * or that of a task that has ended (`gone`), in the kernel's order: the
+ * walk's ENOTDIR, the inode's permission (0600, the owner's -- an ended
+ * task's root's, task_dump_owner finding no mm), then mem_open's mm_access.
+ * Sets *ret, returns 1, as procfs_open's callers expect. */
+static int mem_open(CPU *c, s32 tgid, int self, int gone, int gflags, s64 *ret) {
     struct Machine *m = c->m;
     struct PfMemId id = { 0, 0, 0 };
     if (gflags & G_O_DIRECTORY) { *ret = -ENOTDIR; return 1; }
-    if (self) {
-        u32 im;
-        if (!proctab_image_of(tgid, &id.start, &im)) id.start = 0;
-        id.image = proctab_image_gen();
-    } else if (proctab_zombie(tgid)) {
+    if (gone) {
         /* Root opens one onto no address space at all: mm_access finds no
          * mm, and the file reads and writes nothing. */
         if (!fake_root(m)) { *ret = -EACCES; return 1; }
         id.none = 1;
+    } else if (self) {
+        u32 im;
+        if (!proctab_image_of(tgid, &id.start, &im)) id.start = 0;
+        id.image = proctab_image_gen();
     } else if (!ptrace_tgid_mine(tgid) ||
                !proctab_image_of(tgid, &id.start, &id.image)) {
         *ret = -EACCES;   /* mm_access's refusal: no tracee of ours */
@@ -1905,20 +1919,6 @@ int procfs_mem_fallocate(CPU *c, int fd, int mode, s64 off, s64 len, s64 *ret) {
     return 1;
 }
 
-/* Which spelling of "status" canon names, if any: PS_SELF for this process
- * (self / own-pid / thread-self / one of our own threads' task dirs), PS_OTHER
- * for another guest process. A hidden (non-guest) pid returns PS_NONE so the
- * path layer's ENOENT stands and no foreign process's status can leak -- the
- * same visibility rule the other-pid handlers rely on. */
-enum { PS_NONE = 0, PS_SELF, PS_OTHER };
-static int status_target(const char *canon) {
-    const char *t = self_tail(canon);
-    if (t) return !strcmp(t, "status") ? PS_SELF : PS_NONE;
-    s32 pid;
-    t = proc_other_tail(canon, &pid);
-    return (t && !strcmp(t, "status") && proctab_has(pid)) ? PS_OTHER : PS_NONE;
-}
-
 /* Does this status line carry exactly this key? ("Seccomp" must not match
  * "Seccomp_filters:", so the colon is part of the test.) */
 static int is_key(const char *line, const char *key) {
@@ -2150,16 +2150,20 @@ static char *read_whole(const char *path, size_t cap, size_t capmax, size_t *n,
     return buf;
 }
 
-/* Does this status line carry exactly this key? Defined with the rest of the
- * status handling below. */
-static int is_key(const char *line, const char *key);
+/* A line of status that only a task with an address space has, or (Umask) one
+ * with a filesystem context: a task that has ended has neither, and a kernel
+ * leaves them out for it. */
+static int status_live_line(const char *p) {
+    return !strncmp(p, "Vm", 2) || !strncmp(p, "Rss", 3) || is_key(p, "Umask") ||
+           is_key(p, "HugetlbPages") || is_key(p, "CoreDumping") ||
+           is_key(p, "THP_enabled") || is_key(p, "untag_mask");
+}
 
 /* A hidden zombie's status as the host's own file for it would read: the
  * reader's own, in this kernel's spelling, with what is the task's replaced
- * by what a kernel prints for a zombie, and what a task without an mm or a
- * filesystem context does not have left out (Umask; the Vm, Rss and Hugetlb
- * block; CoreDumping, THP_enabled, untag_mask), as a kernel leaves them out.
- * NULL when the zombie is gone (reaped) or the reader's file cannot be read. */
+ * by what a kernel prints for a zombie, and what one does not have left out
+ * (status_live_line). NULL when the zombie is gone (reaped) or the reader's
+ * file cannot be read. */
 static char *zombie_status(s32 pid, size_t *len) {
     ProcZombie z;
     if (!proctab_zombie_get(pid, &z)) return NULL;
@@ -2179,7 +2183,7 @@ static char *zombie_status(s32 pid, size_t *len) {
         size_t room = n + 512 - w;
 #define ZL(...) (put = snprintf(o, room, __VA_ARGS__))
         if (is_key(p, "Name"))                         ZL("Name:\t%s\n", z.comm);
-        else if (is_key(p, "Umask"))                   put = 0;
+        else if (status_live_line(p))                  put = 0;
         else if (is_key(p, "State"))                   ZL("State:\tZ (zombie)\n");
         else if (is_key(p, "Tgid") || is_key(p, "Pid") ||
                  is_key(p, "NStgid") || is_key(p, "NSpid"))
@@ -2196,10 +2200,6 @@ static char *zombie_status(s32 pid, size_t *len) {
             ZL("%.6s:\t0000000000000000\n", p);
         else if (is_key(p, "voluntary_ctxt_switches"))    ZL("voluntary_ctxt_switches:\t0\n");
         else if (is_key(p, "nonvoluntary_ctxt_switches")) ZL("nonvoluntary_ctxt_switches:\t0\n");
-        else if (!strncmp(p, "Vm", 2) || !strncmp(p, "Rss", 3) ||
-                 is_key(p, "HugetlbPages") || is_key(p, "CoreDumping") ||
-                 is_key(p, "THP_enabled") || is_key(p, "untag_mask"))
-            put = 0;
 #undef ZL
         if (put < 0) {                           /* the user's, or the system's */
             memcpy(o, p, ll);
@@ -2505,10 +2505,13 @@ counted:
 /* The scheduling state of guest task `tid` of process `tgid` as a kernel
  * would show it, where the host shows the thread asleep in a wait of the
  * emulator's: in a ptrace stop, the kernel's TASK_TRACED ('t'); parked in a
- * group stop the emulator runs (signal.c, "group stop"), TASK_STOPPED ('T').
- * Anything else -- running, asleep, a host stop, a zombie -- the host's
- * letter says as it is. */
+ * group stop the emulator runs (signal.c, "group stop"), TASK_STOPPED ('T');
+ * parked after its own exit(2), the process going on without it, a zombie
+ * ('Z'), which is in no stop whatever its process is in. Anything else --
+ * running, asleep, a host stop, a process's zombie -- the host's letter says
+ * as it is. */
 static char task_state_view(s32 tid, s32 tgid, char host) {
+    if (task_ended(tid, tgid)) return 'Z';
     if (host == 'Z' || host == 'X' || host == 'x' || host == 'T' || host == 't')
         return host;
     if (ptrace_task_trapped(tid)) return 't';
@@ -2617,6 +2620,10 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
     }
     if (tid_out) *tid_out = tid;
 
+    /* A main thread that has ended, the process going on: the host's file is
+     * its parked thread's ("a task that has ended"). */
+    int ended = task_ended(tid, tgid);
+
     /* Guest signal state. The kernel's mask spelling puts signal N in bit N-1,
      * which is the guest sigset layout too, so these transfer as they are. */
     u64 blk = 0, ign = 0, cgt = 0, pnd = 0;
@@ -2626,7 +2633,7 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
     if (self) {
         /* Our capture ring is per-thread, so everything queued is private to
          * this thread and the process-wide (shared) pending set is empty. */
-        pnd = sig_pending_set();
+        pnd = ended ? 0 : sig_pending_set();
         for (int s = 1; s <= 64; s++) {
             u64 h = sig_action_handler(m, s);            /* under the siglock
                                                             stand-in (signal.c) */
@@ -2645,7 +2652,9 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
     ProcMem pm;
     AsMem lm, *mi = NULL;
     int pm_ok;
-    if (self) {
+    if (ended) {
+        pm_ok = 0;     /* no address space, as the zombie below */
+    } else if (self) {
         as_procmem(&m->as, &pm);
         as_meminfo(&m->as, &lm);
         if (lm.rss_ok) mi = &lm;
@@ -2702,9 +2711,15 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
             while (*v == ' ' || *v == '\t') v++;
             char st = task_state_view(tid, tgid, *v);
             if (st != *v) {
-                dprintf(fd, "State:\t%s\n", st == 't' ? "t (tracing stop)" : "T (stopped)");
+                dprintf(fd, "State:\t%s\n", st == 't' ? "t (tracing stop)" :
+                                            st == 'Z' ? "Z (zombie)" : "T (stopped)");
                 goto next_line;
             }
+        }
+        if (ended && status_live_line(p)) goto next_line;
+        if (ended && is_key(p, "FDSize")) {
+            dprintf(fd, "FDSize:\t0\n");
+            goto next_line;
         }
         /* The parent as the guest may see it (sys_proc.c proc_ppid_view): a
          * kernel prints 0 for a parent outside the reader's pid namespace,
@@ -2948,6 +2963,14 @@ static int put_pidstat(int fd, struct Machine *m, const ProcMem *pm,
     int f = 2;
     int shorth = procfs_old_host();
     s32 stid = (s32)strtol(buf, NULL, 10);
+    s32 tgid = self ? (s32)getpid() : opid;
+    /* exit_code, the last field, and the blocked set: the host's are right
+     * but for a main thread that has ended, whose host thread has not, and
+     * blocks everything. */
+    int ended = task_ended(stid, tgid);
+    int code = ended ? (proctab_leader_ended(tgid) & 0xff) << 8 : 0;
+    u64 blk = 0;
+    int blkknown = ended && proctab_sigblk_get(tgid, stid, &blk);
     /* strtok_r: every guest thread is a host thread, and strtok's one hidden
      * position (glibc keeps a single one per process) let two threads reading
      * a stat file at once tokenize each other's lines. */
@@ -2958,11 +2981,15 @@ static int put_pidstat(int fd, struct Machine *m, const ProcMem *pm,
         if (shorth && f >= 44) break;      /* stand in for a pre-3.3 kernel */
         if (f == 2) {                      /* field 3: the state */
             f++;
-            dprintf(fd, " %c", task_state_view(stid, self ? (s32)getpid() : opid, tok[0]));
+            dprintf(fd, " %c", task_state_view(stid, tgid, tok[0]));
             continue;
         }
         if (pidstat_field(m, pm, mi, self, opid, tok, ++f, &v))
             dprintf(fd, " %llu", (unsigned long long)v);
+        else if (f == 32 && blkknown)      /* signals 1 to 31, as printed */
+            dprintf(fd, " %llu", (unsigned long long)(blk & 0x7fffffff));
+        else if (f == 52 && ended)
+            dprintf(fd, " %d", code);
         else
             dprintf(fd, " %s", tok);
     }
@@ -2974,24 +3001,112 @@ static int put_pidstat(int fd, struct Machine *m, const ProcMem *pm,
      * guest could not find its own argv or environment in its own stat line,
      * and neither could anything reading another guest's. The seven that
      * describe the address space are exactly the ones synthesized above;
-     * exit_code is 0 for a task that is still running, which every task this
-     * file is opened for is. */
+     * exit_code is 0 for a task that is still running, and known for a main
+     * thread that is not. */
     while (f < 52) {
         u64 v;
         if (pidstat_field(m, pm, mi, self, opid, "0", ++f, &v))
             dprintf(fd, " %llu", (unsigned long long)v);
         else
-            dprintf(fd, " 0");
+            dprintf(fd, " %d", f == 52 ? code : 0);
     }
     dprintf(fd, "\n");
     return 0;
 }
 
-/* "/proc/<N>/cmdline" (or that process's own task/<tid>/cmdline, the same
- * file) -> *pid = N, returns 1; else 0. */
-static int proc_other_cmdline(const char *canon, s32 *pid) {
-    const char *t = proc_other_tail(canon, pid);
-    return t && !strcmp(t, "cmdline");
+/* ---- a task that has ended ----
+ *
+ * A guest process's zombie, or the main thread of one that goes on without it
+ * (path.c, "a main thread that has ended"). Its memory is gone, and with it
+ * what most of its files are made of: cmdline, maps, smaps, numa_maps and
+ * coredump_filter are there and empty, smaps_rollup is ESRCH, stat and statm
+ * give no sizes and status has no line of them (status_live_line). It has
+ * left its mount namespace, so mounts, mountinfo and mountstats are EINVAL
+ * (mounts_open_common), and it sleeps in nothing, so its wchan is 0. And with
+ * no memory to tell whose it is, the files only their owner may open are
+ * root's (task_dump_owner, a mode 0444 or 0555 aside): EACCES to anyone else,
+ * and to root environ and auxv are empty.
+ *
+ * Of a process's zombie the host's own files say all that themselves, and
+ * only the ones the emulator serves in their place are answered here. Of a
+ * main thread that has ended they say what its host thread still has, being
+ * parked; so its other files are here as well, and the owner a stat of any of
+ * them tells is ended_owner's. */
+enum {
+    GONE_EMPTY, GONE_ZERO,        /* served: nothing in it, or "0" */
+    GONE_EINVAL, GONE_ESRCH,      /* refused, once its mode has let it by */
+    GONE_AS_IS,                   /* opened as any other task's */
+};
+enum {                            /* struct GoneFile's flags */
+    GF_ROOT  = 1,                 /* root's alone */
+    GF_OWN   = 2,                 /* ...but its own process may open it too */
+    GF_ENDED = 4,                 /* a zombie's is the host's own answer */
+    GF_DIR   = 8,
+    GF_PROC  = 16,                /* not in a task/<tid> directory */
+};
+static const struct GoneFile {
+    char name[16];
+    u8 kind;                      /* PF_*, what it is served as */
+    u8 how;                       /* GONE_* */
+    u8 flags;                     /* GF_* */
+} gone_files[] = {
+    { "cmdline",         PF_CMDLINE,    GONE_EMPTY,  0 },
+    { "environ",         PF_ENVIRON,    GONE_EMPTY,  GF_ROOT },
+    { "auxv",            PF_AUXV,       GONE_EMPTY,  GF_ROOT },
+    { "maps",            PF_SNAPSHOT,   GONE_EMPTY,  0 },
+    { "smaps",           PF_SNAPSHOT,   GONE_EMPTY,  0 },
+    { "numa_maps",       PF_SNAPSHOT,   GONE_EMPTY,  0 },
+    { "smaps_rollup",    PF_SNAPSHOT,   GONE_ESRCH,  0 },
+    { "mounts",          PF_MOUNTS,     GONE_EINVAL, 0 },
+    { "mountinfo",       PF_MOUNTINFO,  GONE_EINVAL, 0 },
+    { "mountstats",      PF_MOUNTSTATS, GONE_EINVAL, GF_ROOT | GF_PROC },
+    { "coredump_filter", PF_SNAPSHOT,   GONE_EMPTY,  GF_ENDED | GF_PROC },
+    { "wchan",           PF_SNAPSHOT,   GONE_ZERO,   GF_ENDED },
+    { "personality",     PF_PERS,       GONE_AS_IS,  GF_ENDED | GF_ROOT },
+    { "io",              PF_SNAPSHOT,   GONE_AS_IS,  GF_ENDED | GF_ROOT },
+    { "fd",              PF_SNAPSHOT,   GONE_AS_IS,  GF_ENDED | GF_ROOT | GF_OWN | GF_DIR },
+    { "ns",              PF_SNAPSHOT,   GONE_AS_IS,  GF_ENDED | GF_ROOT | GF_DIR },
+};
+
+/* The open of such a task's file: 1 with *ret set, as procfs_open's callers
+ * expect, or 0 for one that is opened like any other's. `tail` is the name in
+ * the directory of a task of process `pid` that `canon` spells. In the
+ * kernel's order: a file is no directory, the mode, what the open makes of
+ * it. */
+static int gone_open(struct Machine *m, const char *canon, const char *tail,
+                     s32 pid, int gflags, s64 *ret) {
+    const struct GoneFile *g = NULL;
+    for (size_t i = 0; !g && i < sizeof gone_files / sizeof gone_files[0]; i++)
+        if (!strcmp(tail, gone_files[i].name)) g = &gone_files[i];
+    if (!g) return 0;
+    int self = pid == (s32)getpid(), dir = (g->flags & GF_DIR) != 0;
+    if (!proc_tail_ended(canon, tail, pid) &&
+        ((g->flags & GF_ENDED) || self || !proctab_zombie(pid)))
+        return 0;
+    if ((g->flags & GF_PROC) && strstr(canon, "/task/")) {
+        *ret = -ENOENT;
+        return 1;
+    }
+    int acc = gflags & O_ACCMODE, path = (gflags & O_PATH) != 0;
+    if (g->how == GONE_AS_IS && (path || (dir && acc != O_RDONLY)))
+        return 0;                       /* the host's: EISDIR for a write */
+    if (!dir && (gflags & G_O_DIRECTORY)) { *ret = -ENOTDIR; return 1; }
+    if (!path) {                        /* O_PATH asks for neither of these */
+        if (acc != O_RDONLY ||
+            ((g->flags & GF_ROOT) && !((g->flags & GF_OWN) && self) && !fake_root(m))) {
+            *ret = -EACCES;
+            return 1;
+        }
+        switch (g->how) {
+        case GONE_AS_IS:  return 0;
+        case GONE_EINVAL: *ret = -EINVAL; return 1;
+        case GONE_ESRCH:  *ret = -ESRCH;  return 1;
+        }
+    }
+    int fd = synth_memfd();
+    if (fd < 0) { *ret = synth_denied(); return 1; }   /* never the host file */
+    if (g->how == GONE_ZERO) dprintf(fd, "0");
+    return pf_hand(m, fd, g->kind, pid, self, gflags, ret);
 }
 
 /* If canon names a synthesized /proc file, open the guest view: returns 1 and
@@ -3031,22 +3146,32 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
         return pf_hand(m, fd, zk, zp, 0, gflags, ret);
     }
 
+    /* Whose file it is, by any of the spellings the kernel has: this
+     * process's (`own`), or another guest process's (`ot`, of `opid`), its
+     * task/<tid>/ folded away. A PID that is no guest's is not answered here
+     * at all -- path.c has already routed it to the hidden view's ENOENT. */
+    const char *own = self_tail(canon), *ot = NULL;
+    s32 opid = 0;
+    if (!own && (ot = proc_other_tail(canon, &opid)) &&
+        (opid == (s32)getpid() || !proctab_has(opid)))
+        ot = NULL;
+    const char *tail = own ? own : ot;
+
+    /* One of a task that has ended, a process's zombie or a main thread. */
+    if (tail && gone_open(m, canon, tail, ot ? opid : (s32)getpid(), gflags, ret))
+        return 1;
+
     /* /proc/<pid>/cmdline of ANOTHER guest process: served from the shared PID
-     * registry (self / own-pid keep using m->cmdline via self_tail below). A
-     * non-guest PID is not answered here at all -- path.c has already routed it
-     * to the hidden view's ENOENT. For one that IS a guest process the answer
-     * comes from here whatever the registry says: a lookup that comes up dry
-     * (the entry is mid-rewrite, or its process raced away) writes an empty
-     * file, as the kernel does for a process whose cmdline is gone. Falling
-     * through instead handed the guest the host file -- the emulator's own
-     * command line. */
-    s32 opid;
-    if (proc_other_cmdline(canon, &opid) && opid != (s32)getpid()) {
-        if (!proctab_has(opid)) return 0;
+     * registry (self / own-pid keep using m->cmdline below). The answer comes
+     * from here whatever the registry says: a lookup that comes up dry (the
+     * entry is mid-rewrite, or its process raced away) writes an empty file,
+     * as the kernel does for a process whose cmdline is gone. Falling through
+     * instead handed the guest the host file -- the emulator's own command
+     * line. */
+    if (ot && !strcmp(ot, "cmdline")) {
         char cbuf[PROCTAB_CMDLINE];
         u32 clen = 0;
-        /* A zombie's is empty: its mm is gone (proctab_zombie). */
-        if (proctab_zombie(opid) || !proctab_cmdline(opid, cbuf, &clen)) clen = 0;
+        if (!proctab_cmdline(opid, cbuf, &clen)) clen = 0;
         if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
         if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
         int fd = synth_memfd();
@@ -3058,60 +3183,42 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
     /* /proc/<pid>/{mounts,mountinfo,mountstats} of ANOTHER guest process: the
      * guest mount table is process-independent (this session's rootfs + binds),
      * so serve it from this Machine instead of leaking the host's real mount
-     * namespace (self / own-pid go through self_tail below). A non-guest PID
-     * misses proctab_has and falls through to the host path's ENOENT. */
-    s32 mpid;
-    const char *mtail = proc_other_tail(canon, &mpid);
-    if (mtail && mpid != (s32)getpid() &&
-        (!strcmp(mtail, "mounts") || !strcmp(mtail, "mountinfo") ||
-         !strcmp(mtail, "mountstats"))) {
-        if (!proctab_has(mpid)) return 0;
-        /* A zombie has left its mount namespace (exit_task_namespaces), and
-         * mounts_open_common answers EINVAL for a task without one. */
-        if (proctab_zombie(mpid)) { *ret = -EINVAL; return 1; }
+     * namespace (self / own-pid below). */
+    if (ot && (!strcmp(ot, "mounts") || !strcmp(ot, "mountinfo") ||
+               !strcmp(ot, "mountstats"))) {
         if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
         if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
         int fd = synth_memfd();
         if (fd < 0) { *ret = synth_denied(); return 1; }   /* never the host file */
-        int fmt = !strcmp(mtail, "mountinfo")  ? MNT_MOUNTINFO :
-                  !strcmp(mtail, "mountstats") ? MNT_MOUNTSTATS : MNT_MOUNTS;
+        int fmt = !strcmp(ot, "mountinfo")  ? MNT_MOUNTINFO :
+                  !strcmp(ot, "mountstats") ? MNT_MOUNTSTATS : MNT_MOUNTS;
         put_mounts(fd, m, fmt);
         return pf_hand(m, fd, fmt == MNT_MOUNTINFO ? PF_MOUNTINFO :
                               fmt == MNT_MOUNTSTATS ? PF_MOUNTSTATS : PF_MOUNTS,
-                       mpid, 0, gflags, ret);
+                       opid, 0, gflags, ret);
     }
 
     /* /proc/<pid>/{environ,auxv} of ANOTHER guest process: served from the guest
      * environ/auxv that process published in the registry (self / own-pid use
-     * m->environ / m->auxv via self_tail below). As with cmdline above, a
-     * non-guest PID is left to path.c's ENOENT and a guest one is answered from
-     * here either way -- a dry lookup is an empty file, never the emulator's
+     * m->environ / m->auxv below). As with cmdline above, answered from here
+     * either way -- a dry lookup is an empty file, never the emulator's
      * own copy. That copy is the whole host environment, and for auxv it is the
      * wrong ISA besides (gdb reads the inferior's AT_HWCAP and goes chasing
      * pauth/SVE regsets the ptrace shim does not have). */
-    s32 epid;
-    const char *etail = proc_other_tail(canon, &epid);
-    if (etail && epid != (s32)getpid() &&
-        (!strcmp(etail, "environ") || !strcmp(etail, "auxv"))) {
-        if (!proctab_has(epid)) return 0;
-        /* A zombie's: the files are 0400 and, with the task's mm gone,
-         * root's (task_dump_owner) -- EACCES but for root, who reads nothing
-         * from them. */
-        int zombie = proctab_zombie(epid);
-        if (zombie && !fake_root(m)) { *ret = -EACCES; return 1; }
+    if (ot && (!strcmp(ot, "environ") || !strcmp(ot, "auxv"))) {
         if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
         if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
         struct ProcSnap snap;
         const char *buf = NULL;
         u32 blen = 0;
-        if (!zombie && proctab_get(epid, &snap)) {
-            buf = etail[0] == 'a' ? snap.auxv : snap.env;
-            blen = etail[0] == 'a' ? snap.auxv_len : snap.env_len;
+        if (proctab_get(opid, &snap)) {
+            buf = ot[0] == 'a' ? snap.auxv : snap.env;
+            blen = ot[0] == 'a' ? snap.auxv_len : snap.env_len;
         }
         int fd = synth_memfd();
         if (fd < 0) { *ret = synth_denied(); return 1; }   /* never the host file */
         if (blen) { ssize_t w = write(fd, buf, blen); (void)w; }
-        return pf_hand(m, fd, etail[0] == 'a' ? PF_AUXV : PF_ENVIRON, epid, 0,
+        return pf_hand(m, fd, ot[0] == 'a' ? PF_AUXV : PF_ENVIRON, opid, 0,
                        gflags, ret);
     }
 
@@ -3122,26 +3229,10 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
      * already gives here: reading them needs PTRACE_MODE_READ, which yama's
      * ptrace_scope=1 denies between siblings. All but mem, a tracee's address
      * space itself, which a tracer is served (mem_open). */
-    s32 apid;
-    const char *atail = proc_other_tail(canon, &apid);
-    if (atail && apid != (s32)getpid() && proc_addrspace_leaf(atail) &&
-        proctab_has(apid)) {
-        if (!strcmp(atail, "mem")) return mem_open(c, apid, 0, gflags, ret);
-        /* A zombie's address space is gone, and with it the ptrace check
-         * that refuses another's: its maps, smaps and numa_maps read
-         * nothing, its smaps_rollup is ESRCH (no mm to take), and the files
-         * that are its owner's alone stay refused. */
-        if (proctab_zombie(apid)) {
-            if (!strcmp(atail, "smaps_rollup")) { *ret = -ESRCH; return 1; }
-            if (!strcmp(atail, "maps") || !strcmp(atail, "smaps") ||
-                !strcmp(atail, "numa_maps")) {
-                if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
-                if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
-                int fd = synth_memfd();
-                if (fd < 0) { *ret = synth_denied(); return 1; }
-                return pf_hand(m, fd, PF_SNAPSHOT, apid, 0, gflags, ret);
-            }
-        }
+    if (ot && proc_addrspace_leaf(ot)) {
+        if (!strcmp(ot, "mem"))
+            return mem_open(c, opid, 0, proc_tail_ended(canon, ot, opid) ||
+                                        proctab_zombie(opid), gflags, ret);
         *ret = -EACCES;
         return 1;
     }
@@ -3155,20 +3246,17 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
      * avoid. Answered for a process whose faked namespace the registry knows
      * about; for anything else the host file, describing the real initial
      * namespace, remains the truthful answer. */
-    s32 upid;
-    const char *utail = proc_other_tail(canon, &upid);
-    if (utail && upid != (s32)getpid() && proctab_userns(upid)) {
-        int k = !strcmp(utail, "uid_map")   ? PF_UIDMAP :
-                !strcmp(utail, "gid_map")   ? PF_GIDMAP :
-                !strcmp(utail, "setgroups") ? PF_SETGROUPS : -1;
-        if (k >= 0) {
-            if (gflags & G_O_DIRECTORY) { *ret = -ENOTDIR; return 1; }
-            int fd = synth_memfd();
-            if (fd < 0) { *ret = -ENOENT; return 1; }   /* deny, never the host file */
-            put_idmap(fd, m, k, upid);
-            /* Written through, and re-read after (pf_hand tracks it). */
-            return pf_hand(m, fd, k, upid, 0, gflags, ret);
-        }
+    int uk = !ot ? -1 :
+             !strcmp(ot, "uid_map")   ? PF_UIDMAP :
+             !strcmp(ot, "gid_map")   ? PF_GIDMAP :
+             !strcmp(ot, "setgroups") ? PF_SETGROUPS : -1;
+    if (uk >= 0 && proctab_userns(opid)) {
+        if (gflags & G_O_DIRECTORY) { *ret = -ENOTDIR; return 1; }
+        int fd = synth_memfd();
+        if (fd < 0) { *ret = -ENOENT; return 1; }   /* deny, never the host file */
+        put_idmap(fd, m, uk, opid);
+        /* Written through, and re-read after (pf_hand tracks it). */
+        return pf_hand(m, fd, uk, opid, 0, gflags, ret);
     }
 
     /* /proc/<pid>/personality, every spelling (see put_pers). Not for writing:
@@ -3200,13 +3288,12 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
      * Tracked for refresh, since what those lines say changes as the process
      * runs. If a memfd or the host file is unavailable the host's own answer
      * still passes through -- it is wrong in places, not useless. */
-    int stgt = status_target(canon);
-    if (stgt) {
+    if (tail && !strcmp(tail, "status")) {
         if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
         if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
         int fd = synth_memfd();
         if (fd < 0) { *ret = synth_denied(); return 1; }
-        int self = stgt == PS_SELF;
+        int self = own != NULL;
         s32 tid = 0;
         int st = put_status(fd, m, canon, self, &tid);
         if (st < 0) {
@@ -3227,36 +3314,28 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
      * address space, which is not the guest's (see the memory block above).
      * These are the two files ps and top actually read -- status is not -- so
      * leaving them alone would have left `ps` inside the guest reporting the
-     * emulator's VSZ and RSS, for every process including itself. Tracked for
+     * emulator's VSZ and RSS, for every process including itself. Another guest
+     * process's sizes come from what it published in the shared registry
+     * (proctab.c), the way its cmdline and seccomp state do. Tracked for
      * refresh: every number in them moves as the process runs. */
-    s32 szpid = 0;
-    const char *sztail = self_tail(canon);
-    if (!sztail) {
-        /* Another guest process's: its sizes come from what it published in
-         * the shared registry (proctab.c), the way its cmdline and seccomp
-         * state do. A pid that is not a guest process never reaches here --
-         * path.c has already routed it to the hidden view's ENOENT. */
-        const char *ot = proc_other_tail(canon, &szpid);
-        if (ot && szpid != (s32)getpid() && proctab_has(szpid)) sztail = ot;
-        else szpid = 0;
-    }
-    if (sztail && (!strcmp(sztail, "statm") || !strcmp(sztail, "stat"))) {
-        int is_statm = sztail[4] == 'm';
-        /* The task a refresh must go back to: another guest's pid, or our own
-         * -- which put_pidstat replaces with the exact task the file named
-         * (a thread's task/<tid>/stat is not the leader's). */
-        s32 sttid = szpid ? szpid : (s32)getpid();
+    if (tail && (!strcmp(tail, "statm") || !strcmp(tail, "stat"))) {
+        int is_statm = tail[4] == 'm';
+        s32 tgid = own ? (s32)getpid() : opid;
+        /* The task a refresh must go back to: the one the name is of, a
+         * thread's task/<tid>/ being not the leader's. */
+        s32 sttid = proc_tail_task(canon, tail, tgid);
         AsMem lm, *mi = NULL;
         ProcMem pm;
         if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
         if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
-        if (szpid) {
-            /* A zombie has no address space: every size is 0, as the
-             * kernel's stat and statm print one's. */
-            if (proctab_zombie(szpid)) memset(&pm, 0, sizeof pm);
+        /* A task that has ended has no address space: every size is 0, as
+         * the kernel's stat and statm print one's. */
+        if (task_ended(sttid, tgid) || (ot && proctab_zombie(opid))) {
+            memset(&pm, 0, sizeof pm);
+        } else if (ot) {
             /* Nothing published yet (the process is mid-registration): the
              * host file is wrong in places, not useless. */
-            else if (!proctab_mem_get(szpid, &pm)) return 0;
+            if (!proctab_mem_get(opid, &pm)) return 0;
         } else {
             as_procmem(&m->as, &pm);
             as_meminfo(&m->as, &lm);
@@ -3265,37 +3344,39 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
         int fd = synth_memfd();
         if (fd < 0) { *ret = synth_denied(); return 1; }
         int st = is_statm ? put_statm(fd, m, &pm, mi, canon)
-                          : put_pidstat(fd, m, &pm, mi, !szpid, szpid, canon, &sttid);
+                          : put_pidstat(fd, m, &pm, mi, own != NULL, own ? 0 : opid,
+                                        canon, &sttid);
         if (st < 0) {
             fdheld_close(fd);
             if (st == -1) return 0;   /* no host file: report that exactly */
             *ret = -ENOMEM;
             return 1;
         }
-        return pf_hand(m, fd, is_statm ? PF_STATM : PF_PIDSTAT, sttid, !szpid,
+        return pf_hand(m, fd, is_statm ? PF_STATM : PF_PIDSTAT, sttid, own != NULL,
                        gflags, ret);
     }
 
-    const char *tail = self_tail(canon);
-    if (tail) {
-        if      (!strcmp(tail, "cmdline"))    kind = PF_CMDLINE;
-        else if (!strcmp(tail, "environ"))    kind = PF_ENVIRON;
-        else if (!strcmp(tail, "auxv"))       kind = PF_AUXV;
-        else if (!strcmp(tail, "maps"))       kind = PF_MAPS;
-        else if (!strcmp(tail, "mounts"))     kind = PF_MOUNTS;
-        else if (!strcmp(tail, "mountinfo"))  kind = PF_MOUNTINFO;
-        else if (!strcmp(tail, "mountstats")) kind = PF_MOUNTSTATS;
+    if (own) {
+        if      (!strcmp(own, "cmdline"))    kind = PF_CMDLINE;
+        else if (!strcmp(own, "environ"))    kind = PF_ENVIRON;
+        else if (!strcmp(own, "auxv"))       kind = PF_AUXV;
+        else if (!strcmp(own, "maps"))       kind = PF_MAPS;
+        else if (!strcmp(own, "mounts"))     kind = PF_MOUNTS;
+        else if (!strcmp(own, "mountinfo"))  kind = PF_MOUNTINFO;
+        else if (!strcmp(own, "mountstats")) kind = PF_MOUNTSTATS;
         /* Only this process's: another guest's limits live in its own Machine,
          * which is not shared, and its host file describes its emulator. */
-        else if (!strcmp(tail, "limits"))     kind = PF_LIMITS;
+        else if (!strcmp(own, "limits"))     kind = PF_LIMITS;
         /* Writable, and only while the guest believes it has a user namespace
          * of its own -- otherwise the host files are the truthful answer. */
-        else if (m->fake_userns && !strcmp(tail, "uid_map"))   kind = PF_UIDMAP;
-        else if (m->fake_userns && !strcmp(tail, "gid_map"))   kind = PF_GIDMAP;
-        else if (m->fake_userns && !strcmp(tail, "setgroups")) kind = PF_SETGROUPS;
+        else if (m->fake_userns && !strcmp(own, "uid_map"))   kind = PF_UIDMAP;
+        else if (m->fake_userns && !strcmp(own, "gid_map"))   kind = PF_GIDMAP;
+        else if (m->fake_userns && !strcmp(own, "setgroups")) kind = PF_SETGROUPS;
         /* This process's own address space, the guest's (mem_open) -- the
          * host file is the emulator's. */
-        else if (!strcmp(tail, "mem")) return mem_open(c, (s32)getpid(), 1, gflags, ret);
+        else if (!strcmp(own, "mem"))
+            return mem_open(c, (s32)getpid(), 1,
+                            proc_tail_ended(canon, own, (s32)getpid()), gflags, ret);
         /* The address-space files of THIS process. The deny above covered only
          * another guest's, and everything under /proc that is not synthesized
          * passes through -- so /proc/self/map_files/ handed out host
@@ -3306,10 +3387,13 @@ static int procfs_open_1(CPU *c, const char *canon, int gflags, s64 *ret) {
          * same refusal is right here. "maps" and "mem" are on that list too
          * and never reach this line -- they are served above, from the guest
          * address space, which is the whole point. */
-        else if (proc_addrspace_leaf(tail)) { *ret = -EACCES; return 1; }
+        else if (proc_addrspace_leaf(own)) { *ret = -EACCES; return 1; }
         else return 0;
     } else if (!strcmp(canon, "/proc/mounts")) {
-        kind = PF_MOUNTS;   /* the /etc/mtab symlink usually lands here */
+        /* The /etc/mtab symlink usually lands here. A link to self/mounts
+         * itself, so with the main thread ended there is none. */
+        if (proctab_leader_ended((s32)getpid())) { *ret = -EINVAL; return 1; }
+        kind = PF_MOUNTS;
     } else if (!strcmp(canon, "/proc/loadavg")) {
         kind = PF_LOADAVG;
     } else if (!strcmp(canon, "/proc/uptime")) {
@@ -3487,8 +3571,10 @@ static void synth_attrs(int kind, const char *canon, int link, struct stat *st) 
     }
     /* A process's own files are its owner's -- but a zombie's, whose mm is
      * gone, are root's, all but its world-readable directories
-     * (task_dump_owner), which is what a hidden one's are here. */
-    if (!synth_global(kind, canon) && (pf_is_dir(kind) || !zombie_of(canon))) {
+     * (task_dump_owner), which is what a hidden one's are here; and so are
+     * those of a main thread that has ended. */
+    if (!synth_global(kind, canon) &&
+        (pf_is_dir(kind) || !(zombie_of(canon) || ended_owner(canon, st->st_mode)))) {
         st->st_uid = geteuid();
         st->st_gid = getegid();
     }
@@ -3537,10 +3623,33 @@ static int zombie_entry_attrs(const char *canon, int nofollow, struct stat *st) 
     return 1;
 }
 
+/* Is `canon`, of mode `mode`, a file of a main thread that has ended ("a task
+ * that has ended"), and so root's, where the host's is its parked thread's
+ * and has the owner it always had? Not the 0555 directories, which stay their
+ * task's (task_dump_owner); and not a process's own fd, which it may open
+ * whoever's it is (proc_fd_permission). */
+static int ended_owner(const char *canon, mode_t mode) {
+    if (!proctab_leader_any() || (S_ISDIR(mode) && (mode & 0777) == 0555)) return 0;
+    s32 pid = (s32)getpid();
+    const char *own = proc_self_tail(canon), *tail = own;
+    if (!tail && !(tail = proc_other_tail(canon, &pid))) return 0;
+    return *tail && proc_tail_ended(canon, tail, pid) && !(own && !strcmp(own, "fd"));
+}
+
 int procfs_stat_fallback(CPU *c, const char *canon, int nofollow, int host_rc,
                          struct stat *st) {
     int e = errno;
     if (!canon) return 0;
+    /* Of a main thread that has ended the host has the file, and the owner
+     * it had before (ended_owner). */
+    struct stat h;
+    if (host_rc == 0 && proctab_leader_any() &&
+        (nofollow ? lstat : stat)(canon, &h) == 0 && ended_owner(canon, h.st_mode)) {
+        h.st_uid = h.st_gid = 0;
+        *st = h;
+        errno = e;
+        return 1;
+    }
     int refused = host_rc < 0 ? (e == EACCES || e == EPERM) : stat_forced_deny();
     /* ...and a name under a zombie the host hides, which it says is not
      * there ("a zombie the host hides"). */

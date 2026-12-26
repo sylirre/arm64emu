@@ -1280,6 +1280,24 @@ process group, session and scheduling; its exit code to its parent's
 `WNOWAIT` wait). `tests/arm64emu/chroot/fixtures/zombieproc.c`, and its
 `(hidden-zombie tier)` row under `ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE`.
 
+So is a **main thread that has ended while others of its process run on**: a
+zombie, and one that everybody finds first, since `/proc/<pid>`, and
+`/proc/self` for whichever thread asks, are the main thread's. The threads that
+run on are found by their own numbers (`task/<tid>`, `/proc/<tid>`,
+`/proc/thread-self`), as live as they are. Here the host's thread is parked and
+not gone (`leader_park`, below), and `/proc` used to show that: asleep, with
+the memory, the files and the directory of its process, so whoever waited for
+the thread to be a zombie waited for good — the native tier's `execve` did,
+when it ran inside the emulator. The registry says it now (`leader_end` in its
+slot, set as the thread parks, cleared by the exec that gives it a program
+again; `proctab_leader_ended`), and `/proc` answers as a kernel does: state
+`Z` and no sizes, empty `cmdline` and `maps`, empty `fd` and `fdinfo`, `ENOENT`
+for `exe`, `cwd`, `root`, `fd/N` and most of `ns` (refused by the path walk,
+`proc_name_refused`), root's own `environ`, `auxv`, `mem`, `pagemap` and
+`personality`, `EINVAL` for `mounts` (`sys_procfs.c`, "a task that has ended").
+It cannot be attached to (`EPERM`), and `process_vm_readv` of the pid is
+`ESRCH`, of any thread's number not. `tests/arm64emu/chroot/fixtures/mainzombie.c`.
+
 What counts as a guest task: our own thread group (a process must be able to
 signal itself even with no registry slot — and one `tgkill(getpid(), tid, 0)`
 answers it without a `/proc` read, which is what keeps a Go runtime's per-
@@ -1981,7 +1999,9 @@ That reproduces what the kernel does with a leader that called `exit(2)` while
 other threads ran: it keeps it as a zombie — running nothing, but still listed in
 `/proc/<pid>/task`, still counted in `Threads:`, still signalable — until the
 last thread of the group goes. All three were measured against a real kernel and
-hold here; qemu-aarch64, by contrast, reports one thread too many. The parked
+hold here; qemu-aarch64, by contrast, reports one thread too many. (What `/proc`
+says of it is a zombie's too, though the host's thread is not one: see *Target
+containment* above.) The parked
 thread blocks every host signal first, since the kernel never picks a zombie to
 receive a process-directed signal and the capture queue is per-thread, so a
 signal landing there would never be delivered to anyone. It also drops the
