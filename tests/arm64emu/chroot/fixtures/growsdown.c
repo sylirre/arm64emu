@@ -130,6 +130,21 @@ static volatile int got_sig;
 static void on_usr1(int s) { (void)s; got_sig = 1; }
 static void on_ctx(void) { raise(SIGUSR1); }
 
+/* A child that reads all that is written to the pipe. What a pipe holds is no
+ * number to count on: 16 pages, but two, or one on an older kernel, once the
+ * user's pipes hold more than /proc/sys/fs/pipe-user-pages-soft together, and
+ * a write of three with nobody to read them never ends. */
+static pid_t drains(const int pq[2]) {
+    pid_t k = fork();
+    if (k == 0) {
+        char b[512];
+        close(pq[1]);
+        while (read(pq[0], b, sizeof b) > 0) { }
+        _exit(0);
+    }
+    return k;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char altstack[65536];
@@ -326,11 +341,13 @@ int main(void) {
            vma_start((unsigned long)x5) != (unsigned long)x5);
     char *x6 = grows_at(base - 2304 * MB, 64);
     if (!x6 || pipe(pq)) return 1;
+    k = drains(pq);
     n = write(pq[1], x6 - 3 * PG, 3 * PG);
     printf("write from the hole to a pipe: %zd, start moved: %d\n", n,
            vma_start((unsigned long)x6) == (unsigned long)x6 - 3 * PG);
     close(pq[0]);
     close(pq[1]);
+    waitpid(k, NULL, 0);
     char *x7 = grows_at(base - 2432 * MB, 64);
     if (!x7) return 1;
     memset(x7, 9, 64 * PG);

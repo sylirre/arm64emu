@@ -30,11 +30,10 @@ mkdir -p build/tests/arm64emu/chroot/asm build/tests/arm64emu/chroot/c build/tes
 # nobody (procsynth_stat); and it cannot make another one (personality).
 #
 # What a busy machine does to those that run alone: pathrace and sigsvc want
-# so much done in a time; c/personality asks for a thread that has only just
-# been joined, whose /proc entry may be gone or not; and xsession does not wait
-# for the session it looks for, unless the program's name is arm64emu.
+# so much done in a time; and xsession does not wait for the session it looks
+# for, unless the program's name is arm64emu.
 WANT_HOST=" c/ifhwaddr c/ifreq c/nnptask c/prctl fakeid fixture/forklock fixture/netns_ack fixture/personality fixture/procsynth_stat seccomp-mimic "
-WANT_ALONE=" c/personality fixture/pathrace fixture/sigsvc xsession "
+WANT_ALONE=" fixture/pathrace fixture/sigsvc xsession "
 . tests/arm64emu/select.sh
 want_elsewhere fpconsist              # run_consist.sh's
 

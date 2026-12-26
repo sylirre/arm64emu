@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/select.h>
 #include <sys/syscall.h>
@@ -80,10 +81,19 @@ static void *t1_fn(void *arg) {
     return NULL;
 }
 
+/* Until joined thread `tid` is gone. pthread_join returns when the thread's
+ * last word in memory is said, and the kernel has yet to do away with it: until
+ * then /proc has it, as a task with no memory, whose personality is root's to
+ * read (EACCES). No signal finds one that is gone. */
+static void wait_gone(long tid) {
+    for (int i = 0; i < 20000 && syscall(SYS_tgkill, getpid(), tid, 0) == 0; i++)
+        usleep(1000);
+}
+
 /* STICKY_TIMEOUTS: the timeout a ppoll/pselect6 was given comes back as it
  * was given, and a stop/continue during the wait is EINTR, not a restart.
  * Raw syscalls: a libc hands the kernel a copy of the timespec. */
-static void sticky(const char *lab) {
+static void sticky(const char *lab, int is) {
     int fds[2];
     if (pipe(fds)) exit(9);
     struct timespec ts = { 0, 30000000 };
@@ -97,19 +107,29 @@ static void sticky(const char *lab) {
     r = syscall(SYS_pselect6, fds[0] + 1, &rs, NULL, NULL, &ts, NULL);
     printf("%s pselect6 r=%ld left=%ld.%09ld\n", lab, r, (long)ts.tv_sec, ts.tv_nsec);
     fflush(stdout);
+    /* The stop comes again until the wait is over: the first may be early for
+     * it, or late, on a busy machine. */
+    volatile int *over = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (over == MAP_FAILED) exit(9);
     pid_t me = getpid(), kid = fork();
     if (kid == 0) {
-        usleep(100000);
-        kill(me, SIGSTOP);
-        usleep(100000);
-        kill(me, SIGCONT);
+        do {
+            usleep(100000);
+            kill(me, SIGSTOP);
+            usleep(100000);
+            kill(me, SIGCONT);
+        } while (!*over);
         _exit(0);
     }
-    ts.tv_sec = 1; ts.tv_nsec = 0;
+    ts.tv_sec = is ? 20 : 1; ts.tv_nsec = 0;
     errno = 0;
     r = syscall(SYS_ppoll, &pf, 1, &ts, NULL, 8);
-    printf("%s ppoll across a stop r=%ld errno=%d\n", lab, r, r < 0 ? errno : 0);
+    int e = errno;
+    *over = 1;
+    printf("%s ppoll across a stop r=%ld errno=%d\n", lab, r, r < 0 ? e : 0);
     waitpid(kid, NULL, 0);
+    munmap((void *)over, 4096);
     close(fds[0]);
     close(fds[1]);
 }
@@ -203,6 +223,7 @@ int main(int argc, char **argv) {
     char p[96];
     snprintf(p, sizeof p, "/proc/self/task/%ld/personality", t1_tid);
     printf("main reads t1 %s\n", rd(p, b));
+    wait_gone(t2_tid);
     snprintf(p, sizeof p, "/proc/%d/task/%ld/personality", (int)getpid(), t2_tid);
     printf("main reads exited t2 %s\n", rd(p, b));
     printf("self still %s\n", rd("/proc/self/personality", b));
@@ -220,9 +241,9 @@ int main(int argc, char **argv) {
     }
     waitpid(kid, NULL, 0);
 
-    sticky("plain");
+    sticky("plain", 0);
     personality(P_C | STICKY_TIMEOUTS);
-    sticky("sticky");
+    sticky("sticky", 1);
     personality(P_C);
 
     other_process();
