@@ -262,29 +262,11 @@ int cng_l2s_statx(const char *host, void *statxbuf, unsigned mask,
     return 1;
 }
 
-/* "/proc/self/fd/<fd>" (cng_g_fd_dir) into `link` (>= 40). */
-static void fd_link(long fd, char *link, size_t sz) {
-    char *p = link, *end = link + sz - 1;
-    p += cng_strlcpy(p, cng_g_fd_dir, (size_t)(end - p) + 1);
-    *p++ = '/';
-    /* int arg: the x-register's top half may be dirty (glibc). */
-    unsigned v = (unsigned)(int)fd;
-    char tmp[12];
-    int n = 0;
-    do {
-        tmp[n++] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    while (n > 0 && p < end)
-        *p++ = tmp[--n];
-    *p = '\0';
-}
-
 /* If /proc/self/fd/<fd> names a data file, yield the group's live count.
  * Returns 1 (*count filled, floored to 1) or 0. */
 static int l2s_fd_count(long fd, unsigned long *count) {
     char link[64], path[CNG_PATH_MAX];
-    fd_link(fd, link, sizeof link);
+    cng_own_fd(fd, link, sizeof link);
     long n = cng_pin_readlink(link, path, sizeof path - 1);
     if (n < 0)
         return 0;
@@ -296,7 +278,7 @@ static int l2s_fd_count(long fd, unsigned long *count) {
  * listing has to fall back to the path-based machinery. */
 static int l2s_fd_dir(long fd, char *out, size_t sz) {
     char link[64];
-    fd_link(fd, link, sizeof link);
+    cng_own_fd(fd, link, sizeof link);
     long n = cng_pin_readlink(link, out, sz - 1);
     if (n <= 0)
         return -1;

@@ -129,14 +129,15 @@ int cng_sun_needed(const void *addr, long alen) {
  * forked.
  *
  * So the binder records what the guest bound, and the spelling's pid is the
- * binder's own and its directory descriptor kept open in it for as long as
- * the socket is: no other binding of the process is spelled the same while
- * this one lasts, and "/proc/<pid>/fd/<n>" is a link any process of the same
- * user can read back to the host directory -- in the host's /proc, not in
- * the guest's. The descriptor is held in the band beside the held rootfs
- * (held.h): the guest does not have it, nor its /proc entry, past an exec
- * too, and its number is the one the address spells for good -- a guest
- * that takes the number (dup3) has it given up, and the record is told.
+ * binder's own (or the binding thread's: sun_own_number) and its directory
+ * descriptor kept open in it for as long as the socket is: no other binding of
+ * the process is spelled the same while this one lasts, and
+ * "/proc/<pid>/fd/<n>" is a link any process of the same user can read back to
+ * the host directory -- in the host's /proc, not in the guest's. The
+ * descriptor is held in the band beside the held rootfs (held.h): the guest
+ * does not have it, nor its /proc entry, past an exec too, and its number is
+ * the one the address spells for good -- a guest that takes the number (dup3)
+ * has it given up, and the record is told.
  * Four answers, in the order they are tried on the way out:
  *
  *  - the record this process made as it bound, keyed by the socket's own
@@ -205,11 +206,98 @@ static unsigned long long sock_ino(int fd) {
  * holds, and the descriptors they keep: every one, a record that keeps none
  * (a digest's, one whose number was given up) included, so that its name
  * leaves the registry (cng_procreg_sun_drop) and the table does not grow
- * with sockets long closed. The open sockets are read off /proc/self/fd once
- * (a socket is S_IFSOCK by fstat) into a bounded set; a process with more
- * sockets open than the set holds keeps everything this time, and asks again
- * on its next bind. Only run when there is a record to give back. */
+ * with sockets long closed. The open sockets are read off our fd directory once
+ * -- every thread's, where they do not all share the one table -- (a socket is
+ * S_IFSOCK by fstat) into a bounded set; a process with more sockets open than
+ * the set holds keeps everything this time, and asks again on its next bind.
+ * Only run when there is a record to give back. */
 #define SUN_SWEEP_MAX 256
+struct sun_live {
+    unsigned long long ino[SUN_SWEEP_MAX];
+    int n;
+};
+
+/* The next name of digits alone in a directory read with getdents64 (its
+ * number, with *o past it), or -1 at the end of the batch. */
+static long dir_number(const char *buf, long r, long *o) {
+    while (*o + 19 <= r) {
+        unsigned short reclen;
+        memcpy(&reclen, buf + *o + 16, 2);
+        if (reclen == 0 || *o + reclen > r)
+            break;
+        const char *c = buf + *o + 19;
+        *o += reclen;
+        long v = *c ? 0 : -1;
+        for (; *c && v >= 0; c++)
+            v = *c >= '0' && *c <= '9' && v <= 0x7fffffff ? v * 10 + (*c - '0')
+                                                          : -1;
+        if (v >= 0)
+            return v;
+    }
+    return -1;
+}
+
+/* The sockets in the table of descriptors that `dir` lists. 0 where they are
+ * more than there is room for, or cannot be told. */
+static int sun_live_in(const char *dir, struct sun_live *l) {
+    long dfd = sys_openat(CNG_AT_FDCWD, dir,
+                          CNG_O_RDONLY | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
+    if (dfd < 0)
+        return dfd == -ENOENT; /* a thread that is gone has none */
+    char buf[2048];
+    int all = 1;
+    for (long r; all && (r = CNG_SYS(__NR_getdents64, (int)dfd, buf, sizeof buf,
+                                     0, 0, 0)) > 0;) {
+        long o = 0;
+        for (long fd; all && (fd = dir_number(buf, r, &o)) >= 0;) {
+            char st[144], nm[16];
+            cng_snprintf(nm, sizeof nm, "%d", (int)fd);
+            if (CNG_SYS(__NR_newfstatat, (int)dfd, (long)nm, (long)st, 0, 0,
+                        0) != 0 ||
+                (*(unsigned *)(st + 16) & 0170000) != 0140000)
+                continue;
+            unsigned long long ino = *(unsigned long long *)(st + 8);
+            int k = 0; /* two threads may well share the one table */
+            while (k < l->n && l->ino[k] != ino)
+                k++;
+            if (k < l->n)
+                continue;
+            if (k == SUN_SWEEP_MAX)
+                all = 0;
+            else
+                l->ino[l->n++] = ino;
+        }
+    }
+    sys_close((int)dfd);
+    return all;
+}
+
+/* ...in every table the process has: its one, or each thread's. */
+static int sun_live_all(struct sun_live *l) {
+    char dir[48];
+    l->n = 0;
+    if (!cng_own_split()) {
+        cng_own_name("fd", dir, sizeof dir);
+        return sun_live_in(dir, l);
+    }
+    long tfd = sys_openat(CNG_AT_FDCWD, "/proc/self/task",
+                          CNG_O_RDONLY | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
+    if (tfd < 0)
+        return 0;
+    char buf[2048];
+    int all = 1;
+    for (long r; all && (r = CNG_SYS(__NR_getdents64, (int)tfd, buf, sizeof buf,
+                                     0, 0, 0)) > 0;) {
+        long o = 0;
+        for (long t; all && (t = dir_number(buf, r, &o)) >= 0;) {
+            cng_snprintf(dir, sizeof dir, "/proc/self/task/%d/fd", (int)t);
+            all = sun_live_in(dir, l);
+        }
+    }
+    sys_close((int)tfd);
+    return all;
+}
+
 static void sun_fb_sweep(void) {
     int kept = 0;
     struct cng_tab_iter it;
@@ -218,54 +306,16 @@ static void sun_fb_sweep(void) {
         kept = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == 2;
     if (!kept)
         return;
-    unsigned long long live[SUN_SWEEP_MAX];
-    int n = 0, overflow = 0;
-    long dfd = sys_openat(CNG_AT_FDCWD, "/proc/self/fd",
-                          CNG_O_RDONLY | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
-    if (dfd < 0)
-        return;
-    char buf[4096];
-    for (;;) {
-        long r = CNG_SYS(__NR_getdents64, (int)dfd, buf, sizeof buf, 0, 0, 0);
-        if (r <= 0)
-            break;
-        for (long o = 0; o + 19 <= r;) {
-            unsigned short reclen;
-            memcpy(&reclen, buf + o + 16, 2);
-            if (reclen == 0 || o + reclen > r)
-                break;
-            const char *nm = buf + o + 19;
-            o += reclen;
-            int fd = 0, ok = (nm[0] >= '0' && nm[0] <= '9');
-            for (const char *c = nm; *c && ok; c++) {
-                ok = *c >= '0' && *c <= '9';
-                fd = fd * 10 + (*c - '0');
-            }
-            if (!ok || fd == (int)dfd)
-                continue;
-            char st[144];
-            if (CNG_SYS(__NR_fstat, fd, (long)st, 0, 0, 0, 0) != 0 ||
-                (*(unsigned *)(st + 16) & 0170000) != 0140000)
-                continue;
-            if (n == SUN_SWEEP_MAX) {
-                overflow = 1;
-                break;
-            }
-            live[n++] = *(unsigned long long *)(st + 8);
-        }
-        if (overflow)
-            break;
-    }
-    sys_close((int)dfd);
-    if (overflow)
+    struct sun_live live;
+    if (!sun_live_all(&live))
         return;
     for (struct sun_fb *e = cng_tab_first(&g_sun_fb, &it); e;
          e = cng_tab_next(&g_sun_fb, &it)) {
         if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) != 2)
             continue;
         int open = 0;
-        for (int i = 0; i < n && !open; i++)
-            open = live[i] == e->ino;
+        for (int i = 0; i < live.n && !open; i++)
+            open = live.ino[i] == e->ino;
         if (open)
             continue;
         int st = 2;
@@ -416,6 +466,30 @@ static int sun_pin_form(const char *p, size_t *link) {
     return 1;
 }
 
+/* The number a bind's address names this thread's descriptor table by: the
+ * process's, or the thread's own where that one shows another table or none
+ * (cng_own_apart). /proc is asked for it, which may belong to another pid
+ * namespace than the process and count otherwise -- a guest's that has
+ * unshared its own, say, and is pid 1 there -- and is what the kernel and every
+ * reader go by. */
+static int sun_own_number(void) {
+    int apart = cng_own_apart();
+    char l[48];
+    long n = sys_readlinkat(CNG_AT_FDCWD,
+                            apart ? "/proc/thread-self" : "/proc/self", l,
+                            sizeof l - 1);
+    long num = 0;
+    if (n > 0) {
+        l[n] = '\0'; /* "<pid>", or "<pid>/task/<tid>" */
+        const char *d = strrchr(l, '/');
+        for (d = d ? d + 1 : l; *d >= '0' && *d <= '9' && num <= 0x7fffffff; d++)
+            num = num * 10 + (*d - '0');
+    }
+    if (num > 0 && num <= 0x7fffffff)
+        return (int)num;
+    return (int)(apart ? sys_gettid() : sys_getpid());
+}
+
 int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
                int follow) {
     x->applied = 0;
@@ -564,8 +638,9 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
         return 1;
     }
     if (!follow) {
-        /* bind: "/proc/<pid>/fd/<n>/<name>", the pid being ours so that any
-         * process can read the directory back (see the readback note). The
+        /* bind: "/proc/<pid>/fd/<n>/<name>", the pid being ours (or this
+         * thread's: sun_own_number) so that any process can read the directory
+         * back (see the readback note). The
          * record is taken first and the directory held in the band for it,
          * <n> being the number it is held at; the record keeps it if the
          * bind succeeds (cng_sun_done), for the binding. Without a record,
@@ -576,7 +651,7 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
         if (e)
             dfd = (int)cng_held_keep(dfd, &e->pfd);
         size_t n = cng_snprintf(out + SUN_HDR, SUN_PATH_MAX, "/proc/%d/fd/%d/%s",
-                                (int)sys_getpid(), dfd, pin.name);
+                                sun_own_number(), dfd, pin.name);
         cng_unpin(&pin);
         if (n >= SUN_PATH_MAX) {
             sun_fb_drop(e, dfd);
@@ -699,9 +774,11 @@ void cng_sun_out(int fd, void *addr, long *alen) {
             for (q += 4; *q >= '0' && *q <= '9'; q++)
                 if (bfd <= 0x7fffffff)
                     bfd = bfd * 10 + (*q - '0');
-            if (bpid > 0 && bpid <= 0x7fffffff && bfd <= 0x7fffffff &&
-                cng_held_bound((int)bpid, bfd) == 0)
-                return;
+            if (bpid > 0 && bpid <= 0x7fffffff && bfd <= 0x7fffffff) {
+                int binder = cng_procreg_owner((int)bpid); /* a thread's, too */
+                if (cng_held_bound(binder ? binder : (int)bpid, bfd) == 0)
+                    return;
+            }
             long hn = sys_readlinkat(CNG_AT_FDCWD, lk, hdir, sizeof hdir - 1);
             if (hn <= 0)
                 return; /* the binder is gone: nobody's host path, left alone */

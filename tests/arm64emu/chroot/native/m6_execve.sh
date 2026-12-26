@@ -283,6 +283,35 @@ else
             printf '       kernel: %s\n       guest : %s\n' "$te_k" "$te_g"
         fi
     done
+    # ...and by a thread its maker has only just made, being still in the
+    # clone: a program that execs from a thread as the first thing it does. The
+    # leader has SIGSYS held off there (thread.c), and was taken for one that
+    # cannot be reached -- told to die, which it did as soon as it could, and
+    # the program ran on the other thread: not the leader, its /proc/self a
+    # zombie's, and a second late, since a zombie was only looked for once a
+    # second. A tracer holds the maker in each of its clones (dtstall.c, -p).
+    if ! guest_cc "$TED/dtstall" tests/arm64emu/chroot/native/guests/dtstall.c; then
+        skip "execve by a thread just made: could not build tests/arm64emu/chroot/native/guests/dtstall.c"
+    else
+        te_k=$(cd "$TED/bin" && emu_t 60 ./threadexec nonleader 2>/dev/null)
+        # shellcheck disable=SC2086  # $ARM64EMU_NATIVE_GUEST_BINDS is a deliberately split arg list
+        te_g=$(emu_t 120 "$TED/dtstall" -p 300 "$ARM64EMU_NATIVE_BIN" chroot --native $ARM64EMU_NATIVE_GUEST_BINDS "$TED" /bin/threadexec nonleader 2>/dev/null)
+        case "$te_g" in
+        SKIP:*)
+            skip "execve by a thread just made: ${te_g#SKIP: }"
+            ;;
+        *)
+            if [ -n "$te_k" ] && [ "$te_k" = "$te_g" ]; then
+                pass=$((pass + 1))
+                printf '  ok   execve by a thread its maker is still making matches the kernel (%s)\n' "$te_g"
+            else
+                fail=$((fail + 1))
+                printf '  FAIL execve by a thread its maker is still making diverges from the kernel\n'
+                printf '       kernel: %s\n       guest : %s\n' "$te_k" "$te_g"
+            fi
+            ;;
+        esac
+    fi
     # ...and the waits themselves still behave as the kernel's: the mask the
     # call installs is in force for the wait, the caller's own mask is back
     # afterwards, the result and errno are the kernel's, a full mask still

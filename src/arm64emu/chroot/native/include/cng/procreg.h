@@ -161,6 +161,18 @@ void cng_procreg_set_held(unsigned held1);
  * none, no entry, or a pid the host has reused. */
 int cng_procreg_held(int pid, unsigned *word);
 
+/* Our main thread has called exit(2) and others go on: said of us until an
+ * exec, whose program has a main thread again. */
+void cng_procreg_set_ended(void);
+
+/* Has guest process `pid`'s main thread ended -- that way, or with the whole
+ * process, which waits to be reaped? What a kernel shows of the process is then
+ * what a zombie has: no memory, no descriptors, no directory, while the
+ * registry still holds the program's. Said once the host has it as one, not
+ * while the thread is still on its way out: what the monitor stops answering
+ * for it, the host's links and files answer. */
+int cng_procreg_ended(int pid);
+
 /* The names bound pathname sockets were bound as, for every process of the
  * registry (procreg.c, struct sun_name; unixsock.c reads them back): `addr`
  * the address the kernel keeps, `name` what the guest bound, neither
@@ -252,6 +264,9 @@ int cng_procreg_args(int pid, struct cng_procargs *out);
  * Shared with broker.c, which has no other way to tell a live guest from a dead
  * one. */
 u64 cng_proc_starttime(int pid, int *zombie_out);
+
+/* Is host task `tid` itself a zombie, a main thread's others going on or not? */
+int cng_proc_zombie(int tid);
 
 /* The thread group host task `tid` belongs to (its Tgid: line), or -1 if it is
  * gone or /proc is unreadable. */

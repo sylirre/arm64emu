@@ -104,7 +104,7 @@ static const int path_syscalls[] = {
      * the import, in the dispatcher. */
     __NR_pidfd_getfd,
     /* unshare: for CLONE_FILES, after which a thread's descriptors are no
-     * more the ones /proc/self/fd shows (cng_fd_table_split). */
+     * more the ones /proc/self/fd shows (cng_own_table). */
     __NR_unshare,
 };
 

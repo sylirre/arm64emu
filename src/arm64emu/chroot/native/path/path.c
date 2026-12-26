@@ -422,7 +422,7 @@ static int canon_host_root(char *dst, size_t dstsz, const char *src) {
     long fd = sys_openat(CNG_AT_FDCWD, src, CNG_O_PATH | CNG_O_CLOEXEC, 0);
     if (fd >= 0) {
         char link[40], real[CNG_PATH_MAX];
-        cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, (int)fd);
+        cng_own_fd(fd, link, sizeof link);
         long n = sys_readlinkat(CNG_AT_FDCWD, link, real, sizeof real - 1);
         int named = 0;
         if (n > 0 && (size_t)n < sizeof real && real[0] == '/') {

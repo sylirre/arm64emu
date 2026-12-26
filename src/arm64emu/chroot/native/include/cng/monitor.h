@@ -515,19 +515,66 @@ int cng_resolve_parent(const char *path, char *out, size_t sz);
  * where there is none. */
 long cng_ro_bind(const char *host);
 
-/* The fd behind a host path that names one of this process's own descriptors
- * ("/proc/self/fd/<n>" and its thread-self / own-pid spellings), else -1. */
+/* The fd behind a host path that names one of the calling thread's own
+ * descriptors ("/proc/self/fd/<n>" and its thread-self / own-pid spellings, a
+ * thread's number among them), else -1: not for the ended main thread's, which
+ * has none, nor for a table that is another thread's own. */
 int cng_proc_self_fd(const char *host);
 
-/* Where a descriptor of the calling thread's is named by path: "/proc/self/fd".
- * That is the table of the process's main thread, which every other thread
- * shares unless it was made without CLONE_FILES or has unshared it: once there
- * is such a thread (cng_fd_table_split), "/proc/thread-self/fd", its own, for
- * them all. A link read in the wrong table would name another file, and the
- * resolver takes that name's word for what it has opened. A kernel before 3.17
- * has no thread-self, and keeps the first. */
-extern const char *volatile cng_g_fd_dir;
-void cng_fd_table_split(void);
+/* What the monitor reads of its own process in the host's /proc, by name.
+ *
+ * "/proc/self" is the process's main thread, whichever thread asks, and what
+ * is under it is that one's: its descriptors, its directory, its memory. The
+ * other threads' are the same ones only as long as they share them -- one made
+ * without CLONE_FILES, or that has unshared them, has a table of its own, and
+ * a link read in the wrong table names another file, where the resolver takes
+ * that name's word for what it has opened -- and as long as the main thread is
+ * there: one that calls exit(2) while others run (main() ending in
+ * pthread_exit) is a zombie from then on, with nothing left, and no name under
+ * /proc/self leads anywhere.
+ *
+ * So each thread names its own entries: under "/proc/<tid>", which the kernel
+ * finds for a thread as it does for a process, and at no more cost than the
+ * walk through self's link -- or, where the /proc here belongs to another pid
+ * namespace than the process and numbers it otherwise, under
+ * "/proc/thread-self" (3.17). That is from the first thread the process makes
+ * (cng_own_threads, called before there is one, so no name is in use at the
+ * change); a process of one thread, as a fork child is one, goes by
+ * "/proc/self".
+ *
+ * cng_own_name puts "<the directory>/<leaf>" into `out`, cng_own_fd the link of
+ * descriptor `fd`: names for a call made there and then, by this thread. */
+void cng_own_name(const char *leaf, char *out, size_t sz);
+void cng_own_fd(long fd, char *out, size_t sz);
+void cng_own_threads(void);
+
+/* A thread has a descriptor table of its own from here on: cng_own_split says
+ * whether one has. The main thread has called exit(2) and is about to go, others
+ * staying: cng_own_ended says whether it has gone, the zombie a kernel leaves of
+ * it being there (cng_proc_ended has the use). The calling thread is the only
+ * one, a fork child's or an exec's, which is a process with a main thread
+ * again. */
+void cng_own_table(void);
+int cng_own_split(void);
+void cng_own_leader_exits(void);
+int cng_own_ended(void);
+void cng_own_alone(void);
+
+/* May "/proc/self/fd" show another table than the calling thread's: one of its
+ * own, or none, the main thread's being gone or going? */
+int cng_own_apart(void);
+
+/* The task whose entries a canonical /proc name is among: the main thread's for
+ * "self" and for a process's number, the caller's for "thread-self", a thread's
+ * for its own number and below "task/<tid>/". 0 where it is under none. */
+int cng_proc_task(const char *canon);
+
+/* ...and has that one ended: is it a zombie, the main thread of a process whose
+ * others go on, or a whole process's waiting to be reaped? What there is to
+ * read under the name is then the kernel's to say -- nothing, in a way of its
+ * own for each file, and links that lead nowhere -- where the monitor would
+ * answer for the program that is still running, or that was. */
+int cng_proc_ended(const char *canon);
 
 /* Which route a scoped openat2 (RESOLVE_BENEATH / RESOLVE_IN_ROOT) has to take
  * for `dirfd`: 1 when the guest's own namespace has something to say under that

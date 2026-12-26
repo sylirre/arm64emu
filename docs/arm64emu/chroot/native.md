@@ -923,12 +923,31 @@ handler asks the kernel with a call only the filter in question traps.
   pin is then held by a process forked for it, whose copy of the table has
   room, and reached through that one's `/proc/<pid>/fd` (`monitor/pin.c`, "a
   full table"). An `openat` with one free number gets it.
-- `/proc/self/fd` is the table of the process's *first* thread → where a thread
-  has one of its own (a clone without `CLONE_FILES`, `unshare(CLONE_FILES)`),
-  every descriptor of ours is named by `/proc/thread-self/fd` from then on
-  (`cng_g_fd_dir`). A link read in the wrong table would name another file, and
-  the resolver believes it.
-- The guest's buffers are copied by `process_vm_readv`/`writev` on our own pid,
+- `/proc/self` is the process's *main* thread, whichever thread asks. A thread
+  can have a descriptor table of its own (a clone without `CLONE_FILES`,
+  `unshare(CLONE_FILES)`), and a link read in the wrong table names another
+  file, where the resolver believes it; and the main thread can be gone while
+  others run on (`main()` ending in `pthread_exit`), a zombie from then on, for
+  which nothing under `/proc/self` leads anywhere → each thread names what it
+  reads of its own process under its own number, `/proc/<tid>`, which the kernel
+  finds for a thread as it does for a process, and sooner than through `self`'s
+  link (`monitor/pin.c`, `cng_own_name`). That is from the first thread the
+  process makes, before it is made (`cng_own_threads`): no name is in use at the
+  change, whatever the main thread does later. Where `/proc` numbers tasks for
+  another pid namespace than the process's, it is `/proc/thread-self`.
+- The main thread that ends so is the host's own zombie, in the tier: what
+  `/proc` says of it, a kernel says → the views written for the process
+  (`cmdline`, `maps`, `mounts`, the `exe`, `cwd` and `root` links, ...) are not
+  for its names any more, which are left to the host once it has the thread as
+  a zombie, and not a moment sooner: its `root` link leads out of the rootfs
+  until then (`cng_proc_ended`). The registry carries it for the other
+  processes (`struct proc_ent`, `ended`). An `execve` made by a thread after
+  that has no main thread to run on (above), and the new program runs on the
+  thread that made it: it works, but its tid is not its pid, and `/proc/self` is
+  still the zombie's for what the host answers there (`fd`, `maps`, `status`).
+- The guest's buffers are copied by `process_vm_readv`/`writev` on ourselves --
+  by the calling thread's number, since the process's finds no memory once its
+  main thread has ended, and every path was `EFAULT` then --
   which is GUP, and since 6.5 (6.1.37 of the 6.1 series) that grows no stack →
   a buffer in the part of its stack a guest has not reached yet would be
   `EFAULT`, where a system call's own copy grows the stack over it. The byte

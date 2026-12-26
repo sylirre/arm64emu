@@ -144,7 +144,9 @@ void cng_close_cloexec(void) {
      * stay: the program after the exec is the same session's, the numbers
      * the same in its filter, and its bindings still bound. */
     cng_stash_drop_all();
-    long dfd = sys_openat(CNG_AT_FDCWD, cng_g_fd_dir,
+    char dir[40];
+    cng_own_name("fd", dir, sizeof dir);
+    long dfd = sys_openat(CNG_AT_FDCWD, dir,
                           CNG_O_RDONLY | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
     if (dfd < 0) {
         cloexec_scan();
@@ -463,10 +465,13 @@ static long exec_args_take(struct exec_args *a, const char *path, char **argv,
  *    The leader kills the rest, maps the images, runs the commit and enters
  *    the new program from its own signal frame — so the program that comes
  *    out of the exec runs on the leader, tid == pid, with the requester's
- *    signal mask, exactly as the kernel arranges it. A leader that cannot be
- *    reached (a zombie: it called pthread_exit) or that has SIGSYS blocked
- *    is not handed anything, and the requester carries the exec itself: the
- *    old shape, one divergence (its tid), no hang.
+ *    signal mask, exactly as the kernel arranges it. One that has SIGSYS
+ *    held off for the moment, in the middle of a clone, takes it when that is
+ *    over. A leader that cannot be reached (a zombie: it called pthread_exit)
+ *    or that keeps SIGSYS blocked is not handed anything, or not for longer
+ *    than a couple of seconds, and the requester carries the exec itself: the
+ *    old shape, one divergence (its tid, and with it a /proc/self that is the
+ *    zombie's), no hang.
  *
  * One exec at a time per process (g_exec_claim, the exec'ing thread's tid): a
  * second thread reaching execve while one is in flight is one the first will
@@ -813,7 +818,8 @@ static int task_unreachable(long tid) {
  * lists it.
  *
  * What cannot take the request is not waited for forever: a zombie (see
- * task_state), or a thread that keeps SIGSYS blocked — qemu-user's own
+ * task_state; the group's leader, which becomes one by taking it, is looked
+ * at every round), or a thread that keeps SIGSYS blocked — qemu-user's own
  * threads, or a signal frame the guest edited — is given up on after a
  * second, and the exec then proceeds beside it, which is what every exec did
  * before. Those are kept apart (g_dt_left) so as not to be told again or
@@ -934,12 +940,16 @@ static long dt_round(long pid, long me, int mark, int first, int grace,
                 tid = tid * 10 + (*nm - '0');
             if (tid == me || dt_left(tid))
                 continue;
-            if (mark) {
+            /* The leader that has died is there all the same, a zombie for as
+             * long as the process lives, and a signal 0 finds it like any
+             * live thread: waiting for the next mark to see it took every
+             * such exec a second, and far longer where a round is slow. */
+            if (mark || tid == pid) {
                 int st = task_state(tid);
                 if (st == TASK_NONE)
                     continue;
                 if (st == TASK_ZOMBIE ||
-                    (st == TASK_BLOCKED && !first &&
+                    (mark && st == TASK_BLOCKED && !first &&
                      !cng_thread_unsettled(tid) && task_unreachable(tid))) {
                     dt_leave(tid);
                     continue;
@@ -1033,9 +1043,16 @@ static void cng_dethread(void) {
 }
 
 /* Is the group leader a thread that could carry an exec: alive, not a zombie
- * (main() returned into pthread_exit), able to take a SIGSYS right now? */
+ * (main() returned into pthread_exit)? One with SIGSYS held off counts: that
+ * is a leader in the middle of a clone, as often as not the one that made the
+ * thread asking, whose program execs as the first thing it does -- and the
+ * request waits for its mask to come back, as the asker does (execve_core).
+ * Taken for one that cannot, it was killed instead, and the new program ran
+ * on the other thread: gettid() not getpid(), and /proc/self a zombie's, with
+ * no exe, no descriptors and no maps. */
 static int leader_reachable(void) {
-    return task_state(sys_getpid()) == TASK_LIVE;
+    int st = task_state(sys_getpid());
+    return st == TASK_LIVE || st == TASK_BLOCKED;
 }
 
 /* Emulation body: resolve the target (shebang-aware), plan the program and its
@@ -2449,7 +2466,11 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
             if (CNG_SYS(__NR_fstat, dirfd, (long)lst, 0, 0, 0, 0) == 0 &&
                 (*(unsigned *)(lst + 16) & 0170000) == 0120000)
                 return -ELOOP;
-            cng_snprintf(fdpath, sizeof fdpath, "%s/%d", cng_g_fd_dir, dirfd);
+            /* A name for the next program too, which is told it where this
+             * is a script's: no thread's number, as this one ends with the
+             * exec. */
+            cng_snprintf(fdpath, sizeof fdpath, "/proc/%s/fd/%d",
+                         cng_own_apart() ? "thread-self" : "self", dirfd);
             path = fdpath;
             dirfd = CNG_AT_FDCWD;
         }

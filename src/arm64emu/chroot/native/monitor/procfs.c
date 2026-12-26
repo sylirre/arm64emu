@@ -1017,7 +1017,7 @@ static void pf_track(int fd, int kind) {
  * an fd table that is full). */
 static long synth_reopen(int fd, long oflags) {
     char link[40];
-    cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, fd);
+    cng_own_fd(fd, link, sizeof link);
     return sys_openat(CNG_AT_FDCWD, link, oflags | CNG_O_CLOEXEC, 0);
 }
 
@@ -1342,7 +1342,7 @@ static unsigned long store_tag(int fd, unsigned long dev) {
     if (dev != g_store_dev || store_on() <= 0)
         return 0;
     char link[40], tgt[CNG_PATH_MAX];
-    cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, fd);
+    cng_own_fd(fd, link, sizeof link);
     long n = sys_readlinkat(CNG_AT_FDCWD, link, tgt, sizeof tgt - 1);
     size_t dl = strlen(g_store);
     if (n <= 0 || (size_t)n <= dl + 1 + STORE_HEAD_LEN)
@@ -1785,10 +1785,9 @@ static int synth_kind(const char *canon, char *host, size_t hsz, int *pid,
         /* One that has exited and waits to be reaped has no memory and no
          * mounts to describe any more, and the kernel refuses each such file in
          * a way of its own; what the registry still holds is the program that
-         * was. */
-        int zombie = 0;
-        if (kind && kind != PF_STATUS && *pid != (int)sys_getpid() &&
-            cng_proc_starttime(*pid, &zombie) && zombie)
+         * was. Nor has a main thread that has ended while others run on, whose
+         * files the process's own are: theirs are still what they were. */
+        if (kind && kind != PF_STATUS && cng_proc_ended(canon))
             return 0;
         /* Where the kernel's own record was pointed at the guest's strings, its
          * cmdline and environ are the guest's — read at read time, under its
@@ -1809,7 +1808,9 @@ static int synth_kind(const char *canon, char *host, size_t hsz, int *pid,
             kernel_record(*pid))
             return 0;
     } else if (!strcmp(canon, "/proc/mounts")) {
-        kind = PF_MOUNTS; /* where the /etc/mtab symlink usually lands */
+        /* Where the /etc/mtab symlink usually lands; self/mounts, by another
+         * name. */
+        kind = cng_own_ended() ? 0 : PF_MOUNTS;
     } else if (!strcmp(canon, "/proc/loadavg")) {
         kind = PF_LOADAVG;
     } else if (!strcmp(canon, "/proc/uptime")) {
@@ -1923,8 +1924,11 @@ int cng_procfs_open(const char *canon, long gflags, long *ret) {
     int rc = 0;
     switch (kind) {
     case PF_CMDLINE:
-    case PF_ENVIRON:
-        if (put_live((int)fd, pid, kind, &snap.args) < 0) {
+    case PF_ENVIRON: {
+        /* Another process's memory through the task the name is of: the main
+         * thread's number finds none once that has ended. */
+        int via = pid == (int)sys_getpid() ? pid : cng_proc_task(canon);
+        if (put_live((int)fd, via, kind, &snap.args) < 0) {
             if (kind == PF_CMDLINE)
                 cng_write_all((int)fd, snap.cmd, snap.cmd_len);
             else
@@ -1936,6 +1940,7 @@ int cng_procfs_open(const char *canon, long gflags, long *ret) {
             sys_ftruncate((int)fd, 0);
         }
         break;
+    }
     case PF_AUXV:
         cng_write_all((int)fd, snap.auxv, snap.auxv_len);
         break;
@@ -2054,7 +2059,7 @@ static int synth_name_at(long dirfd, const char *path, char *out, size_t sz) {
 
 static int synth_name_of(int fd, char *out, size_t sz) {
     char link[40];
-    cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, fd);
+    cng_own_fd(fd, link, sizeof link);
     return synth_name_at(CNG_AT_FDCWD, link, out, sz);
 }
 
@@ -2257,9 +2262,9 @@ static int owner_pid(long dirfd, const char *path) {
     if (!path || path[0] != '/') {
         char link[40], tgt[CNG_PATH_MAX];
         if (dirfd == CNG_AT_FDCWD && path && path[0])
-            cng_strlcpy(link, "/proc/self/cwd", sizeof link);
+            cng_own_name("cwd", link, sizeof link);
         else
-            cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, (int)dirfd);
+            cng_own_fd(dirfd, link, sizeof link);
         long k = sys_readlinkat(CNG_AT_FDCWD, link, tgt, sizeof tgt - 1);
         if (k <= 0)
             return 0;
@@ -2340,7 +2345,7 @@ int cng_procfs_owner_statx(long dirfd, const char *path, void *statx) {
  * name that is the host's own, since an O_PATH open is left to the kernel. */
 static int fd_proc_name(int fd, char *out, size_t sz) {
     char link[40];
-    cng_snprintf(link, sizeof link, "%s/%d", cng_g_fd_dir, fd);
+    cng_own_fd(fd, link, sizeof link);
     long n = sys_readlinkat(CNG_AT_FDCWD, link, out, sz - 1);
     if (n <= 0)
         return 0;
@@ -2501,13 +2506,13 @@ void cng_set_comm(const char *execfn) {
 static int g_mm_map = -1;
 int cng_g_mm_map_deny = 0;
 
-/* Our own /proc/self/stat: f[i] is field i as proc(5) numbers them, for the
+/* Our own stat file: f[i] is field i as proc(5) numbers them, for the
  * fields that are numbers (the state letter and comm come out as 0). Returns 1
  * when fields 1..nf-1 were all there — 45 onwards arrived in 3.5. */
 static int self_stat(unsigned long *f, int nf) {
-    char b[1024];
-    long fd = sys_openat(CNG_AT_FDCWD, "/proc/self/stat",
-                         CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
+    char b[1024], name[40];
+    cng_own_name("stat", name, sizeof name);
+    long fd = sys_openat(CNG_AT_FDCWD, name, CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
     if (fd < 0)
         return 0;
     long n = sys_read((int)fd, b, sizeof b - 1);
@@ -2546,7 +2551,7 @@ static int self_stat(unsigned long *f, int nf) {
  * it is, never that name (execve.c, sweep_kernel_vma).
  *
  * The call replaces the whole record, so what is not moved goes back as it is:
- * data and start_brk from /proc/self/stat, brk from brk(0), which is the host
+ * data and start_brk from our own stat, brk from brk(0), which is the host
  * libc's heap. Nothing can move them in between: this runs before the
  * program does, at load or at an emulated execve once its other threads are
  * gone. auxv_size 0 and exe_fd -1 leave those two alone, and are what keeps

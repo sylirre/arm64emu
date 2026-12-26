@@ -439,7 +439,7 @@ static void *thr_start(void *arg) {
     if (!(flags & CNG_CLONE_FS))
         e = CNG_SYS(__NR_unshare, CNG_CLONE_FS, 0, 0, 0, 0, 0);
     if (!e && !(flags & CNG_CLONE_FILES)) {
-        cng_fd_table_split();
+        cng_own_table();
         e = CNG_SYS(__NR_unshare, CNG_CLONE_FILES, 0, 0, 0, 0, 0);
     }
     if (e) {
@@ -562,6 +562,7 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
     unsigned long sys = 1UL << (CNG_SIGSYS - 1), was;
     CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, (long)&sys, (long)&was,
             sizeof sys, 0, 0);
+    cng_own_threads(); /* each names its own in /proc from the first one on */
     __atomic_add_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&g_thr_live, 1, __ATOMIC_SEQ_CST);
     int err = pthread_create(&pt, &attr, thr_start, &s);
@@ -609,9 +610,11 @@ int cng_thread_count(void) {
     return __atomic_load_n(&g_thr_live, __ATOMIC_SEQ_CST);
 }
 
-/* The caller is the only one: an execve's, once it has the process alone. */
+/* The caller is the only one: an execve's, once it has the process alone, and
+ * a fork child's. */
 void cng_thread_alone(void) {
     __atomic_store_n(&g_thr_live, 1, __ATOMIC_SEQ_CST);
+    cng_own_alone();
 }
 
 int cng_thread_unwinds(void) {

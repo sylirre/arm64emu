@@ -175,8 +175,9 @@ int cng_maps_walk_perms(int (*fn)(unsigned long lo, unsigned long hi,
                                   const char *perms, const char *path,
                                   void *ctx),
                         void *ctx) {
-    long fd = sys_openat(CNG_AT_FDCWD, "/proc/self/maps",
-                         CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
+    char name[40];
+    cng_own_name("maps", name, sizeof name);
+    long fd = sys_openat(CNG_AT_FDCWD, name, CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
     if (fd < 0)
         return -1;
     char buf[1024], line[MAPS_LINE];

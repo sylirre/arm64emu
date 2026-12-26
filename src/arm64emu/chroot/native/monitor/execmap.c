@@ -224,6 +224,13 @@ int cng_execmap_copied(unsigned long addr, unsigned long len) {
  * 1 yes, -1 no; asked once. */
 static int g_dontunmap_files;
 
+/* Our own memory as a file, or -errno. */
+static long own_mem(void) {
+    char name[40];
+    cng_own_name("mem", name, sizeof name);
+    return sys_openat(CNG_AT_FDCWD, name, CNG_O_RDWR | CNG_O_CLOEXEC, 0);
+}
+
 static int dontunmap_probe(void) {
     unsigned long pg = cng_page_size;
     long mfd = sys_memfd_create("cng-dontunmap", 1 /*MFD_CLOEXEC*/);
@@ -237,8 +244,7 @@ static int dontunmap_probe(void) {
         long q = CNG_SYS(__NR_mremap, p, pg, pg,
                          CNG_MREMAP_MAYMOVE | CNG_MREMAP_DONTUNMAP, 0, 0);
         if (!cng_is_err(q)) {
-            long m = sys_openat(CNG_AT_FDCWD, "/proc/self/mem",
-                                CNG_O_RDWR | CNG_O_CLOEXEC, 0);
+            long m = own_mem();
             char one = 1;
             if (m >= 0 && sys_pwrite64((int)m, &one, 1, (long)p) == 1 &&
                 *(volatile char *)p == 1)
@@ -261,9 +267,7 @@ long cng_execmap_dontunmap(unsigned long old, unsigned long len,
         v = dontunmap_probe();
         __atomic_store_n(&g_dontunmap_files, v, __ATOMIC_RELEASE);
     }
-    long m = v > 0 ? sys_openat(CNG_AT_FDCWD, "/proc/self/mem",
-                                CNG_O_RDWR | CNG_O_CLOEXEC, 0)
-                   : -1;
+    long m = v > 0 ? own_mem() : -1;
     if (m < 0) {
         if (cng_g_debug)
             cng_dprintf(2, "[cng] mremap %lx+%lu DONTUNMAP of a loader copy ->"

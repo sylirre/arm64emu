@@ -6,6 +6,7 @@
 #include "cng/held.h"
 #include "cng/monitor.h"
 #include "cng/path.h"
+#include "cng/procreg.h"
 #include "cng/rt.h"
 #include "cng/syscall.h"
 #include "cng/uapi.h"
@@ -102,16 +103,86 @@ static unsigned fd_mode(int fd) {
     return *(unsigned *)(st + ST_MODE_OFF);
 }
 
-const char *volatile cng_g_fd_dir = "/proc/self/fd";
+/* ---- this thread's own names in /proc (monitor.h) ------------------------ */
 
-void cng_fd_table_split(void) {
-    if (CNG_SYS(__NR_faccessat, CNG_AT_FDCWD, "/proc/thread-self/fd", 0, 0, 0,
-                0) == 0)
-        cng_g_fd_dir = "/proc/thread-self/fd";
+enum { OWN_SELF, OWN_TID, OWN_THREAD };
+static int g_own_how;   /* changes only while the process has one thread */
+static int g_own_split; /* a thread has a descriptor table of its own */
+static int g_own_ended; /* the main thread: 1 on its way out (exit(2)), 2 seen
+                         * to be a zombie */
+
+void cng_own_threads(void) {
+    if (__atomic_load_n(&g_own_how, __ATOMIC_RELAXED) != OWN_SELF)
+        return;
+    /* What /proc numbers this process, against what the process goes by. */
+    char me[16], self[16];
+    cng_snprintf(me, sizeof me, "%d", (int)sys_getpid());
+    long n = sys_readlinkat(CNG_AT_FDCWD, "/proc/self", self, sizeof self - 1);
+    self[n > 0 ? n : 0] = '\0';
+    int how = OWN_SELF;
+    if (strcmp(me, self) == 0)
+        how = OWN_TID;
+    else if (CNG_SYS(__NR_faccessat, CNG_AT_FDCWD, "/proc/thread-self/fd", 0, 0,
+                     0, 0) == 0)
+        how = OWN_THREAD;
+    __atomic_store_n(&g_own_how, how, __ATOMIC_RELEASE);
 }
 
-static void fd_link(int fd, char *out, size_t sz) {
-    cng_snprintf(out, sz, "%s/%d", cng_g_fd_dir, fd);
+void cng_own_name(const char *leaf, char *out, size_t sz) {
+    int how = __atomic_load_n(&g_own_how, __ATOMIC_RELAXED);
+    if (how == OWN_TID)
+        cng_snprintf(out, sz, "/proc/%ld/%s", sys_gettid(), leaf);
+    else
+        cng_snprintf(out, sz, "/proc/%s/%s",
+                     how == OWN_THREAD ? "thread-self" : "self", leaf);
+}
+
+/* The number is an int: glibc passes it in a w-register and may leave the
+ * x-register's top half dirty, so it is truncated. A negative one is no
+ * descriptor and names no such file, but it has to spell as one: the digits of
+ * -100 without the sign made "/proc/self/fd/0", so AT_FDCWD arrived at the
+ * caller as *stdin*. The sign makes it a path that does not exist, the only
+ * honest answer there is for one. */
+void cng_own_fd(long fd, char *out, size_t sz) {
+    char leaf[16];
+    cng_snprintf(leaf, sizeof leaf, "fd/%d", (int)fd);
+    cng_own_name(leaf, out, sz);
+}
+
+void cng_own_table(void) {
+    __atomic_store_n(&g_own_split, 1, __ATOMIC_RELEASE);
+}
+
+int cng_own_split(void) {
+    return __atomic_load_n(&g_own_split, __ATOMIC_ACQUIRE);
+}
+
+void cng_own_leader_exits(void) {
+    __atomic_store_n(&g_own_ended, 1, __ATOMIC_SEQ_CST);
+    cng_procreg_set_ended();
+}
+
+int cng_own_ended(void) {
+    int e = __atomic_load_n(&g_own_ended, __ATOMIC_ACQUIRE);
+    if (e == 1 && cng_proc_zombie((int)sys_getpid())) {
+        e = 2;
+        __atomic_store_n(&g_own_ended, e, __ATOMIC_RELEASE);
+    }
+    return e == 2;
+}
+
+int cng_own_apart(void) {
+    return (__atomic_load_n(&g_own_ended, __ATOMIC_ACQUIRE) ||
+            cng_own_split()) &&
+           sys_gettid() != sys_getpid();
+}
+
+void cng_own_alone(void) {
+    __atomic_store_n(&g_own_split, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_own_ended, 0, __ATOMIC_RELEASE);
+    /* An exec that had no main thread to run on goes on by its own number. */
+    if (sys_gettid() == sys_getpid())
+        __atomic_store_n(&g_own_how, OWN_SELF, __ATOMIC_RELEASE);
 }
 
 /* The host's /proc: a zone the guest cannot put a symlink in, and whose magic
@@ -249,7 +320,7 @@ static long pin_dir(const char *dir) {
     if (fd < 0)
         return fd; /* ENOENT, ENOTDIR, EACCES, ELOOP: the directory's own */
     char lk[32], real[CNG_PATH_MAX];
-    fd_link((int)fd, lk, sizeof lk);
+    cng_own_fd(fd, lk, sizeof lk);
     long rn = sys_readlinkat(CNG_AT_FDCWD, lk, real, sizeof real - 1);
     if (rn > 0 && (size_t)rn < sizeof real) {
         real[rn] = '\0';
@@ -514,7 +585,7 @@ long cng_pin_leaf(struct cng_pin *p, int need_dir) {
         return fd;
     p->leaf = (int)fd;
     cng_ownfd_add(p->leaf);
-    fd_link((int)fd, p->link, sizeof p->link);
+    cng_own_fd(fd, p->link, sizeof p->link);
     return 0;
 }
 
@@ -523,9 +594,9 @@ int cng_pin_spell(const struct cng_pin *p, char *out, size_t sz) {
         return cng_strlcpy(out, p->name, sz) < sz ? 0 : -1;
     if (p->dfd < 0) /* the cwd: the name is already relative to it */
         return cng_strlcpy(out, p->name, sz) < sz ? 0 : -1;
-    return cng_snprintf(out, sz, "%s/%d/%s", cng_g_fd_dir, p->dfd, p->name) < sz
-               ? 0
-               : -1;
+    char dir[40];
+    cng_own_fd(p->dfd, dir, sizeof dir);
+    return cng_snprintf(out, sz, "%s/%s", dir, p->name) < sz ? 0 : -1;
 }
 
 void cng_unpin(struct cng_pin *p) {
@@ -825,7 +896,7 @@ int cng_pin_dac_find(int dirfd, const char *host,
 
 long cng_pin_dac_lend(int fd, unsigned lent) {
     char lk[32];
-    fd_link(fd, lk, sizeof lk);
+    cng_own_fd(fd, lk, sizeof lk);
     long r = CNG_SYS(__NR_fchmodat, CNG_AT_FDCWD, (long)lk, lent, 0, 0, 0);
     if (r != 0)
         sys_close(fd);
@@ -834,7 +905,7 @@ long cng_pin_dac_lend(int fd, unsigned lent) {
 
 void cng_pin_dac_restore(int fd, unsigned orig, unsigned lent) {
     char lk[32];
-    fd_link(fd, lk, sizeof lk);
+    cng_own_fd(fd, lk, sizeof lk);
     if ((fd_mode(fd) & 07777u) == lent)
         CNG_SYS(__NR_fchmodat, CNG_AT_FDCWD, (long)lk, orig, 0, 0, 0);
     sys_close(fd);

@@ -14,10 +14,12 @@
  * faulting — the same move dbg_str makes for the debug log, generalized from a
  * C string to a byte range. Two ways to ask, and the first one that works wins:
  *
- *   process_vm_readv/writev against our own pid. One syscall, no descriptor,
- *   and nothing that can go stale — the kernel copies exactly [p,p+n) and
- *   reports what it managed. Self-access needs no ptrace permission (the mm is
- *   already ours, so mm_access never reaches the check).
+ *   process_vm_readv/writev against ourselves, by the calling thread's number:
+ *   the process's is its main thread's, which has no memory once it has ended
+ *   (ESRCH, others going on). One syscall, no descriptor, and nothing that can
+ *   go stale — the kernel copies exactly [p,p+n) and reports what it managed.
+ *   Self-access needs no ptrace permission (the mm is already ours, so
+ *   mm_access never reaches the check).
  *
  *   a copy through a scratch memfd, for a kernel — or an emulator — without the
  *   pair:
@@ -193,7 +195,7 @@ static long pvm_once(void *own, const void *user, unsigned long n, int write) {
     struct cng_iovec local = {own, n};
     struct cng_iovec remote = {(void *)user, n};
     return CNG_SYS(write ? __NR_process_vm_writev : __NR_process_vm_readv,
-                   sys_getpid(), &local, 1, &remote, 1, 0);
+                   sys_gettid(), &local, 1, &remote, 1, 0);
 }
 
 /* Read the word at `user` in the kernel, as a system call reads its argument:

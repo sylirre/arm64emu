@@ -5715,6 +5715,23 @@ kernel 3.18 (Galaxy S7).
     AArch64 VM on kernel 7.0: no failure. Two rows of M30 need more than their
     60 s on that emulated machine, and are the same when they get it.
 
+- [x] **M127 — a main thread that ends**
+  - A program whose main() ends in pthread_exit and leaves the work to its
+    threads lost every path it named from then on. The monitor reached its own
+    descriptors, maps and memory through /proc/self and the process's number,
+    and both are the main thread's: a zombie's by then, which has none. Each
+    thread goes by its own number now (pin.c, cng_own_name), and what /proc
+    says of such a process is what the kernel says of it, the monitor's views
+    being for one that runs (cng_proc_ended; the registry has it for the other
+    processes). The emulator parks that thread instead, and told everybody it
+    was asleep: this tier, run inside it, waited in an execve for the zombie
+    and did not come back.
+  - A thread that execs as the first thing it does found its maker, the
+    group's leader, still in the clone with SIGSYS held off, and took it for
+    one that cannot be reached: the leader was killed and the program ran on
+    the other thread, its tid not its pid and /proc/self a zombie's. It waits
+    for the leader's mask to come back now (m6, dtstall -p). And a leader that
+    died of an exec was noticed once a second; now in the next round.
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

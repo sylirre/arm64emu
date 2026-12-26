@@ -29,6 +29,9 @@ struct proc_ent {
     struct cng_procids ids;         /* who it is to a socket peer */
     u32 ngroups;                    /* ...and its supplementary groups */
     u32 groups[CNG_PROCREG_GROUPS];
+    u32 ended; /* its main thread has called exit(2), others going on
+                * (cng_procreg_ended): one word, stored and read without the
+                * lock, as held1 is */
 };
 _Static_assert(CNG_PROCREG_GROUPS == CNG_NGROUPS_MAX,
                "the registry holds every group the fake set can");
@@ -167,9 +170,12 @@ static int slot_of(int pid) {
  * misjudge the child as stale. The relative form is never intercepted. */
 static int g_hide_zombies; /* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE */
 
-u64 cng_proc_starttime(int pid, int *zombie_out) {
-    if (zombie_out)
-        *zombie_out = 0;
+/* What the callers below read of /proc/<pid>/stat: the state letter, the number
+ * of threads, and the starttime, which is the answer -- 0 where there is no
+ * such task, or no reading it. */
+static u64 stat_read(int pid, char *state, u64 *nthr) {
+    *state = 0;
+    *nthr = 1;
     char path[64];
     size_t n = cng_strlcpy(path, "/proc/", sizeof path);
     char num[16];
@@ -202,48 +208,55 @@ u64 cng_proc_starttime(int pid, int *zombie_out) {
         return 0;
     p++;
     /* Fields, counting the state as 1 (i.e. proc(5)'s field 3): 1 state,
-     * 18 num_threads, 20 starttime.
-     *
-     * State 'Z' alone does not mean the process is gone. A thread group whose
-     * *leader* exits — which is what main() calling pthread_exit() does, and
-     * every Go program and most Java ones end that way — reports 'Z' on
-     * /proc/<tgid>/stat while the rest of its threads run on. Reading that as
-     * death made the broker apply a live process's SEM_UNDO rows behind its
-     * back (releasing a lock it still holds) and answer its parked waiters
-     * -EIDRM. num_threads tells the two apart and is in this same line, so it
-     * costs nothing: a genuinely dead, unreaped process is 'Z' with 1, a live
-     * group with a dead leader is 'Z' with 2 or more. */
-    int is_z = 0;
-    u64 nthr = 1;
+     * 18 num_threads, 20 starttime. */
     for (int field = 0; *p;) {
         while (*p == ' ')
             p++;
         if (!*p)
             break;
         if (++field == 1)
-            is_z = (*p == 'Z');
+            *state = *p;
         if (field == 18) {
-            nthr = 0;
+            *nthr = 0;
             for (const char *q = p; *q >= '0' && *q <= '9'; q++)
-                nthr = nthr * 10 + (u64)(*q - '0');
+                *nthr = *nthr * 10 + (u64)(*q - '0');
         }
         if (field == 20) {
             u64 t = 0;
             for (; *p >= '0' && *p <= '9'; p++)
                 t = t * 10 + (u64)(*p - '0');
-            if (zombie_out)
-                *zombie_out = is_z && nthr <= 1;
-            if (g_hide_zombies && is_z && nthr <= 1) {
-                if (zombie_out)
-                    *zombie_out = 0;
-                return 0;
-            }
             return t ? t : 1; /* 0 means "gone"; never report it for a live pid */
         }
         while (*p && *p != ' ')
             p++;
     }
     return 0;
+}
+
+/* State 'Z' alone does not mean the process is gone. A thread group whose
+ * *leader* exits — which is what main() calling pthread_exit() does, and
+ * every Go program and most Java ones end that way — reports 'Z' on
+ * /proc/<tgid>/stat while the rest of its threads run on. Reading that as
+ * death made the broker apply a live process's SEM_UNDO rows behind its
+ * back (releasing a lock it still holds) and answer its parked waiters
+ * -EIDRM. num_threads tells the two apart and is in this same line, so it
+ * costs nothing: a genuinely dead, unreaped process is 'Z' with 1, a live
+ * group with a dead leader is 'Z' with 2 or more. */
+u64 cng_proc_starttime(int pid, int *zombie_out) {
+    char st;
+    u64 nthr, start = stat_read(pid, &st, &nthr);
+    int zombie = start && st == 'Z' && nthr <= 1;
+    if (g_hide_zombies && zombie)
+        start = zombie = 0;
+    if (zombie_out)
+        *zombie_out = zombie;
+    return start;
+}
+
+int cng_proc_zombie(int tid) {
+    char st;
+    u64 nthr;
+    return stat_read(tid, &st, &nthr) && st == 'Z';
 }
 
 /* Thread group of host task `tid`, from the Tgid: line of its status file.
@@ -483,10 +496,11 @@ static int open_shared_file(const char *key, unsigned long size) {
     /* The name's version moves with the table's layout, as the broker's tag
      * does (broker.c): a file an older build made is of its size, which
      * file_ours refuses, and the namespace would be lost to it. (v5 the
-     * names bound sockets were bound as.) */
+     * names bound sockets were bound as; v6 the ended main thread, in what was
+     * padding: an older build would leave the last owner's in a slot.) */
     char path[CNG_PATH_MAX + 64];
     size_t n = cng_snprintf(path, sizeof path,
-                            "%s/arm64emu-native-procreg.v5.%u.%016llx", dir,
+                            "%s/arm64emu-native-procreg.v6.%u.%016llx", dir,
                             (unsigned)sys_getuid(),
                             (unsigned long long)cng_broker_key_hash(key));
     if (n >= sizeof path)
@@ -611,6 +625,7 @@ static struct proc_ent *slot_take(int i, s32 want, int pid) {
         return 0;
     }
     __atomic_store_n(&e->start, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->ended, 0u, __ATOMIC_RELAXED);
     if (s)
         seq_release(e, s);
     return e;
@@ -717,6 +732,7 @@ void cng_procreg_publish(char **argv, char **envp, const void *auxv,
     }
     e->start = start;
     __atomic_store_n(&e->held1, cng_held_published(), __ATOMIC_RELAXED);
+    __atomic_store_n(&e->ended, 0u, __ATOMIC_RELAXED); /* a new program's */
     e->cmd_len = join_vec(e->cmd, CNG_PROCREG_CMDLINE, argv);
     e->env_len = join_vec(e->env, CNG_PROCREG_ENVIRON, envp);
     e->auxv_len = auxv_len;
@@ -777,6 +793,7 @@ static void fork_copy(int forker, int child) {
                                                __ATOMIC_RELAXED)
                              : 0,
                      __ATOMIC_RELAXED);
+    __atomic_store_n(&e->ended, 0u, __ATOMIC_RELAXED); /* the forker's own */
     e->cmd_len = snap.cmd_len;
     e->env_len = snap.env_len;
     e->auxv_len = snap.auxv_len;
@@ -916,6 +933,31 @@ void cng_procreg_set_held(unsigned held1) {
         return;
     /* One word, read without the lock (cng_procreg_held): stored as one. */
     __atomic_store_n(&g_tab->ent[slot].held1, held1, __ATOMIC_RELEASE);
+}
+
+void cng_procreg_set_ended(void) {
+    int slot = g_tab ? slot_of((int)sys_getpid()) : -1;
+    if (slot >= 0)
+        __atomic_store_n(&g_tab->ent[slot].ended, 1u, __ATOMIC_RELEASE);
+}
+
+int cng_procreg_ended(int pid) {
+    char st;
+    u64 nthr, start = stat_read(pid, &st, &nthr);
+    if (!start || st != 'Z')
+        return 0;
+    if (nthr <= 1)
+        return 1;
+    /* The word is what tells an exec the thread that made it carried on with
+     * (execve.c): the kernel's main thread is a zombie still, the program's is
+     * not. */
+    int i = slot_of(pid);
+    if (i < 0)
+        return 0;
+    struct proc_ent *e = &g_tab->ent[i];
+    return __atomic_load_n(&e->ended, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&e->start, __ATOMIC_ACQUIRE) == start &&
+           __atomic_load_n(&g_tab->pid[i], __ATOMIC_RELAXED) == pid;
 }
 
 int cng_procreg_held(int pid, unsigned *word) {

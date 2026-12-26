@@ -1,4 +1,4 @@
-/* dtstall [-s] MS PROG ARGS... -- run PROG under ptrace, every thread of it,
+/* dtstall [-s | -p] MS PROG ARGS... -- run PROG under ptrace, every thread of it,
  * and hold each de_thread request (a SIGSYS with si_code SI_DETHREAD, which
  * only the native tier's emulated execve sends) at its delivery for MS milliseconds
  * before letting it through; every other signal goes through untouched (M6).
@@ -22,10 +22,17 @@
  * new thread, the whole process with it, about one run in two on a slow
  * device whose scheduler left the new thread waiting to run as long.
  *
+ * With -p it is the thread that made it which is held, in its clone (the
+ * event stop), while the new one runs on. A new thread that execs at once
+ * found its group's leader so, with SIGSYS held off, and took it for one that
+ * could not be asked to carry the exec: the leader was killed and the program
+ * ran on the other thread, after a second's wait for a zombie to go.
+ *
  * Exits with PROG's status (128 + the signal that killed it), or prints a
  * lone SKIP line when the host will not let it trace its own child. Runs
- * where AArch64 binaries run directly: a host tracer under qemu-user sees
- * the emulator's signals, not the guest's.
+ * where AArch64 binaries run directly, but for -p, whose stops are the
+ * emulated ptrace's as well: a host tracer under qemu-user sees the
+ * emulator's signals, not the guest's.
  */
 #define _GNU_SOURCE
 #include <signal.h>
@@ -41,7 +48,8 @@
 #define SI_DETHREAD (-7)
 #endif
 
-/* -s: the threads held at their start, each until its time comes. */
+/* -s, -p: the threads held at their start or in their clone, each until its
+ * time comes. */
 #define HOLD_N 4096
 static struct {
     pid_t tid;
@@ -82,10 +90,11 @@ static void release(pid_t gone) {
 
 int main(int argc, char **argv) {
     int starts = argc > 1 && !strcmp(argv[1], "-s");
-    argv += starts;
-    argc -= starts;
+    int parents = argc > 1 && !strcmp(argv[1], "-p");
+    argv += starts + parents;
+    argc -= starts + parents;
     if (argc < 3) {
-        fprintf(stderr, "usage: dtstall [-s] MS PROG ARGS...\n");
+        fprintf(stderr, "usage: dtstall [-s | -p] MS PROG ARGS...\n");
         return 2;
     }
     long ms = atol(argv[1]);
@@ -134,12 +143,17 @@ int main(int argc, char **argv) {
             hold(p, ms);
             continue;
         }
+        /* The one its parent makes in the clone: held with -p. */
+        if (st >> 16 == PTRACE_EVENT_CLONE && parents && nheld < HOLD_N) {
+            hold(p, ms);
+            continue;
+        }
         /* An event stop, or that start: nothing to deliver. */
         if ((st >> 16) || sig == SIGSTOP) {
             ptrace(PTRACE_CONT, p, 0, 0);
             continue;
         }
-        if (sig == SIGSYS && !starts) {
+        if (sig == SIGSYS && !starts && !parents) {
             siginfo_t si;
             memset(&si, 0, sizeof si);
             ptrace(PTRACE_GETSIGINFO, p, 0, &si);

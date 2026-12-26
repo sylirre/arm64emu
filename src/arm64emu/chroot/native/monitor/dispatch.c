@@ -1070,6 +1070,35 @@ static size_t proc_pid_prefix(const char *p, int self_only) {
     return n ? (size_t)(q - p) + n : 0;
 }
 
+int cng_proc_task(const char *canon) {
+    size_t pl = proc_pid_prefix(canon, 0);
+    if (!pl)
+        return 0;
+    const char *q = canon + 6;
+    long t = 0;
+    if (*q >= '0' && *q <= '9')
+        t = parse_int_run(&q);
+    else
+        t = *q == 't' ? sys_gettid() : sys_getpid(); /* thread-self, self */
+    /* "task/<tid>/", where the prefix ends with it. */
+    if ((q = strchr(q, '/')) != 0 && strncmp(q, "/task/", 6) == 0 &&
+        q + 6 < canon + pl) {
+        q += 6;
+        t = parse_int_run(&q);
+    }
+    return t > 0 ? (int)t : 0;
+}
+
+int cng_proc_ended(const char *canon) {
+    int t = cng_proc_task(canon);
+    if (t <= 0)
+        return 0;
+    if (t == (int)sys_getpid())
+        return cng_own_ended();
+    /* No other thread of a guest's stays behind when it ends. */
+    return cng_procreg_owner(t) == t && cng_procreg_ended(t);
+}
+
 /* Classify (and for the guest-visible links rewrite in place) a canonical
  * guest path that starts with a /proc magic link. See PROC_MAGIC_*. */
 /* May the guest see the process a "/proc/<pid|self|thread-self>/" prefix names?
@@ -1219,25 +1248,36 @@ static int proc_magic(char *cur, size_t sz) {
 }
 
 /* If `host` names one of *this* process's own open fds — "/proc/self/fd/<n>",
- * the thread-self spelling, or our own pid — return that fd, else -1. We run
- * in-process, so the guest's fds are ours: the caller can use the open file
- * description directly instead of reopening the magic link. Trailing
- * components (a directory fd) are not this, and neither is another process. */
+ * the thread-self spelling, or our own pid or a thread's — return that fd, else
+ * -1. We run in-process, so the guest's fds are ours: the caller can use the
+ * open file description directly instead of reopening the magic link. Trailing
+ * components (a directory fd) are not this, and neither is another process,
+ * nor a thread whose table is not the caller's: what the link shows there is
+ * the kernel's to say (nothing, for a main thread that has ended). */
 int cng_proc_self_fd(const char *host) {
     size_t pl = proc_pid_prefix(host, 0);
     if (!pl || strncmp(host + pl, "fd/", 3) != 0)
         return -1;
-    if (!proc_pid_prefix(host, 1)) { /* numeric form: must be our own pid */
+    int me = (int)sys_getpid();
+    if (!proc_pid_prefix(host, 1)) { /* numeric form: must be one of ours */
         const char *q = host + 6;
         long pid = parse_int_run(&q);
-        if (pid < 0 || pid != sys_getpid())
+        if (pid <= 0 ||
+            (pid != me && CNG_SYS(__NR_tgkill, me, pid, 0, 0, 0, 0) != 0))
             return -1;
     }
     const char *d = host + pl + 3;
     long fd = parse_int_run(&d);
     /* Nothing may follow the number: a trailing component is a path through a
      * directory fd, not this. */
-    return (fd >= 0 && !*d) ? (int)fd : -1;
+    if (fd < 0 || *d)
+        return -1;
+    if (cng_own_split() || cng_own_ended()) {
+        int t = cng_proc_task(host);
+        if (t != (int)sys_gettid() && (cng_own_split() || t == me))
+            return -1;
+    }
+    return (int)fd;
 }
 
 /* Rewrite the /dev aliases of the /proc fd links in place — /dev/fd[/...] to
@@ -1545,8 +1585,9 @@ __attribute__((noinline)) static size_t cwd_now(char *out, size_t sz,
     if (n >= sz || (!*gone && (r <= 0 || real[0] != '/')))
         return n; /* not the host's to say, or "(unreachable)" */
     if (*gone) {
-        r = sys_readlinkat(CNG_AT_FDCWD, "/proc/self/cwd", real,
-                           sizeof real - 1);
+        char link[40];
+        cng_own_name("cwd", link, sizeof link);
+        r = sys_readlinkat(CNG_AT_FDCWD, link, real, sizeof real - 1);
         if (r <= 10 || memcmp(real + r - 10, " (deleted)", 10))
             return n;
         real[r - 10] = '\0';
@@ -1606,7 +1647,7 @@ static long open_linkless(const char *dir, size_t dl) {
     if (fd < 0)
         return -1;
     char lk[40], real[CNG_PATH_MAX];
-    cng_snprintf(lk, sizeof lk, "%s/%d", cng_g_fd_dir, (int)fd);
+    cng_own_fd(fd, lk, sizeof lk);
     long rn = sys_readlinkat(CNG_AT_FDCWD, lk, real, sizeof real - 1);
     if (rn > 0 && (size_t)rn == dl && memcmp(real, dir, dl) == 0)
         return fd;
@@ -2075,11 +2116,12 @@ int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
      * host's own cwd still is it. That is "." to a call asked with a relative
      * name, whose dirfd is the cwd; an absolute one came by /proc/self/cwd,
      * and its dirfd may be any. */
-    if (gone)
-        return cng_strlcpy(out, path[0] == '/' ? "/proc/self/cwd/." : ".",
-                           outsz) < outsz
-                   ? 0
-                   : -ENAMETOOLONG;
+    if (gone) {
+        char dot[40] = ".";
+        if (path[0] == '/')
+            cng_own_name("cwd/.", dot, sizeof dot);
+        return cng_strlcpy(out, dot, outsz) < outsz ? 0 : -ENAMETOOLONG;
+    }
     /* Hand the requirement to the translation, which puts it on the host path:
      * the walk is done with names, and this is a statement about the file the
      * last name reached. */
@@ -2134,36 +2176,12 @@ int cng_resolve(const char *path, int deref_final, char *out, size_t outsz) {
     return resolve_1(path, deref_final, out, outsz, 0, 0);
 }
 
-/* "/proc/self/fd/<fd>" (cng_g_fd_dir) into out[40]. fd args are 32-bit: glibc
- * passes ints in w-registers and may leave the x-register's top half dirty, so
- * truncate.
- *
- * A negative number is not a descriptor and names no such file, but it has to
- * spell as one: writing the digits of -100 without its sign produced
- * "/proc/self/fd/0", so AT_FDCWD arrived at the caller as *stdin*. The sign
- * makes every negative a path that simply does not exist, which is the only
- * honest answer a caller that reaches here with one can be given. */
+/* The link of descriptor `fd` (cng_own_fd) into out[40]. */
 static void proc_fd_path(long fd, char *out) {
-    size_t p = cng_strlcpy(out, cng_g_fd_dir, 40);
-    out[p++] = '/';
-    char num[16];
-    int ni = 0;
-    int v32 = (int)fd;
-    /* Negated in unsigned, so INT_MIN has no overflow to fall into. */
-    unsigned v = v32 < 0 ? -(unsigned)v32 : (unsigned)v32;
-    if (v32 < 0 && p < 39)
-        out[p++] = '-';
-    do {
-        num[ni++] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v > 0 && ni < 15);
-    while (ni > 0 && p < 39)
-        out[p++] = num[--ni];
-    out[p] = '\0';
+    cng_own_fd(fd, out, 40);
 }
 
-/* Read the host directory a real dirfd names, from /proc/self/fd/<dirfd>.
- * Returns 0/-1. */
+/* Read the host directory a real dirfd names, from its link. Returns 0/-1. */
 static int dirfd_host(int dfd, char *hdir, size_t sz) {
     if (dfd < 0)
         return -1;
@@ -3377,6 +3395,8 @@ static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz,
     if (strcmp(rest, "exe") && strcmp(rest, "cwd") && strcmp(rest, "root"))
         return -1;
 
+    if (cng_proc_ended(canon))
+        return -1; /* the kernel's links lead nowhere (ENOENT) */
     const char *val = 0;
     char own[CNG_PROCREG_PATH + 1], cwd[CNG_PATH_MAX];
     *gone = 0;
@@ -3391,10 +3411,6 @@ static long proc_self_fixup(const char *canon, char *buf, unsigned long bufsz,
             return -1; /* no process is numbered that high */
         if (!(pid = cng_procreg_owner((int)pid)))
             return -1;
-        int zombie = 0;
-        if (pid != sys_getpid() && cng_proc_starttime((int)pid, &zombie) &&
-            zombie)
-            return -1; /* exited: the kernel's links lead nowhere (ENOENT) */
         if (pid == sys_getpid()) {
             if (rest[0] == 'c')
                 cwd_now(cwd, sizeof cwd, gone);
@@ -7027,8 +7043,10 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         }
         struct cng_sun_xlate x;
         long r;
-        int sx = cng_sun_in(&x, nr == __NR_bind ? (int)a0 : -1,
-                            (const void *)aa, al, nr != __NR_bind);
+        int apart = cng_own_apart(), sx;
+    sun_again:
+        sx = cng_sun_in(&x, nr == __NR_bind ? (int)a0 : -1, (const void *)aa,
+                        al, nr != __NR_bind);
         if (sx > 0) {
             if (is_send)
                 r = reissue(a0, a1, a2, a3, (long)x.buf, x.len, nr);
@@ -7040,6 +7058,12 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
             r = reissue(a0, a1, a2, a3, a4, a5, nr);
         }
         cng_sun_done(&x, r); /* after the syscall: the kernel walked the dirfd */
+        /* A bind's name went through the main thread's descriptors, and that
+         * has called exit(2) since: once more, through this one's. */
+        if (nr == __NR_bind && r == -ENOENT && !apart && cng_own_apart()) {
+            apart = 1;
+            goto sun_again;
+        }
         return r;
     }
 
@@ -7929,6 +7953,11 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         cng_pt_exit_report(wstatus);
         if (nr == __NR_exit && cng_thread_unwinds())
             cng_thread_exit();
+        /* The main thread, others going on: a zombie from here on, and the
+         * names under /proc/self are its (monitor.h, cng_own_name and
+         * cng_proc_ended). */
+        if (nr == __NR_exit && sys_gettid() == sys_getpid())
+            cng_own_leader_exits();
         return reissue(a0, a1, a2, a3, a4, a5, nr);
     }
 
@@ -8288,8 +8317,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * table of one thread's is ours. Marked first: the thread that shares the
      * table no more must not name a descriptor of ours in the other one. */
     case __NR_unshare:
-        if (a0 & CNG_CLONE_FILES)
-            cng_fd_table_split();
+        if ((a0 & CNG_CLONE_FILES) && cng_thread_count() > 1)
+            cng_own_table();
         return reissue(a0, a1, a2, a3, a4, a5, nr);
 
     default:

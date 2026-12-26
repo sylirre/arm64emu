@@ -1372,8 +1372,9 @@ static u64 pt_hex(char **p) {
 }
 
 static int pt_prot_of(u64 addr) {
-    long fd = sys_openat(CNG_AT_FDCWD, "/proc/self/maps",
-                         CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
+    char name[40];
+    cng_own_name("maps", name, sizeof name);
+    long fd = sys_openat(CNG_AT_FDCWD, name, CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
     if (fd < 0)
         return -1;
     /* Small on purpose: a POKETEXT can be serviced from a stop taken on a
@@ -3650,8 +3651,8 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
         }
         if (tgid == me)
             return -EPERM; /* our own thread group: the kernel's rule */
-        if (zombie || (cng_proc_starttime((int)pid, &zombie) && zombie))
-            return -EPERM; /* exited, and waiting to be reaped */
+        if (zombie || cng_proc_zombie((int)pid))
+            return -EPERM; /* it has ended, whether others of its group have */
         struct pt_link *e = pt_claim((s32)pid, tgid);
         if (!e)
             return -ENOMEM;

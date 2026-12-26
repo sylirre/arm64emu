@@ -557,7 +557,7 @@ int cng_elf_map(const struct cng_elf_plan *plan, unsigned long base_hint,
     out->file[0] = '\0';
     if (out->ncopied) {
         char fdn[40], st[128]; /* struct stat: st_dev@0, st_ino@8 */
-        cng_snprintf(fdn, sizeof fdn, "%s/%d", cng_g_fd_dir, plan->fd);
+        cng_own_fd(plan->fd, fdn, sizeof fdn);
         long n = sys_readlinkat(CNG_AT_FDCWD, fdn, out->file,
                                 sizeof out->file - 1);
         out->file[n > 0 ? n : 0] = '\0';
