@@ -96,30 +96,44 @@ static int round_(const char *leg, int sig, int make, int k) {
         return 1;
     }
     if (write(go[1], "g", 1) != 1) printf("FAIL: go\n");
-    for (;;) {
-        pid_t t = waitpid(-1, &st, __WALL);
-        if (t < 0) {
-            if (errno == EINTR) continue;
-            if (errno != ECHILD) { printf("FAIL: wait: %s\n", strerror(errno)); bad++; }
-            break;
+    /* Everything there is to hear is heard before any thread goes on, as strace
+     * does it: resumed one by one, those that are quick to their next stop
+     * keep the others from ever being heard, on a kernel as well. */
+    static struct { pid_t t; int st; } got[MAXT];
+    for (int none = 0; !none;) {
+        int n = 0;
+        pid_t t;
+        while (n < MAXT && (t = waitpid(-1, &st, __WALL | (n ? WNOHANG : 0))) != 0) {
+            if (t < 0) {
+                if (errno == EINTR) continue;
+                if (errno != ECHILD) { printf("FAIL: wait: %s\n", strerror(errno)); bad++; }
+                none = 1;
+                break;
+            }
+            got[n].t = t;
+            got[n++].st = st;
         }
-        if (was_dead(t)) {
-            printf("FAIL: %s: a thread heard of after its end: %s\n", leg, say(st));
-            bad++;
-        }
-        if (WIFSTOPPED(st)) {
-            int s = WSTOPSIG(st);
-            /* The fatal signal is delivered; a trap is only resumed. */
-            ptrace(PTRACE_SYSCALL, t, 0, (void *)(long)(sig && s == sig ? s : 0));
-            continue;
-        }
-        if (ndead < MAXT) dead[ndead++] = t;
-        int own = make && t != p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
-        int grp = sig ? WIFSIGNALED(st) && WTERMSIG(st) == sig
-                      : WIFEXITED(st) && WEXITSTATUS(st) == 7;
-        if (!grp && !own) {
-            printf("FAIL: %s: %s %s\n", leg, t == p ? "the process" : "a thread", say(st));
-            bad++;
+        for (int i = 0; i < n; i++) {
+            t = got[i].t;
+            st = got[i].st;
+            if (was_dead(t)) {
+                printf("FAIL: %s: a thread heard of after its end: %s\n", leg, say(st));
+                bad++;
+            }
+            if (WIFSTOPPED(st)) {
+                int s = WSTOPSIG(st);
+                /* The fatal signal is delivered; a trap is only resumed. */
+                ptrace(PTRACE_SYSCALL, t, 0, (void *)(long)(sig && s == sig ? s : 0));
+                continue;
+            }
+            if (ndead < MAXT) dead[ndead++] = t;
+            int own = make && t != p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+            int grp = sig ? WIFSIGNALED(st) && WTERMSIG(st) == sig
+                          : WIFEXITED(st) && WEXITSTATUS(st) == 7;
+            if (!grp && !own) {
+                printf("FAIL: %s: %s %s\n", leg, t == p ? "the process" : "a thread", say(st));
+                bad++;
+            }
         }
     }
     if (!make && ndead != SPIN + 1) {
