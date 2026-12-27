@@ -51,10 +51,15 @@ static void put(uint32_t w) {
     code[nw++] = w;
 }
 
-/* Destinations: never the reserved bases x26-x28, never 31 (SP in the
- * immediate/extended forms). Sources may be anything but 31. */
+/* Destinations: never the reserved bases x26-x28, never 31, which is SP in
+ * some forms (an ADD's immediate one). Sources may be anything but 31. */
 static unsigned rd(void) { unsigned r; do r = rr(31); while (r >= 26 && r <= 28); return r; }
 static unsigned rs(void) { return rr(31); }
+/* The same where 31 is the zero register: now and then it is that. A result
+ * written there is discarded, and of an instruction that sets flags (S) it is
+ * the usual destination, being a compare. */
+static unsigned rdz(unsigned S) { return rr(S ? 4 : 16) ? rd() : 31; }
+static unsigned rsz(void) { return rr(8) ? rs() : 31; }
 
 static void movzk64(unsigned reg, uint64_t val) {  /* MOVZ + up to 3 MOVK */
     put(0xD2800000u | ((uint32_t)(val & 0xFFFF) << 5) | reg);
@@ -71,7 +76,7 @@ static void unit(int allow_branch);
 static void u_addsub_imm(void) {
     unsigned sf = rr(2), op = rr(2), S = rr(2), sh = rr(2);
     put(0x11000000u | sf << 31 | op << 30 | S << 29 | sh << 22 |
-        rr(0x1000) << 10 | rs() << 5 | rd());
+        rr(0x1000) << 10 | rs() << 5 | (S ? rdz(1) : rd()));
 }
 static void u_logic_imm(void) {
     unsigned sf = rr(2), opc = rr(4), N, immr, imms, k;
@@ -79,69 +84,71 @@ static void u_logic_imm(void) {
     if (N) { k = 1 + rr(63); immr = rr(64); imms = k - 1; }          /* e=64 */
     else   { k = 1 + rr(31); immr = rr(32); imms = k - 1; }          /* e=32 */
     put(0x12000000u | sf << 31 | opc << 29 | N << 22 | immr << 16 |
-        imms << 10 | rs() << 5 | rd());
+        imms << 10 | rsz() << 5 | (opc == 3 ? rdz(1) : rd()));
 }
 static void u_movewide(void) {
     static const uint32_t op[3] = { 0x12800000u, 0x52800000u, 0x72800000u };
     unsigned sf = rr(2), hw = rr(sf ? 4 : 2);
-    put(op[rr(3)] | sf << 31 | hw << 21 | rr(0x10000) << 5 | rd());
+    put(op[rr(3)] | sf << 31 | hw << 21 | rr(0x10000) << 5 | rdz(0));
 }
 static void u_bitfield(void) {
     unsigned sf = rr(2), opc = rr(3), w = sf ? 64 : 32;
     put(0x13000000u | sf << 31 | opc << 29 | sf << 22 | rr(w) << 16 |
-        rr(w) << 10 | rs() << 5 | rd());
+        rr(w) << 10 | rsz() << 5 | rdz(0));
 }
 static void u_extr(void) {
     unsigned sf = rr(2);
-    put(0x13800000u | sf << 31 | sf << 22 | rs() << 16 |
-        rr(sf ? 64 : 32) << 10 | rs() << 5 | rd());
+    put(0x13800000u | sf << 31 | sf << 22 | rsz() << 16 |
+        rr(sf ? 64 : 32) << 10 | rsz() << 5 | rdz(0));
 }
 static void u_logic_reg(void) {
-    unsigned sf = rr(2);
-    put(0x0A000000u | sf << 31 | rr(4) << 29 | rr(4) << 22 | rr(2) << 21 |
-        rs() << 16 | rr(sf ? 64 : 32) << 10 | rs() << 5 | rd());
+    unsigned sf = rr(2), opc = rr(4);
+    put(0x0A000000u | sf << 31 | opc << 29 | rr(4) << 22 | rr(2) << 21 |
+        rsz() << 16 | rr(sf ? 64 : 32) << 10 | rsz() << 5 | rdz(opc == 3));
 }
 static void u_addsub_shifted(void) {
-    unsigned sf = rr(2);
-    put(0x0B000000u | sf << 31 | rr(2) << 30 | rr(2) << 29 | rr(3) << 22 |
-        rs() << 16 | rr(sf ? 64 : 32) << 10 | rs() << 5 | rd());
+    unsigned sf = rr(2), S = rr(2);
+    put(0x0B000000u | sf << 31 | rr(2) << 30 | S << 29 | rr(3) << 22 |
+        rsz() << 16 | rr(sf ? 64 : 32) << 10 | rsz() << 5 | rdz(S));
 }
 static void u_addsub_ext(void) {
-    unsigned r; do r = rr(31); while (r >= 26 && r <= 28);  /* Rn=31 is SP */
-    put(0x0B200000u | rr(2) << 31 | rr(2) << 30 | rr(2) << 29 | rs() << 16 |
-        rr(8) << 13 | rr(5) << 10 | r << 5 | rd());
+    unsigned S = rr(2);                                    /* Rn=31 is SP */
+    unsigned r; do r = rr(31); while (r >= 26 && r <= 28);
+    put(0x0B200000u | rr(2) << 31 | rr(2) << 30 | S << 29 | rsz() << 16 |
+        rr(8) << 13 | rr(5) << 10 | r << 5 | (S ? rdz(1) : rd()));
 }
 static void u_adcsbc(void) {
-    put(0x1A000000u | rr(2) << 31 | rr(2) << 30 | rr(2) << 29 | rs() << 16 |
-        rs() << 5 | rd());
+    unsigned S = rr(2);
+    put(0x1A000000u | rr(2) << 31 | rr(2) << 30 | S << 29 | rsz() << 16 |
+        rsz() << 5 | rdz(S));
 }
 static void u_csel(void) {
-    put(0x1A800000u | rr(2) << 31 | rr(2) << 30 | rs() << 16 | rr(14) << 12 |
-        rr(2) << 10 | rs() << 5 | rd());
+    put(0x1A800000u | rr(2) << 31 | rr(2) << 30 | rsz() << 16 | rr(14) << 12 |
+        rr(2) << 10 | rsz() << 5 | rdz(0));
 }
 static void u_ccmp(void) {
     unsigned base = rr(2) ? 0x7A400000u : 0x3A400000u;   /* CCMP / CCMN */
     put(base | rr(2) << 31 | (rr(2) ? 0x800u : 0u) | rr(32) << 16 |
-        rr(14) << 12 | rs() << 5 | rr(16));
+        rr(14) << 12 | rsz() << 5 | rr(16));
 }
 static void u_dp3(void) {
     static const struct { unsigned op31, o0, sf_only; } f[8] = {
         {0,0,0},{0,1,0},{1,0,1},{1,1,1},{2,0,1},{5,0,1},{5,1,1},{6,0,1} };
     unsigned i = rr(8), sf = f[i].sf_only ? 1 : rr(2);
-    unsigned ra = (f[i].op31 == 2 || f[i].op31 == 6) ? 31 : rs();
-    put(0x1B000000u | sf << 31 | f[i].op31 << 21 | rs() << 16 |
-        f[i].o0 << 15 | ra << 10 | rs() << 5 | rd());
+    unsigned ra = (f[i].op31 == 2 || f[i].op31 == 6) ? 31 : rsz();
+    put(0x1B000000u | sf << 31 | f[i].op31 << 21 | rsz() << 16 |
+        f[i].o0 << 15 | ra << 10 | rsz() << 5 | rdz(0));
 }
 static void u_dp2(void) {
     static const unsigned opc[6] = { 2, 3, 8, 9, 10, 11 };
-    put(0x1AC00000u | rr(2) << 31 | rs() << 16 | opc[rr(6)] << 10 |
-        rs() << 5 | rd());
+    put(0x1AC00000u | rr(2) << 31 | rsz() << 16 | opc[rr(6)] << 10 |
+        rsz() << 5 | rdz(0));
 }
 static void u_dp1(void) {
     unsigned sf = rr(2), opc;
     if (sf) { static const unsigned o[6] = {0,1,2,3,4,5}; opc = o[rr(6)]; }
     else    { static const unsigned o[5] = {0,1,2,4,5};   opc = o[rr(5)]; }
-    put(0x5AC00000u | sf << 31 | opc << 10 | rs() << 5 | rd());
+    put(0x5AC00000u | sf << 31 | opc << 10 | rsz() << 5 | rdz(0));
 }
 static void u_adr(void) {
     unsigned imm = rr(0x1000);       /* +-4KB region, value-only use */
@@ -154,7 +161,7 @@ static void u_ldst_imm(void) {
     else if (size == 2) opc = rr(3);
     else opc = rr(4);
     put(0x39000000u | size << 30 | opc << 22 | rr(256) << 10 | 28u << 5 |
-        (opc ? rd() : rs()));
+        (opc ? rdz(0) : rsz()));
 }
 static void u_ldst_wb(void) {        /* re-base x25 to mid-scratch, then wb */
     put(0x91401399u);                /* ADD x25, x28, #16K: mid-scratch base */
@@ -168,22 +175,22 @@ static void u_ldst_ro(void) {
     static const unsigned opt[4] = { 2, 3, 6, 7 };  /* UXTW LSL SXTW SXTX */
     unsigned size = rr(4), opc = rr(2);
     put(0x38200800u | size << 30 | opc << 22 | 27u << 16 | opt[rr(4)] << 13 |
-        rr(2) << 12 | 28u << 5 | (opc ? rd() : rs()));
+        rr(2) << 12 | 28u << 5 | (opc ? rdz(0) : rsz()));
 }
 static void u_ldstp(void) {
     static const uint32_t mode[3] = { 0xA9000000u, 0xA8800000u, 0xA9800000u };
     unsigned m = rr(3), L = rr(2), t1, t2, base = 28;
-    do t1 = rd(); while (t1 == 25);
-    do t2 = rd(); while (t2 == t1 || t2 == 25);
+    do t1 = rdz(0); while (t1 == 25);
+    do t2 = rdz(0); while (t2 == t1 || t2 == 25);
     if (m) { put(0x91401399u); base = 25; }        /* wb forms re-base x25 */
     put(mode[m] | L << 22 | rr(32) << 15 | t2 << 10 | base << 5 | t1);
 }
 static void u_excl(void) {
     put(0x91000399u | (uint32_t)(rr(256) * 8) << 10);   /* ADD x25,x28,#8n */
     unsigned t1, t2, st;
-    do t1 = rd(); while (t1 == 25);
-    do t2 = rd(); while (t2 == 25);
-    do st = rd(); while (st == 25 || st == t2);
+    do t1 = rdz(0); while (t1 == 25);
+    do t2 = rdz(0); while (t2 == 25);
+    do st = rdz(0); while (st == 25 || st == t2);
     put(0xC85F7C00u | 25u << 5 | t1);                   /* LDXR t1,[x25] */
     put(0xC8007C00u | st << 16 | 25u << 5 | t2);        /* STXR st,t2,[x25] */
 }
@@ -212,13 +219,13 @@ static void u_fmov_gpr(void) {
     static const uint32_t f[4] = { 0x9E660000u, 0x9E670000u,
                                    0x1E260000u, 0x1E270000u };
     unsigned i = rr(4);
-    put(f[i] | rr(32) << 5 | ((i & 1) ? rr(32) : rd()));
+    put(f[i] | ((i & 1) ? rsz() << 5 | rr(32) : rr(32) << 5 | rdz(0)));
 }
 static void u_cvt(void) {
     static const uint32_t f[6] = { 0x9E620000u, 0x9E630000u, 0x1E220000u,
                                    0x1E230000u, 0x9E780000u, 0x9E790000u };
     unsigned i = rr(6);
-    put(f[i] | rr(32) << 5 | (i >= 4 ? rd() : rr(32)));
+    put(f[i] | (i >= 4 ? rr(32) << 5 | rdz(0) : rsz() << 5 | rr(32)));
 }
 static void u_simd(void) {
     static const uint32_t f[] = {
@@ -248,10 +255,10 @@ static void u_branch(void) {         /* short forward skip over 1-3 units */
     uint32_t off = nw - pos;         /* words from branch to fall-in point */
     switch (rr(4)) {
     case 0: code[pos] = 0x54000000u | off << 5 | rr(14); break;          /* B.cond */
-    case 1: code[pos] = (rr(2) ? 0xB4000000u : 0x34000000u) | off << 5 | rs(); break; /* CBZ */
-    case 2: code[pos] = (rr(2) ? 0xB5000000u : 0x35000000u) | off << 5 | rs(); break; /* CBNZ */
+    case 1: code[pos] = (rr(2) ? 0xB4000000u : 0x34000000u) | off << 5 | rsz(); break; /* CBZ */
+    case 2: code[pos] = (rr(2) ? 0xB5000000u : 0x35000000u) | off << 5 | rsz(); break; /* CBNZ */
     default: {
-        unsigned bit = rr(64), r = rs();
+        unsigned bit = rr(64), r = rsz();
         code[pos] = (rr(2) ? 0x36000000u : 0x37000000u) | (bit >> 5) << 31 |
                     (bit & 31) << 19 | off << 5 | r;
     } }

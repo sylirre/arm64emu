@@ -493,15 +493,12 @@ static void lea_bid(Emit *e, int dst, int base, int idx, int disp) {
 /* dst = a; returns host reg of dst primed with a's value. Safe for d == a.
  * (Callers must not read `b` through this reg before using it.) */
 static int def_alias(BE *be, int d, int a, int w) {
-    if (d == a) {
+    /* Not where both are XZR: a write to it is discarded, and the register
+     * ra_use has for it holds the zero every later reader of XZR in the block
+     * takes from there. ra_def has a scratch register for the result. */
+    if (d == a && d != VREG_ZERO) {
         int h = ra_use(be, a);
-        /* A write to XZR is discarded, so it must never become dirty: the
-         * flag would make v_store spill VREG_ZERO, and VREG_ZERO's spill
-         * index is tmp_spill[3] — FUSE_VA_SLOT, where a fused memory run
-         * parks its base VA. Reachable as `tst xzr, #imm` / `cmn xzr, xzr`
-         * with dead flags, where ra_def's own VREG_ZERO guard is bypassed
-         * because d == a takes this branch. */
-        if (d != VREG_ZERO) be->dirty[d] = 1;
+        be->dirty[d] = 1;
         if (!w) mov_rr(be->e, 0, h, h);          /* zext32 in place */
         return h;
     }
@@ -584,8 +581,10 @@ void be_emit_thunks(Emit *e, JitEnv *env) {
 
 /* ---- block body ---- */
 
-/* ALU op with 3 registers: hd = ha OP hb (n = 81-group /n and rr opcode). */
+/* ALU op with 3 registers: hd = ha OP hb (n = 81-group /n and rr opcode). An
+ * op into XZR is one that set flags nobody reads: nothing is left of it. */
 static void alu_rrr(BE *be, int w, u8 opc_rr, int commut, int d, int a, int b) {
+    if (d == VREG_ZERO) return;
     Emit *e = be->e;
     int ha = ra_use(be, a);
     int hb = ra_use(be, b);

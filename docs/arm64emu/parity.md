@@ -144,9 +144,9 @@ with nothing left to wake it (the emulator now stops and dumps, see
 `Machine.deadlock`), and an idle stdin inherited from the caller, which the
 UART RX poll used to block on because `O_NONBLOCK` is only set for a tty.
 
-## Case studies: what the fuzzer caught (2026-07-19, 2026-08-04)
+## Case studies: what the fuzzer caught (2026-07-19, 2026-08-04, 2026-12-27)
 
-All three bugs passed every pre-existing gate (the checkpoints sit in the UEFI
+All of these bugs passed every pre-existing gate (the checkpoints sit in the UEFI
 phase; the boot-log gate strips the timestamps that would have shown drift).
 15/2000 seeds diverged in the first run and 81/200 in the second; every root
 cause was x86-JIT-only.
@@ -173,6 +173,15 @@ cause was x86-JIT-only.
    Same guest-visible surface as bug 2, opposite sign. Fix: `vop_self_counted`
    (`ir.h`) is now the one predicate all three sites consult, and it takes the
    instruction word because only VC_F1's FSQRT arm is gated.
+4. **A dead compare overwrote XZR** (`backend_x86_64.c`, `def_alias` and
+   `alu_rrr`). A block that reads XZR keeps the zero in a host register. An
+   S-op into XZR whose flags the next S-op redefines unread is emitted as the
+   plain operation, and where XZR was a source of it too (`cmp xzr, x1`,
+   `cmn x1, xzr`) the result went into that very register: every later XZR of
+   the block read the difference. The fuzzer had never found it because
+   `fuzz_gen.c` drew no register 31 at all; now it does wherever 31 is XZR,
+   and one seed in a hundred shows the bug. Fix: such an operation is not
+   emitted, and `def_alias` never hands out the zero's register.
 
 Lesson encoded in the matrix above: the structural guarantee makes the
 *punted* surface safe by construction, so adversarial coverage only needs to

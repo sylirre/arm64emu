@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright 2026 Sylirre */
-/* M23 test: engine-parity regressions found by tests/arm64emu/boot/run_fuzz_engines.sh
- * (2026-07-19). Both bugs were x86 -jit only; the test is engine-agnostic
- * and runs under the interpreter, -pd and -jit suites alike.
+/* M23 test: engine-parity regressions found by tests/arm64emu/boot/run_fuzz_engines.sh.
+ * All were x86 -jit only; the test is engine-agnostic and runs under the
+ * interpreter, -pd and -jit suites alike.
  *
  * 1. Lazy-NZCV hole: an S-op whose flags are consumed by FCSEL kept host
  *    EFLAGS lazy past the FCSEL, and a following plain ALU op clobbered
@@ -19,6 +19,9 @@
  *    one past ops[] and the liveness pass then wrote 8 bytes past the
  *    IRBlock allocation. Reproduced by 55 DC ZVA (495 ops) + a pad that
  *    steps the count to exactly 511 + one more DC ZVA.
+ * 4. XZR overwritten: a compare with XZR whose flags nobody reads was
+ *    computed into the host register that held the block's zero, which every
+ *    later reader of XZR in the block then took for it.
  *
  * x0=0 on success, else a failing-check id. */
 
@@ -45,6 +48,15 @@
     add     x2, x2, #1
     .endr
     dc      zva, x1
+.endm
+
+/* A compare whose flags the ADDS redefines unread, and XZR after it, read
+ * where no engine folds it to a constant. */
+.macro DEADCMP cmp:vararg
+    \cmp
+    adds    x2, x1, x1
+    add     x3, xzr, xzr
+    cbnz    x3, fail
 .endm
 
 .text
@@ -115,6 +127,22 @@ _start:
     movz    x11, #6
     ldr     x3, [x1]
     cbnz    x3, fail                    /* the zeroing itself must be intact */
+
+    /* --- 4. XZR is still zero after a compare with it nobody asks about --- */
+    movz    x11, #7
+    movz    x1, #7
+    DEADCMP cmp xzr, x1
+    DEADCMP cmp wzr, w1
+    DEADCMP cmp xzr, x1, lsl #3
+    movz    x11, #8
+    DEADCMP cmn xzr, x1
+    DEADCMP cmn x1, xzr
+    DEADCMP cmn wzr, w1
+    movz    x11, #9
+    DEADCMP tst xzr, x1
+    DEADCMP bics xzr, xzr, x1
+    DEADCMP adcs xzr, xzr, x1
+    DEADCMP sbcs xzr, xzr, x1
 
     movz    x0, #0
     hlt     #0
