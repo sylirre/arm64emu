@@ -101,7 +101,7 @@ ARM `SBC = a + ~b + C`) from whichever lazy-flag state is live — for a
 stays live in `EFLAGS` end to end.
 
 **Inline softmmu.** Loads and stores inline the interpreter's per-thread D-TLB
-probe (`lib/arm64/mem.h`'s entry layout, the CPU's `c->eng.dtlb`; 1024 entries,
+probe (`lib/arm64/mem.h`'s entry layout, the CPU's `c->eng.dtlb`; 2048 entries,
 shared with `translate()`; the tag is the page address OR `dtlb_ctxgen`, which
 here is the EL0 bit alone). The fast
 path is probe + access only — operands and results stay in allocated host

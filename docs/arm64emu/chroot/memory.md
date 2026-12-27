@@ -73,13 +73,13 @@ whether the host has backed the page; see
 `SIGSEGV`'s `si_code` is then the mapping's: `SEGV_ACCERR` where one covers
 the address, `SEGV_MAPERR` where none does (`as_fault_mapped`).
 
-In front of the walk sits a **data-side TLB**: a 1024-entry direct-mapped
+In front of the walk sits a **data-side TLB**: a 2048-entry direct-mapped
 VA-page → PTE cache, so a hit is one tag compare instead of the two dependent
-table loads. Its entry layout and its hit path are the shared core's
-(`lib/arm64/mem.h`): the tag is the TBI-stripped page address with the EL0 bit
-set, the value the PTE as it is (host page | `PTE_R/W/X`, which are mem.h's
-`DTLB_R/W/X`), and `mem_read`/`mem_write`/... probe it inline at every call
-site, coming here (`mem_read_slow`, ...) only on a miss. Each thread has its own
+table loads and the AS lock around them. Its entry layout and its hit path are
+the shared core's (`lib/arm64/mem.h`): the tag is the TBI-stripped page address
+with the EL0 bit set, the value the PTE as it is (host page | `PTE_R/W/X`, which
+are mem.h's `DTLB_R/W/X`), and `mem_read`/`mem_write`/... probe it inline at
+every call site, coming here (`mem_read_slow`, ...) only on a miss. Each thread has its own
 table, in its `__thread` storage, and the CPU the thread runs points at it
 (`c->eng`, set by `as_cpu_attach`): the lookup goes through the CPU rather than
 naming the thread-local, because where thread-local storage is emulated
@@ -95,6 +95,14 @@ mutation, which the CPU's caches name as their `gen_src`: each probe compares it
 mismatch, and `translate()` empties the table then, so another thread's
 `munmap`/`mprotect` is honored at the next access. `tlb_flush_all` also forces
 a re-sync for the calling thread.
+
+The table reaches 8 MB of guest memory. With half the entries a program that
+works on that much (random reads of an 8 MB array, under `--jit`) took 1.55
+times as long, the rest of it spent on misses; with twice as many, no less. What
+the size costs is emptying it, 32 KB, for a program that changes its mappings
+all the time and has filled a few entries since the last time: so the thread
+notes the first 256 entries it fills (`dtlb_put`), and `dtlb_empty` clears
+those, or the whole table where there were more.
 
 - `mem_read` / `mem_write` / `mem_read128` / `mem_write128` (inline in mem.h,
   the slow paths here): bounds-check, walk, permission-check, `memcpy`. An

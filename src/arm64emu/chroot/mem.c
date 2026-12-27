@@ -60,16 +60,54 @@ static inline int range_ok(u64 addr, u64 len) {
  * gen_src, so a lookup that sees a generation other than the one its D-TLB
  * reflects misses, and translate() empties the table first: one thread's
  * munmap/mprotect invalidates every thread's cached translations at their
- * next access. 1024 entries x 16 B = 16 KB per thread. */
-#define DTLB_BITS 10
+ * next access.
+ *
+ * 2048 entries x 16 B = 32 KB per thread, reaching 8 MB of guest memory: every
+ * miss walks the table under the process's AS lock, and a program whose data
+ * outgrew the 1024 entries there were spent up to a third of its time doing
+ * so. 4096 measured no faster.
+ *
+ * Emptying it is the price of the size, for a program that maps and unmaps
+ * all the time (each execve does, loading its libraries): it takes the whole
+ * table through the host's first-level cache, and few entries have been
+ * filled since the last time. So the first DTLB_LOG fills are noted, by index,
+ * and only those are cleared unless there were more. */
+#define DTLB_BITS 11
 #define DTLB_SIZE (1u << DTLB_BITS)
-static __thread DTlbEnt t_dtlb[DTLB_SIZE];
+#define DTLB_LOG  256
+typedef struct {
+    DTlbEnt ent[DTLB_SIZE];
+    unsigned nfill;             /* fills since it was emptied, up to DTLB_LOG + 1 */
+    u16 fill[DTLB_LOG];         /* the entries they went to */
+} ThreadDtlb;
+static __thread ThreadDtlb t_dtlb;
 static __thread CPU *t_cpu;                /* the CPU this thread runs */
 static unsigned long g_as_gen = 1;         /* never 0; word-sized: lock-free on ILP32 */
 /* A PTE goes into a D-TLB entry as it is: its permission bits are mem.h's,
  * and its host address is page aligned, so the probe's ~0xfff mask finds it. */
 _Static_assert(PTE_R == DTLB_R && PTE_W == DTLB_W && PTE_X == DTLB_X,
                "a PTE is a D-TLB entry's pte");
+
+/* A thread's D-TLB is reached through its CPU, which names the entries. */
+static inline ThreadDtlb *cpu_dtlb(const CpuEngine *e) {
+    return (ThreadDtlb *)(void *)((char *)e->dtlb - offsetof(ThreadDtlb, ent));
+}
+static void dtlb_empty(ThreadDtlb *t) {
+    if (t->nfill <= DTLB_LOG)
+        for (unsigned i = 0; i < t->nfill; i++)
+            t->ent[t->fill[i]] = (DTlbEnt){ 0, 0 };
+    else
+        memset(t->ent, 0, sizeof t->ent);
+    t->nfill = 0;
+}
+/* Entry i becomes `pte` under the tag. Every fill goes through here: an entry
+ * dtlb_empty is not told of would outlive its mapping. */
+static inline void dtlb_put(ThreadDtlb *t, unsigned i, u64 tag, uintptr_t pte) {
+    t->ent[i].tag = tag;
+    t->ent[i].pte = pte;
+    if (t->nfill < DTLB_LOG) t->fill[t->nfill++] = (u16)i;
+    else t->nfill = DTLB_LOG + 1;
+}
 
 /* The calling thread runs c from here on: c reaches this thread's caches. A
  * CPU copied from another thread's (clone, an exec adopting the main thread's
@@ -82,7 +120,7 @@ static const CpuOps user_ops;             /* below, with the slow paths */
 void as_cpu_attach(CPU *c) {
     CpuEngine *e = &c->eng;
     memset(e, 0, sizeof *e);
-    e->dtlb = t_dtlb;
+    e->dtlb = t_dtlb.ent;
     e->dtlb_mask = DTLB_SIZE - 1;
     e->gen_src = &g_as_gen;                /* gen 0: empty until resynced */
     e->fetch_el0 = c->el == 0;
@@ -323,7 +361,7 @@ void jit_dtlb_reset(void) {
      * inline probe has no per-access generation check, so empty eagerly and
      * adopt the current generation. Also drops the fetch cache. */
     unsigned long gen = __atomic_load_n(&g_as_gen, __ATOMIC_ACQUIRE);
-    memset(t_dtlb, 0, sizeof t_dtlb);
+    dtlb_empty(&t_dtlb);
     if (t_cpu) {
         t_cpu->eng.gen = gen;
         t_cpu->eng.fetch[0].host = t_cpu->eng.fetch[1].host = NULL;
@@ -3320,7 +3358,7 @@ static inline u8 *translate(CPU *c, u64 va, u32 need, bool *perm_fault) {
     if (UNLIKELY(gen != te->gen)) {
         /* The code page with it: what it was fetched from may be released as
          * soon as this thread says that it holds nothing older. */
-        memset(te->dtlb, 0, (size_t)(te->dtlb_mask + 1) * sizeof *te->dtlb);
+        dtlb_empty(cpu_dtlb(te));
         te->fetch[0].host = te->fetch[1].host = NULL;
         te->gen = gen;
         dtlb_publish(gen);   /* lets the quarantine release what we just dropped */
@@ -3348,8 +3386,7 @@ static inline u8 *translate(CPU *c, u64 va, u32 need, bool *perm_fault) {
         /* ...or be the hole under a stack, which grows down to meet it. */
         if (UNLIKELY(!pte)) pte = as_stack_grow(c, va);
         if (!pte) return NULL;                 /* never cache misses */
-        e->tag = tag;
-        e->pte = pte;
+        dtlb_put(cpu_dtlb(te), (unsigned)(e - te->dtlb), tag, pte);
     }
     if (UNLIKELY((pte & need) != need)) {
         /* A write refused by a PTE whose region allows it: the vfork write
@@ -3358,8 +3395,7 @@ static inline u8 *translate(CPU *c, u64 va, u32 need, bool *perm_fault) {
         uintptr_t h = (need == PTE_W) ? as_write_heal(c, va) : 0;
         if (!h) { *perm_fault = true; return NULL; }
         pte = h;
-        e->tag = tag;
-        e->pte = pte;
+        dtlb_put(cpu_dtlb(te), (unsigned)(e - te->dtlb), tag, pte);
     }
     return (u8 *)(pte & ~(uintptr_t)PTE_FLAGS) + (va & GUEST_PAGE_MASK);
 }
