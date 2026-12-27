@@ -5372,6 +5372,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
         (orig_flags & CNG_CLONE_VFORK)
             ? cng_vfork_begin(orig_flags, ur->sp, (unsigned long)ur->x[4])
             : 0;
+    unsigned long was = cng_thread_fork_begin(); /* none inside the libc */
     cng_fdwin_fork_begin(); /* nothing of ours in the table but what is listed */
     cng_held_fork_prep(); /* the child's copy of the band, whole */
     cng_sig_fork_begin(); /* the child's requests wait for its hooks */
@@ -5385,6 +5386,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
         cng_held_fork_parent();
     }
     cng_fdwin_fork_end(ret == 0);
+    cng_thread_fork_end(ret == 0, was);
     if (ret == 0)
         cng_vfork_child(box);
     else if (ret < 0)

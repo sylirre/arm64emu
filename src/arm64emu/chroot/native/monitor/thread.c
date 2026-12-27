@@ -72,7 +72,9 @@
  * And a fork child of bionic's keeps every thread's record on its list of
  * threads, where its next pthread_create links the new one in: the other
  * threads' stacks stay mapped in the child for good. glibc's and musl's fork
- * child forget the other threads, and those stacks are given back. */
+ * child forget the other threads, and those stacks are given back. The list has
+ * to be whole and its lock free for that, which a fork sees to: "a fork, and
+ * threads inside the libc" below. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -138,12 +140,18 @@ void cng_thread_main(unsigned long tp, unsigned long x18) {
     g_main_hctx.x18 = x18;
 }
 
-/* Stacks of threads that have left their start routine, until they are gone. */
-#define DEAD_N 256
+/* Stacks of threads that have left their start routine, until they are gone:
+ * room for as many as there can be threads, which may all end at once. */
+#define DEAD_N THR_N
 static struct {
     long tid;
     unsigned long map, len;
 } g_dead[DEAD_N];
+
+static void thr_nap(long us) {
+    struct cng_timespec ts = {0, us * 1000};
+    CNG_SYS(__NR_nanosleep, &ts, 0, 0, 0, 0, 0);
+}
 
 static unsigned thr_hash(long tid) {
     return (unsigned)((unsigned long)tid * 2654435761u) % THR_N;
@@ -258,13 +266,20 @@ unsigned long cng_thread_alt(unsigned long *size) {
     return t->alt;
 }
 
-/* The stacks of threads that are gone, given back. */
-static void thr_reclaim(void) {
+/* The stacks of threads that are gone, given back. Returns how many threads are
+ * on their way still: a number that has a record is a later thread's, which the
+ * kernel has given it to. */
+static int thr_reclaim(void) {
     long pid = sys_getpid();
+    int leaving = 0;
     for (int i = 0; i < DEAD_N; i++) {
         long tid = __atomic_load_n(&g_dead[i].tid, __ATOMIC_ACQUIRE);
-        if (tid <= 0 || CNG_SYS(__NR_tgkill, pid, tid, 0, 0, 0, 0) != -ESRCH)
+        if (tid <= 0)
             continue;
+        if (CNG_SYS(__NR_tgkill, pid, tid, 0, 0, 0, 0) != -ESRCH) {
+            leaving += !thr_find(tid);
+            continue;
+        }
         if (!__atomic_compare_exchange_n(&g_dead[i].tid, &tid, -1, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
@@ -272,25 +287,152 @@ static void thr_reclaim(void) {
         sys_munmap((void *)g_dead[i].map, g_dead[i].len);
         __atomic_store_n(&g_dead[i].tid, 0, __ATOMIC_RELEASE);
     }
+    return leaving;
 }
 
 static void thr_bury(long tid, unsigned long map, unsigned long len) {
-    for (int i = 0; i < DEAD_N; i++) {
-        long z = 0;
-        if (__atomic_compare_exchange_n(&g_dead[i].tid, &z, -1, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            g_dead[i].map = map;
-            g_dead[i].len = len;
-            __atomic_store_n(&g_dead[i].tid, tid, __ATOMIC_RELEASE);
-            return;
+    for (int k = 0; k < 1000; k++) {
+        /* From a place of its own on, or hundreds that end at once would all
+         * look through the same ones. */
+        for (int j = 0; j < DEAD_N; j++) {
+            int i = (int)((tid + j) % DEAD_N);
+            long z = 0;
+            if (__atomic_compare_exchange_n(&g_dead[i].tid, &z, -1, 0,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_RELAXED)) {
+                g_dead[i].map = map;
+                g_dead[i].len = len;
+                __atomic_store_n(&g_dead[i].tid, tid, __ATOMIC_RELEASE);
+                return;
+            }
         }
+        /* Full all the same, of threads that are gone or about to be: a fork
+         * looks for the latter here, so there has to be a place for each. */
+        if (k)
+            thr_nap(1000);
+        thr_reclaim();
     }
-    /* Full: this one stays mapped, which is all a full table costs. */
+    /* Still full: this one stays mapped, and no fork waits for it. */
 }
 
-void cng_thread_reclaim(void) { thr_reclaim(); }
+void cng_thread_reclaim(void) { (void)thr_reclaim(); }
 
-/* Threads of ours on their way in: counted from before the pthread_create
+/* ---- a fork, and threads inside the libc --------------------------------- */
+
+/* A fork waits until no other thread is inside the host's libc, and keeps them
+ * out until it is made.
+ *
+ * What a thread was in the middle of there stays as it is in the child, which
+ * has no such thread to finish it. glibc's and musl's fork() see to their lists
+ * of threads and the locks on them, bionic's does not. The lock was held for
+ * good in a child forked while a sibling was putting a thread on the list or
+ * taking one off, and the child's first pthread_create waited for it (a `go
+ * build` on a Pixel 5, the compiler it had started asleep before its first
+ * line). And a thread on its way out was still on the list in a child forked
+ * just then, but its stack, the record of it at the top, was given back there
+ * as a dead thread's: the child's first pthread_create died of a SIGSEGV,
+ * linking the new thread to it. One child in twenty did, of a program that
+ * makes threads without a pause.
+ *
+ * Inside are a thread that makes another, until that one is on its way into the
+ * guest (cng_thread_clone), and one that leaves, until it is gone: nothing
+ * tells when it is through with its libc but that, and its place among the dead
+ * is how a fork knows of it (thr_start). Any number are inside at a time. One
+ * that comes while a fork is under way waits for that fork alone, and is in
+ * before the next; and forks take turns in the order they come. So neither,
+ * however often it comes, keeps the other out.
+ *
+ * Every signal is held off from before a thread goes in, or a fork takes its
+ * turn, until that is over: a handler of the guest's might fork itself, or
+ * never come back. So is SIGSYS, and an exec's de_thread waits for the thread
+ * instead (cng_thread_unsettled). One that it ended in between would keep the
+ * others waiting for good; and one that it ended inside the libc's fork() had
+ * the locks that takes for the fork, bionic's malloc's and its random numbers'
+ * among them, and the first thread of the program executed next waited for them
+ * for good.
+ *
+ * A fork waits for some ten seconds at most: a thread that is in there for
+ * longer has been stopped by somebody outside, a debugger of the host's. */
+static struct {
+    u32 in, out;   /* threads that went in and that came out, counted in fours;
+                    * the two bits below, in `in`: a fork is under way (2), and
+                    * its turn's last bit, which the next one's differs in */
+    u32 next, now; /* the turn the next fork is given, and the one it is */
+} g_libc;
+
+static void libc_sleep(u32 *w, u32 v) {
+    long ts[2] = {0, 100 * 1000000};
+    CNG_SYS(__NR_futex, w, 128 /* FUTEX_WAIT_PRIVATE */, v, ts, 0, 0);
+}
+
+static void libc_wake(u32 *w) {
+    CNG_SYS(__NR_futex, w, 129 /* FUTEX_WAKE_PRIVATE */, 0x7fffffff, 0, 0, 0);
+}
+
+static void libc_in(void) {
+    u32 mark = __atomic_fetch_add(&g_libc.in, 4, __ATOMIC_SEQ_CST) & 3, v;
+    while (mark &&
+           ((v = __atomic_load_n(&g_libc.in, __ATOMIC_SEQ_CST)) & 3) == mark)
+        libc_sleep(&g_libc.in, v);
+}
+
+static void libc_out(void) {
+    __atomic_add_fetch(&g_libc.out, 4, __ATOMIC_SEQ_CST);
+}
+
+/* Is a thread inside, or a fork under way or waiting for its turn? */
+static int libc_busy(void) {
+    return (__atomic_load_n(&g_libc.in, __ATOMIC_SEQ_CST) & ~3u) !=
+               __atomic_load_n(&g_libc.out, __ATOMIC_SEQ_CST) ||
+           __atomic_load_n(&g_libc.next, __ATOMIC_SEQ_CST) !=
+               __atomic_load_n(&g_libc.now, __ATOMIC_SEQ_CST);
+}
+
+static unsigned long signals_off(void) {
+    unsigned long all = ~0UL, was = 0;
+    CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, (long)&all, (long)&was,
+            sizeof all, 0, 0);
+    return was;
+}
+
+static void signals_back(unsigned long was) {
+    CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, (long)&was, 0, sizeof was,
+            0, 0);
+}
+
+/* Returns the caller's mask, for cng_thread_fork_end. */
+unsigned long cng_thread_fork_begin(void) {
+    unsigned long was = signals_off();
+    u32 turn = __atomic_fetch_add(&g_libc.next, 1, __ATOMIC_SEQ_CST), v;
+    while ((v = __atomic_load_n(&g_libc.now, __ATOMIC_SEQ_CST)) != turn)
+        libc_sleep(&g_libc.now, v);
+    u32 went = __atomic_fetch_add(&g_libc.in, 2 | (turn & 1), __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 65000; i++) {
+        if (__atomic_load_n(&g_libc.out, __ATOMIC_SEQ_CST) == went &&
+            !thr_reclaim())
+            break;
+        if (i < 50)
+            CNG_SYS(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+        else
+            thr_nap(100);
+    }
+    return was;
+}
+
+/* The fork is made, or was refused. In the child there is nobody else. */
+void cng_thread_fork_end(int child, unsigned long was) {
+    if (child) {
+        memset(&g_libc, 0, sizeof g_libc);
+    } else {
+        __atomic_fetch_and(&g_libc.in, ~3u, __ATOMIC_SEQ_CST);
+        libc_wake(&g_libc.in);
+        __atomic_add_fetch(&g_libc.now, 1, __ATOMIC_SEQ_CST);
+        libc_wake(&g_libc.now);
+    }
+    signals_back(was);
+}
+
+/* A thread of ours on its way in: inside (above) from before the pthread_create
  * (cng_thread_clone) until the new thread has told its parent how it went
  * and is on its way into the guest (thr_start), with SIGSYS held off the
  * whole way, in the parent and in the child -- which the libcs' own
@@ -303,8 +445,7 @@ void cng_thread_reclaim(void) { thr_reclaim(); }
  *
  *  - the parent must not die of one inside the pthread_create, holding the
  *    libc's locks there (its stack list, the malloc arena) for every later
- *    thread to wait on, or between the count and the call, which would leave
- *    the count up for good; nor while it waits for the child's word, since
+ *    thread to wait on; nor while it waits for the child's word, since
  *    what the child starts from (struct thr_start) is on the parent's
  *    scratch stack, which a death there unmaps (cng_scratch_release) while
  *    the child is still reading it: a SIGSEGV in thr_start, the whole
@@ -316,16 +457,17 @@ void cng_thread_reclaim(void) { thr_reclaim(); }
  * The child's comes back with the guest's mask, by the rt_sigreturn into the
  * guest (cng_thread_enter), and a request sent meanwhile is taken there, at
  * the guest's first instruction, and unwinds the thread to its start. */
-static int g_thr_starting;
+
 static int g_thr_live = 1; /* cng_thread_exits_last */
 
-/* Is `tid` possibly a thread of ours on its way in or out, which holds SIGSYS
- * off for a moment and is to be waited for rather than given up on (execve.c,
- * de_thread)? On its way out: buried, and not gone yet. On its way in: any
- * thread at all while one is starting, as a starting one has no record yet
- * and the parent making it is blocked too. */
+/* Is `tid` possibly a thread of ours on its way in or out, or in a fork, which
+ * holds SIGSYS off for a moment and is to be waited for rather than given up on
+ * (execve.c, de_thread)? On its way out: buried, and not gone yet. Otherwise
+ * any thread at all while one is inside or a fork is under way (above), as one
+ * that is starting has no record yet and the parent making it is blocked
+ * too. */
 int cng_thread_unsettled(long tid) {
-    if (__atomic_load_n(&g_thr_starting, __ATOMIC_SEQ_CST) > 0)
+    if (libc_busy())
         return 1;
     for (int i = 0; i < DEAD_N; i++)
         if (__atomic_load_n(&g_dead[i].tid, __ATOMIC_ACQUIRE) == tid)
@@ -397,7 +539,6 @@ static void *thr_start(void *arg) {
     if (!t) {
         thr_bury(tid, s->map, s->maplen);
         thr_report(s, -EAGAIN);
-        __atomic_sub_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
         return 0;
     }
     __asm__ volatile("mrs %0, tpidr_el0\n\tmov %1, x18"
@@ -429,7 +570,7 @@ static void *thr_start(void *arg) {
         /* An exit, unwound to here (cng_thread_exit): off the scratch stack
          * now, which goes back, and this one with the thread.
          *
-         * SIGSYS is held off from here to the end, and the thread buried
+         * Every signal is held off from here to the end, and the thread buried
          * first, so that an exec's de_thread waits for it (it is unsettled
          * now: cng_thread_unsettled) instead of telling it again. Told, it
          * died where it stood -- with no record left to unwind by, the raw
@@ -439,11 +580,10 @@ static void *thr_start(void *arg) {
          * after it waited for good, a pthread_create of ours and the next
          * exiting thread's among them (m6's chain shape on the x86 runner,
          * threads left behind by the exec one run in four). */
-        unsigned long sys = 1UL << (CNG_SIGSYS - 1);
-        CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, (long)&sys, 0, sizeof sys,
-                0, 0);
+        (void)signals_off();
         long me = sys_gettid();
         struct cng_thr *u = thr_find(me);
+        libc_in(); /* until a fork can tell that it is leaving */
         if (u)
             thr_bury(me, u->map, u->maplen);
         cng_scratch_release(me);
@@ -455,13 +595,13 @@ static void *thr_start(void *arg) {
             }
             thr_free(u);
         }
+        libc_out();
         return 0;
     }
     /* Started: an exit has somewhere to unwind to now. SIGSYS stays held off,
-     * as it has been since the parent's pthread_create (g_thr_starting),
-     * until the parent has been told how it went and the guest's mask comes
-     * back with the guest (see the top): a de_thread request sent meanwhile
-     * is taken there. */
+     * as it has been since the parent's pthread_create, until the parent has
+     * been told how it went and the guest's mask comes back with the guest (see
+     * the top): a de_thread request sent meanwhile is taken there. */
 
     /* What its libc set up that a kernel's new thread has none of. The
      * robust list is given to the kernel as the call asked, none (where the
@@ -489,7 +629,6 @@ static void *thr_start(void *arg) {
         thr_bury(tid, t->map, t->maplen);
         thr_free(t);
         thr_report(s, (int)e);
-        __atomic_sub_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
         return 0;
     }
     cng_nnp_adopt(s->nnp);
@@ -529,11 +668,8 @@ static void *thr_start(void *arg) {
     if (pt.event && !cng_pt_thread_claim(&pt))
         s->pt.event = 0;
 
-    /* `s` is not touched again: the parent may be gone with it once told.
-     * Uncounted before the guest's mask comes back: the unwind a request
-     * then makes does not come back here. */
+    /* `s` is not touched again: the parent may be gone with it once told. */
     thr_report(s, (int)tid);
-    __atomic_sub_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
     /* ...and its first stop, before the guest's first instruction, on the
      * frame it enters with. */
     if (pt.event)
@@ -599,18 +735,14 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
     pthread_attr_init(&attr);
     pthread_attr_setstack(&attr, (void *)(base + g + THR_ALT), THR_STACK);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    /* SIGSYS held off, and the thread counted as starting (g_thr_starting),
-     * until the child has said how it went: `s` is on this stack. The child
-     * inherits the mask and enters the guest with the guest's. */
-    unsigned long sys = 1UL << (CNG_SIGSYS - 1), was;
-    CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, (long)&sys, (long)&was,
-            sizeof sys, 0, 0);
+    /* Inside, and every signal held off, until the child has said how it went:
+     * `s` is on this stack. The child inherits the mask and enters the guest
+     * with the guest's. */
+    unsigned long was = signals_off();
     cng_own_threads(); /* each names its own in /proc from the first one on */
-    __atomic_add_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
+    libc_in();
     __atomic_add_fetch(&g_thr_live, 1, __ATOMIC_SEQ_CST);
     int err = pthread_create(&pt, &attr, thr_start, &s);
-    if (err)
-        __atomic_sub_fetch(&g_thr_starting, 1, __ATOMIC_SEQ_CST);
     pthread_attr_destroy(&attr);
     for (int k = 0; k < 2; k++)
         if (had[k])
@@ -620,8 +752,8 @@ long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
     int v = 0;
     while (!err && (v = __atomic_load_n(&s.state, __ATOMIC_ACQUIRE)) == 0)
         CNG_SYS(__NR_futex, &s.state, 0 /* FUTEX_WAIT */, 0, 0, 0, 0);
-    CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, (long)&was, 0, sizeof was,
-            0, 0);
+    libc_out();
+    signals_back(was);
     if (err || v <= 0)
         __atomic_sub_fetch(&g_thr_live, 1, __ATOMIC_SEQ_CST);
     if (err) {
@@ -682,7 +814,9 @@ void cng_thread_exit(void) {
  * threads still holds their records, on those stacks (see the top). */
 void cng_thread_fork_child(void) {
     long tid = sys_gettid();
-    g_thr_starting = 0; /* the parent's, starting there: none here */
+    for (int i = 0; i < DEAD_N; i++)
+        if (g_dead[i].tid < 0) /* being given back there: nobody does it here */
+            g_dead[i].tid = 0;
     cng_thread_alone();
     unsigned long tp, x18;
     __asm__ volatile("mrs %0, tpidr_el0\n\tmov %1, x18" : "=r"(tp), "=r"(x18));
@@ -804,7 +938,8 @@ long cng_thread_tid_address(unsigned long addr) {
 
 /* The libc's fork(), from the SIGSYS handler (dispatch.c, cng_clone_convert):
  * the child's pid, 0 in the child, or -errno. The handler interrupted the
- * guest, never the libc, so no lock of the libc's is this thread's. */
+ * guest, never the libc, so no lock of the libc's is this thread's, and none is
+ * another's (cng_thread_fork_begin). */
 long cng_host_fork(void) {
     pid_t p = fork();
     return p < 0 ? -(long)errno : (long)p;

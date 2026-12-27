@@ -5026,6 +5026,15 @@ check_fixture vforkback $'spawn_missing: r=ENOENT waited=0\nspawn_ok: r=0 exited
 # --native older values came back over the neighbours' newer ones, and a Go
 # program, whose goroutines' stacks lie side by side, died as it ran a command.
 check_fixture vforkthr $'one mapping, exit: rc=0 stores undone: 0, child\'s writes: all, rseq: right\none mapping, exec: rc=0 stores undone: 0, child\'s writes: all, rseq: right\nshared memory above, exit: rc=0 stores undone: 0, child\'s writes: all, rseq: right\nshared memory above, exec: rc=0 stores undone: 0, child\'s writes: all, rseq: right\nchild\'s number: rc=0 stores undone: 0, SIGCHLD: right, SIGURG: right\na program that is not there: rc=0 main thread: ENOENT, thread: ENOENT'
+# A fork made while other threads of the program begin and end: the child, which
+# has none of them, makes a thread of its own all the same, and so does each of
+# the programs a program executes one after the other while threads of it fork.
+# Under --native the guest's threads are the host libc's, and Android's leaves
+# its list of threads as a fork found it: one child in twenty died at its first
+# thread, and now and then one waited there for good, in a Go build. And an
+# execve took back a file of the system's properties which that libc had mapped
+# and went on reading (Android 8). Self-checking.
+check_fixture forkchurn $'fork: 0 not made, 0 hung, 0 died, threads made meanwhile: yes\nvfork: 0 not made, 0 hung, 0 died, threads made meanwhile: yes\nfork, two threads at once: 0 not made, 0 hung, 0 died, threads made meanwhile: yes\nexecve, forks and threads beside it: every program came to its end'
 # sigaltstack: the flags word kept as given and written raw into the frame's
 # uc_stack, the modes judged, SS_AUTODISARM disarming the stack for the
 # handler's run and rt_sigreturn restoring it. Self-checking: qemu-user knows

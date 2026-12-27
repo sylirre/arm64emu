@@ -556,7 +556,15 @@ the `rt_sigreturn` into the guest -- its parent until it has said how the start
 went -- so that no request kills either inside its libc, whose locks (the
 malloc arena's among them) would stay held, nor the parent while the child is
 still reading what it was started from, on the parent's stack; the de_thread
-waits for a thread on its way in or out instead (`cng_thread_unsettled`). Each thread of ours has a
+waits for a thread on its way in or out instead (`cng_thread_unsettled`). A fork
+is made while no other thread is inside the libc (`cng_thread_fork_begin`): it
+waits for one that makes a thread, until that is on its way into the guest, and
+for one that leaves, until it is gone, and one that would go in waits for the
+fork. bionic's `fork()` leaves its list of threads, and the lock on it, to the
+child as it finds them, and a child whose parent had a thread coming or going
+just then died at its own first thread, or waited there for good. The forking
+thread holds SIGSYS off as well: ended by an exec's de_thread, it left the locks
+the libc's `fork()` takes held for the next program. Each thread of ours has a
 kernel alternate signal stack of ours while the guest has none, so the SIGSYS
 frame of an exit made after unmapping the thread's own stack (musl's
 `__unmapself`, bionic's teardown) has somewhere to go; `sigaltstack` is trapped

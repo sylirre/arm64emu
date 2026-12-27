@@ -1513,7 +1513,12 @@ others wait in each of those places, and check that none of them notices: no
 threads coming and going hang no fork, and that an execve racing the forks is
 still made. With the hold taken out, the `held` row fails. With one wait left
 unparked, every fork stalls 2 s and the run hits its alarm; a single stall
-fails the row too, through the notice the fork prints.
+fails the row too, through the notice the fork prints. `forkchurn.c` beside it
+looks at the children themselves: made while threads begin and end, by `fork`
+and by `vfork`, each has to make a thread of its own, and so has each of thirty
+programs executed one by the other while threads fork. The native tier
+holds its threads off the libc in a way of its own (native.md, "Guest threads
+are the host's").
 
 #### A child inherits no descriptor of the emulator's own
 

@@ -304,6 +304,10 @@ void cng_thread_alone(void);
 int cng_thread_unwinds(void);
 void cng_thread_exit(void) __attribute__((noreturn));
 void cng_thread_fork_child(void);
+/* Around a fork: from the one to the other no other thread is inside the host's
+ * libc, and no signal is taken, an exec's request included (thread.c). */
+unsigned long cng_thread_fork_begin(void);
+void cng_thread_fork_end(int child, unsigned long was);
 void cng_thread_reclaim(void);
 void cng_thread_main(unsigned long tp, unsigned long x18);
 long cng_host_fork(void);
@@ -312,8 +316,9 @@ int cng_thread_altstack(struct cng_ucontext *uc, const void *uss, void *uoss,
                         long *ret);
 int cng_thread_host_mark(unsigned long lo, unsigned long hi);
 long cng_thread_tid_address(unsigned long addr);
-/* A thread of ours on its way in or out, which holds SIGSYS off meanwhile: an
- * exec's de_thread waits for it instead of giving it up (thread.c). */
+/* A thread of ours on its way in or out, or in a fork, which holds SIGSYS off
+ * meanwhile: an exec's de_thread waits for it instead of giving it up
+ * (thread.c). */
 int cng_thread_unsettled(long tid);
 /* This thread's scratch slot, given up for good: the thread is leaving
  * through no frame of ours (sigsys.c). */

@@ -5820,6 +5820,30 @@ kernel 3.18 (Galaxy S7).
     there is such a file: 35 µs then, or 1.3 ms on the S7, whose libc keeps the
     addresses in its malloc's memory.
 
+- [x] **M131 — a fork while threads come and go**
+  - On Android a child of a program with several threads died now and then at
+    the first thread it made itself, or waited there for good: one in twenty of
+    a program that makes threads without a pause (Pixel 5), and once the
+    compiler that a `go build` had started. bionic's `fork()` leaves its list of
+    threads, and the lock on it, to the child as it finds them. A sibling that
+    was making a thread or leaving just then had the lock, which nobody in the
+    child gives back; and the record of one on its way out lay on a stack that
+    the child gave back as a dead thread's. A fork is made while no other thread
+    is inside the libc now (`cng_thread_fork_begin`): those that would go in
+    wait for the one fork that is under way, and are in before the next.
+  - A thread that another's `execve` ended inside the libc's `fork()` left the
+    locks held that the call takes, and the next program's first thread waited
+    for them for good: a program whose threads fork, executing itself twenty
+    times over, never came to its end there. The forking thread holds SIGSYS off
+    now, and the de_thread waits for it.
+  - The stacks of threads on their way out have a place each for as many threads
+    as there can be, 1024. Of more than 256 that ended at once, the rest stayed
+    mapped until the program was over.
+  - It costs nothing that can be measured: a fork takes 1.5 ms on the Pixel as
+    before, a thread made and joined 0.15 ms, 300 that end at once 0.16 s.
+  - Fixture `forkchurn`, which M30 runs under both tiers; its last part is the
+    program that executes itself, M130's too.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes
