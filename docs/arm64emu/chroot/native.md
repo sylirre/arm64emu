@@ -582,12 +582,19 @@ thread record and TLS from the stack we give them, while bionic carves only the
 record there and maps the rest (its TLS, a shadow call stack, an alternate
 stack), so each thread marks an address inside each of those -- its thread
 pointer, x18, the alternate stack bionic set -- and the sweep keeps the mapping
-a mark lies in with the guards that abut it. bionic's fork child keeps every
-thread's record on its list of threads, so it keeps the other threads' stacks
-too. Of the scratch stacks the handler's work runs on, keyed by tid, a fork
-child keeps the forking thread's, which the handler making the fork stands on
-and holds by its index: the child takes it over under its own tid at that
-index, and gives the other threads' back.
+a mark lies in with the guards that abut it. bionic also maps the files of
+Android's system properties, each when it first looks up a property that is in
+it, and goes on reading them there: what it does for a thread looks some up now
+and then, when a mutex of its own is held or a line for the system's log is
+written. A program of bionic's maps the same files, and `/proc/self/maps` says
+of none whose it is. So the sweep looks for their addresses in the memory the
+host's libc had written to when the floor was taken, where that libc keeps
+those of its own (`cng_own_libc`), and gives back the rest. bionic's fork child
+keeps every thread's record on its list of threads, so it keeps the other
+threads' stacks too. Of the scratch stacks the handler's work runs on, keyed by
+tid, a fork child keeps the forking thread's, which the handler making the fork
+stands on and holds by its index: the child takes it over under its own tid at
+that index, and gives the other threads' back.
 
 **The filter is the whole of the interception.** When it cannot be installed
 there is nothing left that intercepts, and the invocation — a rootfs, binds,

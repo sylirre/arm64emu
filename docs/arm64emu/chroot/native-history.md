@@ -5800,6 +5800,26 @@ kernel 3.18 (Galaxy S7).
     arm64emu at work, and none of 1600 killed in a stop of another kind. The
     row passed when M18 was run again.
 
+- [x] **M130 — a file of the libc's that an execve took**
+  - bionic maps a file of the system's properties when it first looks up one
+    that is in it, which may be long after the floor was taken: at the first
+    mutex of its own that it finds held, or the first line it writes to the
+    system's log (a Galaxy S7's writes one when a new thread is done before its
+    maker is). The sweep unmapped it as the program's, and at its next look there
+    the libc died of a SIGSEGV, or never came back. On the S7 a program that
+    executes itself thirty times over, with threads that fork, came to its end
+    in one run of six; in two of three once a fork waited for the threads
+    (M131); and in all of 105 now. The sweep asks the libc's own memory which of
+    those files are the libc's (`cng_own_libc`).
+  - Two other ways were tried. Mapping all the files beforehand, which bionic
+    has a call for, costs each process 34 to 137 mappings and each start 2 to 19
+    ms. And a filter that refuses the libc such a mapping has the S7's write a
+    line to the log about it, whose `connect()` looks up a property again, and so
+    on without end.
+  - It costs a start 0.1 ms, or 0.35 ms on the S7, and an execve nothing until
+    there is such a file: 35 µs then, or 1.3 ms on the S7, whose libc keeps the
+    addresses in its malloc's memory.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

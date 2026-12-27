@@ -6,6 +6,7 @@
  * execve can only give the outgoing program's memory back if it can tell that
  * memory from ours, and this is where that question is answered.
  */
+#include "cng/loader.h"
 #include "cng/monitor.h"
 #include "cng/ownmap.h"
 #include "cng/rt.h"
@@ -228,12 +229,72 @@ int cng_maps_walk(int (*fn)(unsigned long lo, unsigned long hi,
 
 /* ---- the floor ----------------------------------------------------------- */
 
+/* Where a libc that is bionic keeps the addresses of the property files it has
+ * mapped, and will keep those of the ones it is to map (cng_own_libc). It made
+ * the room as it started: since Android 9 in a mapping of its own, whose name
+ * begins like this, and in its heap before. */
+#define PROPS_NODES "[anon:System property"
+static struct cng_tab g_libc = CNG_TAB_INIT(struct own_range);
+static unsigned long g_libc_n;
+static int g_libc_nodes; /* there is that mapping, and it is all that counts */
+static int g_libc_props; /* it has mapped one */
+
+static int libc_add(unsigned long lo, unsigned long hi) {
+    struct own_range *r = cng_tab_at(&g_libc, g_libc_n);
+    if (!r)
+        return 1;
+    r->lo = lo;
+    r->hi = hi;
+    g_libc_n++;
+    return 0;
+}
+
+/* One mapping of the libc's, less what nothing has touched so far, which is
+ * most of a heap: an allocator reserves by the megabyte. */
+static int libc_seen(unsigned long lo, unsigned long hi) {
+    unsigned char in[256];
+    unsigned long page = cng_page_size, most = sizeof in * page, run = 0;
+    for (unsigned long at = lo, i = 0; at < hi; at += page, i++) {
+        if (i == sizeof in)
+            i = 0;
+        if (i == 0 && CNG_SYS(__NR_mincore, at, hi - at < most ? hi - at : most,
+                              in, 0, 0, 0) != 0)
+            memset(in, 1, sizeof in); /* no answer: all of it, then */
+        if (in[i] & 1) {
+            if (!run)
+                run = at;
+        } else if (run) {
+            if (libc_add(run, at))
+                return 1;
+            run = 0;
+        }
+    }
+    return run ? libc_add(run, hi) : 0;
+}
+
+int cng_own_libc(unsigned long i, unsigned long *lo, unsigned long *hi) {
+    const struct own_range *r = i < g_libc_n ? cng_tab_peek(&g_libc, i) : 0;
+    if (!r)
+        return 0;
+    *lo = r->lo;
+    *hi = r->hi;
+    return 1;
+}
+
 /* Contiguous mappings are merged as they arrive — an ELF image is three or four
  * VMAs that abut, and the table is small on purpose. */
-static int floor_seen(unsigned long lo, unsigned long hi, const char *path,
-                      void *ctx) {
+static int floor_seen(unsigned long lo, unsigned long hi, const char *perms,
+                      const char *path, void *ctx) {
     unsigned long *last = ctx;
-    (void)path;
+    int nodes = !strncmp(path, PROPS_NODES, sizeof PROPS_NODES - 1);
+    g_libc_props |= !strncmp(path, CNG_PROPS_DIR, sizeof CNG_PROPS_DIR - 1);
+    if (nodes && !g_libc_nodes) {
+        g_libc_nodes = 1;
+        g_libc_n = 0;
+    }
+    if (nodes == g_libc_nodes && !strncmp(perms, "rw-p", 4) &&
+        !cng_hits_image(lo, hi - lo) && libc_seen(lo, hi))
+        return 1; /* no page for the table */
     if (last[1] == lo) { /* abuts the run we are accumulating: extend it */
         last[1] = hi;
         return 0;
@@ -247,11 +308,13 @@ static int floor_seen(unsigned long lo, unsigned long hi, const char *path,
 
 void cng_own_floor(void) {
     unsigned long last[2] = {0, 0};
-    if (cng_maps_walk(floor_seen, last) != 0) {
+    if (cng_maps_walk_perms(floor_seen, last) != 0) {
         own_lose(); /* an incomplete floor is not a floor */
         return;
     }
     if (last[1] && own_add(last[0], last[1]) != 0)
         return;
+    if (!g_libc_props)
+        g_libc_n = 0;
     g_own_floored = 1;
 }

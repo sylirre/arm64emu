@@ -54,6 +54,16 @@ int cng_hits_monitor(unsigned long addr, unsigned long len);
  * direction. */
 void cng_own_floor(void);
 
+/* The files Android keeps its system properties in, which bionic maps
+ * (execve.c, sweep_props). */
+#define CNG_PROPS_DIR "/dev/__properties__/"
+
+/* The memory the host's libc keeps the addresses of its property files in, the
+ * later ones' too: the i-th piece of what it had written to when the floor was
+ * taken, or 0 past the last. A piece may have been given back since. None at
+ * all where the libc has no use for those files. */
+int cng_own_libc(unsigned long i, unsigned long *lo, unsigned long *hi);
+
 /* Is the answer trustworthy enough to unmap on? Zero until the floor is taken,
  * and zero forever after a record is lost. */
 int cng_own_ready(void);

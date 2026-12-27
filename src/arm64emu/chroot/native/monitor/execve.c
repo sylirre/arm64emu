@@ -1444,6 +1444,8 @@ void cng_exec_reap(void) {
  * walking it again would be walking forever. */
 #define SWEEP_MAX 256 /* victims per pass: 4 KiB of the scratch stack */
 
+#define PROPS_MAX 64 /* property files per pass (sweep_props) */
+
 /* The host's libc's memory for a thread of ours is not the program's either
  * (thread.c: bionic's thread mapping, shadow call stack and alternate stack),
  * and the thread marks an address inside each. The mapping a mark lies in is
@@ -1457,6 +1459,8 @@ struct sweep_ctx {
     int n;
     struct exec_range held; /* the last victim, until the next is seen */
     unsigned long mark_hi;  /* the end of a mapping kept for a mark, or 0 */
+    struct exec_range prop[PROPS_MAX]; /* property files, by address */
+    int nprop;
 };
 
 /* The kernel's own pseudo-mappings, which are not memory we mapped and not
@@ -1515,8 +1519,69 @@ static int sweep_seen(unsigned long lo, unsigned long hi, const char *path,
     for (int i = 0; i < EXEC_GEN_MAX; i++)
         if (range_overlap(&r, &g_gen_live[i]) || range_overlap(&r, &g_gen_dead[i]))
             return 0; /* the incoming generation, or one the reap still owes */
+    if (!strncmp(path, CNG_PROPS_DIR, sizeof CNG_PROPS_DIR - 1)) {
+        if (s->nprop == PROPS_MAX)
+            return 1;
+        s->prop[s->nprop++] = r; /* the program's, or the libc's */
+        return 0;
+    }
     s->held = r;
     return 0;
+}
+
+/* The files of Android's system properties a walk found, one file for each
+ * security context: the host's libc's are ours from here on, and the program's
+ * go. Returns how many were settled.
+ *
+ * bionic maps such a file when it first looks up a property that is in it, and
+ * keeps the address for good. What we call of it for a guest thread looks
+ * properties up now and then: a thread that finds a mutex of the libc's held
+ * asks whether that is to be traced, and a line for the system's log is written
+ * as two more say. So the libc may map a file long after the floor was taken,
+ * and the sweep gave it back as the program's: the libc's next look into it was
+ * a SIGSEGV, or, with something of the next program's at the address, a mutex
+ * waited for for good (Android 8 on a Galaxy S7: one run in three of a program
+ * that executes itself thirty times over while its threads fork). To have the
+ * libc map them all before the floor is taken would cost every start 2 to 19
+ * ms, and every process 34 to 137 mappings, which a fork copies.
+ *
+ * A program of bionic's maps the same files, and nothing in /proc/self/maps
+ * says whose a mapping is. The libc's memory does (cng_own_libc): the address
+ * of each of its files is there. */
+static int sweep_props(struct sweep_ctx *s, unsigned long *bytes) {
+    unsigned long first = s->prop[0].lo;
+    unsigned long span = s->prop[s->nprop - 1].lo - first;
+    unsigned long w[2048], libcs = 0, lo, hi, n;
+    for (unsigned long p = 0; cng_own_libc(p, &lo, &hi); p++)
+        for (; lo < hi; lo += n) {
+            /* Copied by the kernel, which tagged memory does not stop. Where
+             * some of a piece is gone, the rest is read by the page. */
+            n = hi - lo < sizeof w ? hi - lo : sizeof w;
+            if (cng_user_lookin(w, (const void *)lo, n) != 0) {
+                n = 4096;
+                if (cng_user_lookin(w, (const void *)lo, n) != 0)
+                    continue;
+            }
+            for (unsigned long i = 0; i < n / sizeof w[0]; i++)
+                for (int k = 0; w[i] - first <= span && k < s->nprop; k++)
+                    if (w[i] == s->prop[k].lo)
+                        libcs |= 1UL << k;
+        }
+    int settled = 0;
+    for (int k = 0; k < s->nprop; k++) {
+        const struct exec_range *r = &s->prop[k];
+        if (libcs >> k & 1)
+            cng_own_map((void *)r->lo, r->len);
+        else if (sys_munmap((void *)r->lo, r->len) == 0)
+            *bytes += r->len;
+        else
+            continue;
+        settled++;
+    }
+    if (cng_g_debug && libcs)
+        cng_dprintf(2, "[cng] exec: %d property file(s) of the host's libc's\n",
+                    __builtin_popcountl(libcs));
+    return settled;
 }
 
 static void exec_sweep(void) {
@@ -1530,15 +1595,18 @@ static void exec_sweep(void) {
     int total = 0, passes = 0;
     unsigned long bytes = 0;
     for (;;) {
-        s.n = 0;
+        s.n = s.nprop = 0;
         s.held.len = 0;
         s.mark_hi = 0;
-        if (cng_maps_walk(sweep_seen, &s) < 0)
+        int full = cng_maps_walk(sweep_seen, &s);
+        if (full < 0)
             break; /* no maps: nothing is known, so nothing is unmapped */
         /* The last victim, which nothing followed; with the table full, the
          * next pass has it. */
         if (s.held.len && s.n < SWEEP_MAX)
             s.hit[s.n++] = s.held;
+        else if (s.held.len)
+            full = 1;
         passes++;
         int gone = 0;
         for (int i = 0; i < s.n; i++) {
@@ -1547,9 +1615,12 @@ static void exec_sweep(void) {
             bytes += s.hit[i].len;
             gone++;
         }
+        if (s.nprop)
+            gone += sweep_props(&s, &bytes);
         total += gone;
-        if (s.n < SWEEP_MAX || !gone)
-            break; /* the walk ran to the end, or the rest will not go */
+        if (!full || !gone || !cng_own_ready())
+            break; /* the walk ran to the end, or the rest will not go, or a
+                    * property file could not be recorded */
     }
     if (cng_g_debug && total)
         cng_dprintf(2, "[cng] exec: swept %d mapping(s), %lu kB, %d pass(es)\n",
