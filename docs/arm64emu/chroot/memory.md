@@ -957,13 +957,14 @@ guest's own `SIGBUS` can be raised:
   materializes NZCV before calling a helper, so the CPU struct is the whole
   guest state and `cur_insn_pc` names the faulting instruction.
 * From JIT-*generated* code there is nothing to unwind to, since guest registers
-  may live only in host registers. Each inline memory access therefore records
-  its fast-path range and its slow-path entry (`JFixup`), and the handler
-  resumes at the slow path — exactly where a D-TLB probe miss would have gone.
-  That path spills the cached registers and re-runs the access through the
-  helper, which now misses, probes, and raises the guest's abort. Registers
-  survive because the redirect lands on a label the fast path could already have
-  branched to with this machine state.
+  may live only in host registers. Each inline memory access (every backend but
+  ARM32's makes them, whose code calls the helpers) therefore records its
+  fast-path range and its slow-path entry (`JFixup`), and the handler resumes at
+  the slow path — exactly where a D-TLB probe miss would have gone. That path
+  spills the cached registers and re-runs the access through the helper, which
+  now misses, probes, and raises the guest's abort. Registers survive because
+  the redirect lands on a label the fast path could already have branched to
+  with this machine state.
 
 The bracket is a `sigsetjmp` with `savemask` 0 (a register save, no syscall)
 taken once per run-loop round trip, and the fixups are recorded at translate

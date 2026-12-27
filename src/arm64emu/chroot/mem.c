@@ -3090,9 +3090,9 @@ static void __attribute__((cold)) raise_dabort(CPU *c, u64 va, bool write, bool 
  * register (slow_store_dirty) and materializes NZCV before calling a memory
  * helper, so at any faulting point inside emulator C code the CPU struct holds
  * the entire guest state and c->cur_insn_pc names the faulting instruction.
- * A fault inside JIT-*generated* code is the one case that is not recoverable
- * -- guest registers cached in host registers would be lost -- so it is
- * declined and stays fatal.
+ * A fault inside JIT-*generated* code is the one case there is no unwinding
+ * from -- guest registers cached in host registers would be lost -- so it goes
+ * on where it is, at the slow path of the access that took it (jit_fault_fixup).
  *
  * The syscall layer reaches guest memory through the bulk copy helpers at the
  * bottom of this file, and those get their own bracket (BUS_GUARD_BEGIN in
@@ -3170,7 +3170,12 @@ void bus_tls_prewarm(void) {
     ((ucontext_t *)(uc))->uc_mcontext.pc)
 #define BUS_SET_PC(uc, p) \
     (((ucontext_t *)(uc))->uc_mcontext.pc = (unsigned long long)(uintptr_t)(p))
-#else                                /* no JIT backend: never in generated code */
+#elif defined(__i386__)
+#define BUS_FAULT_PC(uc) ((const void *)(uintptr_t) \
+    ((ucontext_t *)(uc))->uc_mcontext.gregs[REG_EIP])
+#define BUS_SET_PC(uc, p) \
+    (((ucontext_t *)(uc))->uc_mcontext.gregs[REG_EIP] = (greg_t)(uintptr_t)(p))
+#else             /* ARM32: generated code reaches guest memory through helpers */
 #define BUS_FAULT_PC(uc) ((void)(uc), (const void *)0)
 #define BUS_SET_PC(uc, p) ((void)(uc), (void)(p))
 #endif

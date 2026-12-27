@@ -2047,6 +2047,44 @@ child 0" ] && [ "$heads" = 3 ] && [ "$tops" = 3 ] && [ "$pids" = 2 ] ||
 fi
 fi
 
+# ---- a bus error out of nowhere, on a page the engine is using (src/arm64emu/
+# chroot/mem.c bus_catcher): the frame has the pc of the access and the address
+# it begins at, the registers as they were before it, and everything ahead of
+# it done once -- for each way to load and store, and for the page the code
+# itself is in. Self-checking: qemu-user goes on running a page it has
+# translated, and so does --jit, which is not asked those last three -- in any
+# row of the JIT suites, whose wrapper's --jit wins over the engine flags given
+# here. ----
+if want faultpc; then
+if [ -n "$AGCC" ]; then
+    FPC=build/tests/arm64emu/chroot/fixtures/faultpc.bin
+    if "$AGCC" -static -O2 -o "$FPC" tests/arm64emu/chroot/fixtures/faultpc.c 2>/dev/null; then
+        fpc_data=$(for c in ldr ldrw ldrsb ldrpre ldrpost ldrxzr ldrwzr ldrbzr ldrswzr \
+                       str strh strpre strpost ldp ldppost ldpxzr ldpwzr stppre stpw \
+                       ldrq strdpre ldpq stpq ld1 st1 ldar stlr ldxr; do
+                       printf '%s: done\n%s again: done\n' "$c" "$c"
+                   done)
+        fpc_code=$'called: done\nrun into: done\nin the loop: done'
+        case "${EMU##*/}" in jit*_emu.sh) fpc_suite=--jit ;; *) fpc_suite= ;; esac
+        for eng in "" "--no-predecode" "--jit"; do
+            lbl="faultpc: ${eng:-predecoded}"
+            fpc_want=$fpc_data$'\n'$fpc_code fpc_arg=
+            case "$fpc_suite$eng" in *--jit*) fpc_want=$fpc_data fpc_arg=data ;; esac
+            got=$(timeout -k 5 60 "$EMU" chroot $eng -E "TMPDIR=$ARM64EMU_SCRATCH" / "$FPC" $fpc_arg 2>/dev/null); rc=$?
+            if [ "$got" = "$fpc_want" ] && [ "$rc" = 0 ]; then
+                pass=$((pass+1)); echo "PASS $lbl"
+            else
+                fail=$((fail+1)); echo "FAIL $lbl (rc=$rc)"
+                diff <(printf '%s\n' "$fpc_want") <(printf '%s\n' "$got") | head -8 | sed 's/^/     /'
+            fi
+        done
+        fx_rm "$FPC"
+    else
+        skip_build "fixtures/faultpc"
+    fi
+fi
+fi
+
 # ---- the SP-alignment check (lib/arm64/sysreg.c sets SCTLR_EL1.SA0 as Linux
 # does; decode.c sp_align_ok, pdrun.c pd_sp_misaligned, the JIT backends'
 # emit_spchk; src/arm64emu/chroot/loop.c, the signal): a load or store
