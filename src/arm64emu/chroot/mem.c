@@ -1010,11 +1010,17 @@ void as_tlb_block_begin(void) {
 }
 void as_tlb_block_end(void) {
     /* `gen` already says what this thread's D-TLB reflects -- a flush inside the
-     * handler kept it current -- so clearing the flag is all that is needed. It
+     * handler kept it current -- so clearing the flag is all that it needs. It
      * is safe even against a drain that raced us: generated code services the
      * interrupt flag as_gen_bump() raised, and so empties the D-TLB, before it
      * probes it again. */
     if (g_pub_slot >= 0) __atomic_store_n(&g_pub[g_pub_slot].blocked, 0, __ATOMIC_RELEASE);
+    /* The fetch cache compares no generation, and the page the call was made
+     * from may be another one's by now, its backing released: the call returns
+     * into what is mapped there (tests: c/codereplace). */
+    CPU *c = t_cpu;
+    if (c && c->eng.gen != __atomic_load_n(&g_as_gen, __ATOMIC_ACQUIRE))
+        c->eng.fetch[0].host = c->eng.fetch[1].host = NULL;
 }
 
 /* Empty this thread's D-TLB and publish the generation, so the quarantine stops
@@ -3307,7 +3313,10 @@ static inline u8 *translate(CPU *c, u64 va, u32 need, bool *perm_fault) {
     CpuEngine *te = &c->eng;                /* this thread's (as_cpu_attach) */
     unsigned long gen = __atomic_load_n(&g_as_gen, __ATOMIC_ACQUIRE);
     if (UNLIKELY(gen != te->gen)) {
+        /* The code page with it: what it was fetched from may be released as
+         * soon as this thread says that it holds nothing older. */
         memset(te->dtlb, 0, (size_t)(te->dtlb_mask + 1) * sizeof *te->dtlb);
+        te->fetch[0].host = te->fetch[1].host = NULL;
         te->gen = gen;
         dtlb_publish(gen);   /* lets the quarantine release what we just dropped */
     }

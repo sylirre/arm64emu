@@ -102,11 +102,15 @@ a re-sync for the calling thread.
   access is a plain `memcpy` — EL0 Linux semantics with `SCTLR.A` clear, no
   extra work).
 - `mem_ifetch` (inline, mem.h): a single-page host-pointer cache per privilege
-  in the CPU's caches, so sequential fetches skip the walk. Invalidated by any
-  mapping change via `tlb_flush_all`. A misaligned PC misses it by construction — the
-  compared key keeps the VA's low two bits, so only the slow path answers such
-  a fetch, and it raises the PC-alignment exception (`SIGBUS`/`BUS_ADRALN`)
-  instead of reading four bytes that straddle the address.
+  in the CPU's caches, so sequential fetches skip the walk. The thread
+  that changes a mapping drops it via `tlb_flush_all`; another one's goes with
+  its D-TLB, when `translate()` finds the generation moved, and on the way out
+  of a system call that found it so (`as_tlb_block_end`), which returns into
+  whatever is mapped there by then (`c/codereplace.c`). A misaligned PC misses
+  it by construction — the compared key keeps the VA's low two bits, so only the
+  slow path answers such a fetch, and it raises the PC-alignment exception
+  (`SIGBUS`/`BUS_ADRALN`) instead of reading four bytes that straddle the
+  address.
 - `mem_host_ptr(c, va, size, acc)`: returns a **stable** host pointer when
   `[va, va+size)` lies within one page and the permission holds; `NULL`
   otherwise. Host backing under a live guest VA never moves while another guest
@@ -404,7 +408,8 @@ With one guest thread left (`as->nthreads`) the whole quarantine goes at once:
 the only D-TLB that could hold such a pointer is the caller's own, already
 emptied by the generation bump every mutation performs. Otherwise each thread
 **publishes the generation its D-TLB reflects**, at the two places it empties
-one — `translate()`'s generation check and `jit_dtlb_reset()` — and an entry is
+one — `translate()`'s generation check and `jit_dtlb_reset()`, which both drop the
+fetch cache's page with it — and an entry is
 released once every registered thread has published a generation *past* the one
 it was retired at. Strictly past, because the retirement is recorded before the
 range's PTEs are cleared (`guest_unmap_impl` punches the region list first and
