@@ -208,26 +208,6 @@ void cpu_reset(CPU *c, u64 entry, unsigned reset_el) {
     sysreg_init(c);
 }
 
-bool cond_holds(CPU *c, unsigned cond) {
-    bool N = (c->nzcv & PS_N) != 0;
-    bool Z = (c->nzcv & PS_Z) != 0;
-    bool C = (c->nzcv & PS_C) != 0;
-    bool V = (c->nzcv & PS_V) != 0;
-    bool r;
-    switch (cond >> 1) {
-        case 0: r = Z; break;                 /* EQ/NE */
-        case 1: r = C; break;                 /* CS/CC */
-        case 2: r = N; break;                 /* MI/PL */
-        case 3: r = V; break;                 /* VS/VC */
-        case 4: r = C && !Z; break;           /* HI/LS */
-        case 5: r = (N == V); break;          /* GE/LT */
-        case 6: r = (N == V) && !Z; break;    /* GT/LE */
-        default: r = true; break;             /* AL/NV */
-    }
-    if ((cond & 1) && cond != 0xf) r = !r;
-    return r;
-}
-
 /* Set whenever any per-instruction debug facility is active (trace/rtrace/prof/
  * ring/cov/tpc). Keeps the step hot path to a single predictable branch when no
  * debugging is enabled, preserving interpreter throughput. */

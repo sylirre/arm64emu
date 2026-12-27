@@ -33,7 +33,11 @@ static CPU *g_sig_cpu;
 static void on_signal(int sig) {
     (void)sig;
     tty_raw_disable();
-    if (g_sig_cpu) { cpu_dump(g_sig_cpu); ring_dump(g_sig_cpu); }
+    if (g_sig_cpu) {
+        pd_sync(g_sig_cpu);    /* the pc and icount pd_run has in registers */
+        cpu_dump(g_sig_cpu);
+        ring_dump(g_sig_cpu);
+    }
     prof_dump(NULL);
     jit_stats_flush();     /* _exit skips atexit; flush ARM64EMU_JIT_STATS if on */
     _exit(0);

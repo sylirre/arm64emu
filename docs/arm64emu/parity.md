@@ -12,8 +12,11 @@ The interpreter (`cpu_step` → `exec_a64`, `lib/arm64/cpu.c` / `lib/arm64/decod
 transcriptions of it that fall back into it:
 
 - Predecoded tier (default): anything `pd_fill` leaves `PD_GENERIC` dispatches to
-  `L_GENERIC: exec_a64(c, insn)` (`lib/arm64/pdrun.c`). The `NEXT` epilogue
-  mirrors `cpu_step`'s tail exactly (icount, the CPU's attention, fetch).
+  `L_GENERIC` (`lib/arm64/pdrun.c`), which hands it to `exec_a64` with the CPU as
+  `cpu_step` has it: `pc`, `cur_insn_pc`, `icount`. Its own handlers keep those in
+  host registers ([pd.md](pd.md), "A run"); `icount` is exact wherever the tier
+  stops, and it looks at the CPU's attention at taken branches and page ends
+  rather than after each instruction.
 - `--jit`: anything the frontend does not translate becomes
   `IRO_CALL1 → jit_exec1 → exec_a64` (`lib/arm64/jit/jit.c`), which replicates
   `cpu_step`'s set-PC / execute / `icount++` contract, including counting
@@ -32,9 +35,10 @@ Divergence can therefore only hide in two places:
 The predecoded tier has almost no inlined-semantics surface: its native handlers are the
 integer/branch/load-store classes plus FP *load/stores* (with their own
 `FP_GUARD`); all FP data-processing, system and exception ops stay GENERIC.
-SP-based memory ops stay native: each memory handler tests the base it read
-for a misaligned SP (`pd_sp_misaligned`) and hands that case to `exec_a64`,
-so SP-alignment faults match.
+A memory handler makes an access only where the D-TLB answers for the whole of
+it, and tests an SP it uses as the base for misalignment (`BASE`); everything
+else goes to `exec_a64` with nothing done yet, so aborts, page crossings, devices
+and SP-alignment faults are the interpreter's own.
 
 ## Deliberate punts (interpreter stays authoritative)
 

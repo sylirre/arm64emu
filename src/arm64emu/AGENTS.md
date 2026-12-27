@@ -96,22 +96,22 @@ Makefile                  (repository root) `make arm64emu` -> build/arm64emu,
 lib/arm64/                the AArch64 emulation both modes run (compiled once
                           per host compiler; includes no program header):
   types.h                 u8..u64 / bool / small helpers
-  cpu.h                   CPU state struct, PSTATE bits, core interpreter API;
-                          the CPU's mode (c->eng.sys/smp: a full system or
-                          user mode, one CPU or concurrent guest threads) and
-                          ops (c->eng.ops, CpuOps: what the library asks of
-                          the program -- exception entry, the memory slow
-                          paths, the timer, PSCI, the JIT's coherence);
+  cpu.h                   CPU state struct, PSTATE bits, condition codes, core
+                          interpreter API; the CPU's mode (c->eng.sys/smp: a
+                          full system or user mode, one CPU or concurrent
+                          guest threads) and ops (c->eng.ops, CpuOps: what the
+                          library asks of the program -- exception entry, the
+                          memory slow paths, the timer, PSCI, the JIT's
+                          coherence);
                           g_env_prefix/arm64_getenv (the knobs' prefix);
                           run control: the engines' contract with the run
                           loop (the attention byte, cpu_irq_poll)
   cpu.c                   reset, cpu_step (fetch/decode/execute driver),
                           interrupt delivery (cpu_take_interrupt), SPSR
-                          pack/unpack, condition codes, cpu_dump, and the
-                          step diagnostics: register trace, coverage-
-                          divergence finder, per-CPU ring buffer, hot-PC
-                          profiler (one per process, atomic), the program's
-                          hooks
+                          pack/unpack, cpu_dump, and the step diagnostics:
+                          register trace, coverage-divergence finder, per-CPU
+                          ring buffer, hot-PC profiler (one per process,
+                          atomic), the program's hooks
   mem.h                   guest memory as the core reaches it: typed accesses,
                           fetch and mem_host_ptr, inline over the CPU's
                           translation caches (c->eng: the D-TLB, whose entry

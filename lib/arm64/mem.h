@@ -56,18 +56,19 @@ static inline DTlbEnt *dtlb_ent(const CPU *c, u64 va) {
     return &c->eng.dtlb[(va >> 12) & c->eng.dtlb_mask];
 }
 
-/* The host address of [va, va+size) if a D-TLB entry maps its page with
- * `need` for the current privilege; NULL otherwise -- a miss, a stale table,
- * an access that crosses a page, or one the entry does not permit. */
-static inline u8 *dtlb_hit(CPU *c, u64 va, unsigned size, u64 need) {
+/* The host address of [va, va+size), of 1 to 4096 bytes, if a D-TLB entry maps
+ * its page with `need` for the current privilege; NULL otherwise -- a miss, a
+ * stale table, an access that crosses a page, or one the entry does not
+ * permit. The crossing needs no test of its own: the entry is the first byte's
+ * and the tag asked of it the last byte's, which is another page's then. */
+static inline u8 *dtlb_hit(const CPU *c, u64 va, unsigned size, u64 need) {
     const CpuEngine *e = &c->eng;
     if (e->gen_src && UNLIKELY(__atomic_load_n(e->gen_src, __ATOMIC_ACQUIRE) != e->gen))
         return NULL;
-    u64 off = va & 0xfffULL;
-    if (UNLIKELY(off + size > 0x1000)) return NULL;
     const DTlbEnt *d = dtlb_ent(c, va);
-    if (d->tag != dtlb_tag(c, va) || !(d->pte & need)) return NULL;
-    return (u8 *)(uintptr_t)(d->pte & ~0xfffULL) + off;
+    if (UNLIKELY(d->tag != dtlb_tag(c, va + size - 1))) return NULL;
+    if (UNLIKELY(!(d->pte & need))) return NULL;
+    return (u8 *)(uintptr_t)(d->pte & ~0xfffULL) + (va & 0xfffULL);
 }
 
 /* ---- the slow paths: the program's ------------------------------------------
@@ -78,11 +79,10 @@ static inline u8 *dtlb_hit(CPU *c, u64 va, unsigned size, u64 need) {
  *
  * These are calls through the CPU's table kept out of line (cpu.c), a jump
  * on, so that the accesses below, inlined at hundreds of sites in the
- * engines, stay plain calls: a call through the table at each of them
- * reshapes the code around it, and the predecoded tier's dispatch (pd_run)
- * measured 0.3 to 3% slower for it, the fetch's single site included. Code
- * that is not inlined that way -- the JIT runtime's helpers -- calls through
- * the table itself. */
+ * decoder, stay plain calls: a call through the table at each of them
+ * reshapes the code around it (0.3 to 3% slower in the predecoded tier, when
+ * its handlers had the accesses inlined too). Code that is not inlined that
+ * way -- the JIT runtime's helpers -- calls through the table itself. */
 bool mem_read_slow(CPU *c, u64 va, unsigned size, u64 *out);
 bool mem_write_slow(CPU *c, u64 va, unsigned size, u64 val);
 bool mem_read128_slow(CPU *c, u64 va, V128 *out);
@@ -100,18 +100,39 @@ void *mem_host_ptr_slow(CPU *c, u64 va, unsigned size, AccType acc);
 void tlb_flush_all(CPU *c);
 void tlb_flush_page(CPU *c, u64 va);
 
-/* ---- typed accesses -----------------------------------------------------------
- * Return false if a fault was raised (the caller abandons the instruction and
- * lets the exception take effect); on success *out holds the data. Sizes are
- * 1 to 8 bytes. Host and guest are both little-endian, so a copy preserves
- * byte order; the power-of-two sizes copy as one load or store, and the
- * others are the pieces of an access split at a page boundary (1..7). */
+/* ---- the bytes of an access ---------------------------------------------------
+ * At a host address, in 1 to 8 bytes or 16. Host and guest are both little-
+ * endian, so a copy preserves byte order; the power-of-two sizes copy as one
+ * load or store, and the others are the pieces of an access split at a page
+ * boundary (1..7).
+ *
+ * What an access meets is the guest's to see: its page can be gone, a file cut
+ * short under a mapping, and that is a bus error at the address the access
+ * begins at, of a load into XZR as of any other. The compiler, which knows of
+ * no such thing, drops a load nobody reads the value of, and makes accesses to
+ * different addresses in the order it likes. So:
+ *
+ * MEM_MADE(v)  the load that v comes from is made, whatever becomes of v;
+ * MEM_THEN()   what is before it is made before what is after it: the halves
+ *              of a pair, and those of 8 and 16 bytes on ARM32, where they are
+ *              several accesses (on i386 SSE2 makes them one, as elsewhere). */
+#define MEM_MADE(v) __asm__ volatile("" : : "r" ((uintptr_t)(v)))
+#define MEM_THEN()  __asm__ volatile("" : : : "memory")
+
 static inline u64 mem_ld(const u8 *p, unsigned size) {
     switch (size) {
         case 1: return *p;
         case 2: { u16 v; memcpy(&v, p, 2); return v; }
         case 4: { u32 v; memcpy(&v, p, 4); return v; }
+#ifdef __arm__
+        case 8: {
+            u32 lo, hi;
+            memcpy(&lo, p, 4); MEM_MADE(lo); MEM_THEN(); memcpy(&hi, p + 4, 4);
+            return lo | (u64)hi << 32;
+        }
+#else
         case 8: { u64 v; memcpy(&v, p, 8); return v; }
+#endif
         default: { u64 v = 0; memcpy(&v, p, size & 7); return v; }
     }
 }
@@ -120,14 +141,40 @@ static inline void mem_st(u8 *p, unsigned size, u64 v) {
         case 1: *p = (u8)v; break;
         case 2: { u16 x = (u16)v; memcpy(p, &x, 2); break; }
         case 4: { u32 x = (u32)v; memcpy(p, &x, 4); break; }
+#ifdef __arm__
+        case 8: mem_st(p, 4, v); MEM_THEN(); mem_st(p + 4, 4, v >> 32); break;
+#else
         case 8: memcpy(p, &v, 8); break;
+#endif
         default: memcpy(p, &v, size & 7); break;
     }
 }
+static inline void mem_ld128(const u8 *p, V128 *v) {
+#ifdef __arm__
+    v->d[0] = mem_ld(p, 8); MEM_THEN(); v->d[1] = mem_ld(p + 8, 8);
+#else
+    memcpy(v, p, 16);
+#endif
+}
+static inline void mem_st128(u8 *p, const V128 *v) {
+#ifdef __arm__
+    mem_st(p, 8, v->d[0]); MEM_THEN(); mem_st(p + 8, 8, v->d[1]);
+#else
+    memcpy(p, v, 16);
+#endif
+}
 
+/* ---- typed accesses -----------------------------------------------------------
+ * Return false if a fault was raised (the caller abandons the instruction and
+ * lets the exception take effect); on success *out holds the data. */
 static inline bool mem_read(CPU *c, u64 va, unsigned size, u64 *out) {
     const u8 *p = dtlb_hit(c, va, size, DTLB_R);
-    if (LIKELY(p != NULL)) { *out = mem_ld(p, size); return true; }
+    if (LIKELY(p != NULL)) {
+        const u64 v = mem_ld(p, size);
+        MEM_MADE(v);
+        *out = v;
+        return true;
+    }
     return mem_read_slow(c, va, size, out);
 }
 static inline bool mem_write(CPU *c, u64 va, unsigned size, u64 val) {
@@ -139,12 +186,12 @@ static inline bool mem_write(CPU *c, u64 va, unsigned size, u64 val) {
  * slow path's two halves are observably the same (same bytes, same fault). */
 static inline bool mem_read128(CPU *c, u64 va, V128 *out) {
     const u8 *p = dtlb_hit(c, va, 16, DTLB_R);
-    if (LIKELY(p != NULL)) { memcpy(out, p, 16); return true; }
+    if (LIKELY(p != NULL)) { mem_ld128(p, out); return true; }
     return mem_read128_slow(c, va, out);
 }
 static inline bool mem_write128(CPU *c, u64 va, const V128 *val) {
     u8 *p = dtlb_hit(c, va, 16, DTLB_W);
-    if (LIKELY(p != NULL)) { memcpy(p, val, 16); return true; }
+    if (LIKELY(p != NULL)) { mem_st128(p, val); return true; }
     return mem_write128_slow(c, va, val);
 }
 

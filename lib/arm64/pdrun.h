@@ -4,9 +4,9 @@
  * instruction — a dense opcode id plus pre-extracted operand fields — that
  * lets the run loop skip exec_a64's classification tree and field extraction
  * for hot instruction forms. Entries are a pure function of the instruction
- * word (PC-relative forms add c->cur_insn_pc at execute time), so comparing
- * the cached word against the freshly fetched one fully validates a hit: no
- * flush is needed for mmap/munmap/execve/self-modifying code.
+ * word (PC-relative forms add the pc at execute time), so comparing the cached
+ * word against the one in memory now fully validates a hit: no flush is needed
+ * for mmap/munmap/execve/self-modifying code.
  *
  * Anything the classifier (lib/arm64 predecode.c) does not recognize with
  * certainty dispatches as PD_GENERIC straight into exec_a64, which stays the
@@ -38,8 +38,15 @@ extern int g_pd;                   /* the tier is on (default); the program
 /* Run instructions back-to-back through the CPU's decode cache
  * (direct-threaded dispatch), the cache allocated on the first call (c->eng.pd).
  * Returns when the CPU asks for attention, when icount reaches `deadline`, or
- * on an instruction-fetch fault; at least one instruction runs. */
+ * on an instruction-fetch fault; at least one instruction runs, and no other
+ * where attention is pending as it is called. After that it is looked at where
+ * the code is not straight -- a taken branch, a page's end, an instruction
+ * exec_a64 ran -- so within a page's worth of instructions. */
 void pd_run(CPU *c, u64 deadline);
+/* Bring c->pc, c->cur_insn_pc and c->icount to the instruction pd_run has in
+ * flight, from a signal handler that interrupted it on its own thread and will
+ * not return to it; nothing to do, and harmless, where it is not running. */
+void pd_sync(CPU *c);
 /* Release the CPU's decode cache: the program calls this when the host thread
  * that ran the CPU is done with it. */
 void pd_cache_free(CPU *c);

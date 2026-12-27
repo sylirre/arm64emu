@@ -112,21 +112,25 @@ something completely different.
 
 ### One instruction (threaded fast path, `pd_run` in `lib/arm64/pdrun.c`)
 
-1. `cur_insn_pc = pc`.
-2. `mem_ifetch(pc, &insn)` — fast path reads through a per-thread single-page
-   host-pointer cache; a miss or fault takes `mem_ifetch_slow`.
-3. Decode-cache lookup: a per-CPU (so per-thread), per-PC cache of the *decoded* form
+1. The page of the pc is translated once, when the code enters it: through a
+   per-thread single-page host-pointer cache; a miss or fault takes
+   `mem_ifetch_slow`. From there the loop holds the instruction's host address
+   and its decode-cache entry in registers and moves both; the pc and `icount`
+   follow from the first ([../pd.md](../pd.md), "A run").
+2. The decode cache: a per-CPU (so per-thread), per-PC cache of the *decoded* form
    (dense opcode id + pre-extracted operands, 16 B/entry). The entry is a pure
-   function of the instruction word, so comparing it against the live fetched
+   function of the instruction word, so comparing it against the live
    word fully validates a hit — self-modifying/remapped code needs no flushes.
    A mismatch runs the classifier (`pd_fill`) once.
-4. `pc += 4`; dispatch the opcode id by computed goto. ~200 hot forms execute
+3. Dispatch the opcode id by computed goto. ~200 hot forms execute
    inline (transcribed from decode.c); everything else is `PD_GENERIC` →
-   `exec_a64(insn)` — 4-bit top-level switch → group decoder → execute.
-5. `icount++`; each handler then fetches and dispatches the *next* instruction
+   `exec_a64(insn)` — 4-bit top-level switch → group decoder → execute — with
+   `pc`, `cur_insn_pc` and `icount` written back first.
+4. Each handler then dispatches the *next* instruction
    itself (direct threading), so instructions run back-to-back until the CPU
    asks for attention — a recorded exception, a pending signal or call-out
-   (`sig_npend_raise`), stop/halt — or a fetch faults, and control returns to
+   (`sig_npend_raise`), stop/halt; looked at after every taken branch, page end
+   and `exec_a64` — or a fetch faults, and control returns to
    `emu_loop`, which drops the request before it looks at the reasons (lib/arm64
    `cpu.h`, "Run control").
 
@@ -210,8 +214,8 @@ into `sys_*.c` by area; unknown numbers return `-ENOSYS` with a one-shot warning
 |------|----------------|
 | `lib/arm64/decode.c` | A64 integer/branch/load-store decode+exec; LSE atomics; exclusives as host CAS (`c->eng.smp`). |
 | `lib/arm64/exec_fpsimd.c` | Scalar FP, Advanced-SIMD, crypto; FPCR rounding; 32-bit-host-safe (no `__int128` in the hot paths). |
-| `lib/arm64/cpu.c` | `cpu_step` fetch/decode/execute driver; SPSR pack/unpack; condition helpers; debug trace. |
-| `lib/arm64/cpu.h` | CPU state (one struct for both emulators), register helpers, core API, run control (the engines' contract with the run loop). |
+| `lib/arm64/cpu.c` | `cpu_step` fetch/decode/execute driver; SPSR pack/unpack; debug trace. |
+| `lib/arm64/cpu.h` | CPU state (one struct for both emulators), register helpers, condition codes, core API, run control (the engines' contract with the run loop). |
 | `lib/arm64/sysreg.c` | `MRS`/`MSR`, ID registers, `FPCR`/`FPSR`, `DC ZVA`, generic-timer reads; which of them EL0 may execute. |
 | `src/arm64emu/chroot/mmu.h`, `src/arm64emu/chroot/mem.c` | Guest address space + the `mem_*` seam. |
 | `src/arm64emu/chroot/exception.c` | Pending-exception recorder (the exception seam). |

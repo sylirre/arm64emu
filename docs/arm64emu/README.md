@@ -261,7 +261,7 @@ an exception-return bug (instruction-abort ELR pointing at the wrong PC).
   working CFI-flash variable store.
 - **Linux**: the EFI-stub kernel boots to **userspace** — kernel init completes,
   `/init` runs, and a **BusyBox shell** is reached over the serial console.
-- **Performance**: ~90 MIPS by default (the predecoded tier), ~40 with
+- **Performance**: ~220 MIPS by default (the predecoded tier), ~40 with
   `--no-predecode` (the plain interpreter), and ~370 with `--jit`, so a full
   distro boot is slow (see [Performance notes](#performance-notes) below).
 
@@ -854,9 +854,10 @@ classifying the opcode.
 
 A direct-threaded executor over a per-CPU cache of the *decoded* form of each
 instruction (opcode id + pre-extracted operands), which self-validates against
-the fetched word, so self-modifying or remapped code needs no flush; ~200 hot
-forms run there and everything else falls back to `exec_a64`. ~2.46× the plain
-interpreter. See [pd.md](pd.md).
+the word in memory, so self-modifying or remapped code needs no flush; ~200 hot
+forms run there, with the pc and the instruction count in host registers, and
+everything else falls back to `exec_a64`. ~5.8× the plain interpreter on boot
+mode's Linux-boot workload. See [pd.md](pd.md).
 
 ### JIT (`--jit`, off by default)
 
@@ -910,14 +911,15 @@ process model, and a catalog of host-portability pitfalls.
 ```
 lib/arm64/        the AArch64 emulation both modes run:
   types.h         fixed-width types and small helpers
-  cpu.h           CPU state, PSTATE bits, core interpreter API; the CPU's mode
-                  (a full system or user mode, one CPU or concurrent guest
-                  threads) and ops (what the library asks of the mode); run
-                  control (the engines' contract with the run loop)
+  cpu.h           CPU state, PSTATE bits, condition codes, core interpreter
+                  API; the CPU's mode (a full system or user mode, one CPU or
+                  concurrent guest threads) and ops (what the library asks of
+                  the mode); run control (the engines' contract with the run
+                  loop)
   cpu.c           fetch/decode/execute driver, interrupt delivery, SPSR
-                  pack/unpack (ERET), condition codes, dump, the step
-                  diagnostics: register trace, hot-PC profiler, per-CPU ring
-                  buffer, coverage-divergence finder
+                  pack/unpack (ERET), dump, the step diagnostics: register
+                  trace, hot-PC profiler, per-CPU ring buffer,
+                  coverage-divergence finder
   mem.h           guest memory as the core reaches it: typed accesses, fetch and
                   mem_host_ptr inline over the CPU's translation caches (D-TLB,
                   fetch cache); the slow paths are the mode's

@@ -308,18 +308,19 @@ int emu_loop(CPU *c) {
                      * is delivered BEFORE the syscall runs, as a kernel delivers
                      * one that lands on a task in user mode: before its next
                      * instruction. The engines check the lever at their safe
-                     * points -- every instruction for the interpreter, block
-                     * entries for the JIT -- so one that landed after the last
-                     * check and before the SVC is found here, with the syscall
-                     * not yet dispatched. Dispatched first, a blocking syscall
-                     * never came back: the host signal that carried the guest's
-                     * had been consumed queuing it, and nothing was left to
-                     * interrupt the wait -- glibc's setxid broadcast wedged a
-                     * thread blocking on the setxid lock a few instructions
-                     * after a sibling's SIGSETXID landed (tests/fixtures/
-                     * sigsvc.c). So the SVC is stepped back over and left for
-                     * after the handler: the frame is built at it, and the
-                     * return re-executes it, exactly the kernel's order. Only
+                     * points -- every instruction for the plain interpreter,
+                     * taken branches and page ends for the predecoded tier,
+                     * block entries for the JIT -- so one that landed after
+                     * the last check and before the SVC is found here, with
+                     * the syscall not yet dispatched. Dispatched first, a
+                     * blocking syscall never came back: the host signal that
+                     * carried the guest's had been consumed queuing it, and
+                     * nothing was left to interrupt the wait -- glibc's setxid
+                     * broadcast wedged a thread blocking on the setxid lock a
+                     * few instructions after a sibling's SIGSETXID landed
+                     * (fixtures/sigsvc.c). So the SVC is stepped back over and
+                     * left for after the handler: the frame is built at it, and
+                     * the return re-executes it, exactly the kernel's order. Only
                      * for what WILL be delivered -- a blocked or ignored signal
                      * stays queued and the syscall proceeds -- and for the
                      * emulator's own call-outs, which need this thread at the

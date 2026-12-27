@@ -2,15 +2,13 @@
 /* Copyright 2026 Sylirre */
 /* Operand pre-decode: classify one instruction word into a dense opcode id
  * plus pre-extracted operand fields (a PDEnt). Entries are a pure function of
- * the instruction word (PC-relative forms add c->cur_insn_pc at execute time).
+ * the instruction word (PC-relative forms add the pc at execute time).
  * Two engines consume them: the predecoded tier (pdrun.c: a per-PC decode
  * cache executed by direct-threaded dispatch), and the JIT translator, which
  * consumes PDEnts instead of re-deriving fields from the raw word. Everything
  * classified PD_GENERIC is executed by calling exec_a64, which stays the
- * source of truth. The engines do not want quite the same classification --
- * the tier applies one extra demotion (pd_fill_tier), for SP-based memory ops
- * it cannot alignment-check itself -- so pd_fill stays pure classification
- * and each engine adds what it needs on top.
+ * source of truth. pd_fill is pure classification, and each engine adds what
+ * it needs on top (the tier's is pd_fill_tier).
  *
  * Coverage rule: pd_fill must never classify an encoding decode.c does not
  * implement (or implements differently) in the program that compiles it —

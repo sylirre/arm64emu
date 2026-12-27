@@ -22,6 +22,7 @@
 #include "machine.h"
 #include "esr.h"
 #include "coherence.h"
+#include "pdrun.h"        /* pd_sync */
 #include "sys.h"          /* mmap_min_addr */
 
 #define L1_BITS (GUEST_VA_BITS - 26)          /* 21 -> ~2M entries (~16 MiB L1) */
@@ -3095,7 +3096,9 @@ static void __attribute__((cold)) raise_dabort(CPU *c, u64 va, bool write, bool 
  * memory with no lock held, and the JIT's slow path stores every dirty guest
  * register (slow_store_dirty) and materializes NZCV before calling a memory
  * helper, so at any faulting point inside emulator C code the CPU struct holds
- * the entire guest state and c->cur_insn_pc names the faulting instruction.
+ * the entire guest state and c->cur_insn_pc names the faulting instruction --
+ * once the predecoded tier, which has its pc and instruction count in
+ * registers, has had them written back (pd_sync).
  * A fault inside JIT-*generated* code is the one case there is no unwinding
  * from -- guest registers cached in host registers would be lost -- so it goes
  * on where it is, at the slow path of the access that took it (jit_fault_fixup).
@@ -3262,10 +3265,12 @@ static void bus_catcher(int sig, siginfo_t *si, void *uc) {
          * cur_insn_pc with FAR = the guest address. The syscall-copy bracket
          * records nothing -- a kernel whose own copy_to_user lands past
          * end-of-file fails the call with EFAULT and sends no signal. */
-        if (mode == BUS_ARM_ENGINE)
+        if (mode == BUS_ARM_ENGINE) {
+            pd_sync(g_bus_cpu);
             cpu_raise_sync(g_bus_cpu,
                            esr_make(EC_DABORT_LOWER, iss_dabort(false, FSC_EXTERNAL)),
                            far);
+        }
         sigset_t only;                   /* delivery blocked it; bus_longjmp
                                           * (savemask 0) will not put it back */
         sigemptyset(&only);
@@ -3396,7 +3401,7 @@ static bool as_read128_slow(CPU *c, u64 va, V128 *out) {
     bool perm;
     u8 *p = translate(c, va, PTE_R, &perm);
     if (!p) { raise_dabort(c, va, false, perm); return false; }
-    memcpy(out, p, 16);
+    mem_ld128(p, out);
     return true;
 }
 
@@ -3406,7 +3411,7 @@ static bool as_write128_slow(CPU *c, u64 va, const V128 *val) {
     bool perm;
     u8 *p = translate(c, va, PTE_W, &perm);
     if (!p) { raise_dabort(c, va, true, perm); return false; }
-    memcpy(p, val, 16);
+    mem_st128(p, val);
     return true;
 }
 
@@ -3415,8 +3420,11 @@ static bool as_ifetch_slow(CPU *c, u64 va, u32 *insn_out) {
         cpu_raise_sync(c, esr_make(EC_PC_ALIGN, 0), va);
         return false;
     }
+    /* The D-TLB holds the pages code runs from too, and nearly every page a
+     * branch goes to is one of them. */
     bool perm;
-    u8 *p = translate(c, va, PTE_X, &perm);
+    u8 *p = dtlb_hit(c, va, 4, DTLB_X);
+    if (UNLIKELY(!p)) p = translate(c, va, PTE_X, &perm);
     if (!p) {
         /* As raise_dabort: executing from past end-of-file is a bus error. */
         cpu_raise_sync(c, esr_make(EC_IABORT_LOWER, fault_status(c, va, perm)), va);

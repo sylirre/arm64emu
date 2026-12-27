@@ -36,20 +36,6 @@ static void pd_fill_tier(PDEnt *e, u32 insn) {
     if (UNLIKELY(max >= 0) && e->op > max) e->op = PD_GENERIC;
 }
 
-/* The SP-alignment check (SCTLR_EL1.SA/SA0, decode.c sp_align_ok) of a memory
- * op whose base is Xn|SP, on the base its handler has just read: nonzero when
- * that base is SP, the check is on at this EL, and SP is not 16-byte aligned.
- * Branch-free -- (rn + 1) >> 5 is 1 for rn == 31 alone -- so every handler
- * pays one rarely taken branch, whatever its base. The handler then hands the
- * instruction to exec_a64, which raises the fault: SP-based load/store is
- * every function prologue and epilogue, so running those natively is worth a
- * few instructions on each access (sending them to exec_a64 whenever the check
- * could fire cost call-heavy guest code 16% in user mode, where it always
- * can). The JIT does the same with an inline test (emit_spchk). */
-static inline u64 pd_sp_misaligned(const CPU *c, const PDEnt *e, u64 base) {
-    return base & (u64)((((e->rn + 1u) >> 5) & c->sp_chk) * 15u);
-}
-
 /* The CPU's decode cache, allocated on its first run; NULL if that failed. */
 static PDEnt *pd_cache(CPU *c) {
     if (UNLIKELY(!c->eng.pd)) {
@@ -69,7 +55,7 @@ void pd_cache_free(CPU *c) {
     c->eng.pd = NULL;
 }
 
-/* ---- helpers transcribed from decode.c (which must stay unmodified) ---- */
+/* ---- helpers transcribed from decode.c, which is the reference ---- */
 
 static inline u64 pd_awc(u64 x, u64 y, int cin, bool is64, u32 *flags) {
     u64 res;
@@ -131,27 +117,65 @@ static inline u64 pd_extend_reg(u64 v, unsigned option, unsigned shift) {
 }
 
 /* ---- direct-threaded dispatch ----
- * Conventions (identical to exec_a64's): on entry to a handler,
- * c->cur_insn_pc is the instruction address and c->pc is already +4; branch
- * ops overwrite c->pc. Loads write Rt only after the access succeeds; base
- * writeback commits only after all accesses succeed (a faulted instruction
- * re-executes).
  *
- * Each handler ends in NEXT, which fetches/validates/dispatches the next
- * instruction itself (computed goto). Replicating the dispatch jump into
- * every handler gives each one its own branch-predictor slot that learns the
- * guest's instruction sequencing; a single shared switch site mispredicts
- * nearly every dispatch. pd_run executes instructions back-to-back and
- * returns to the run loop when the CPU asks for attention, when icount
- * reaches `deadline`, or on an instruction-fetch fault (cpu.h, "Run
- * control"); it executes at least one instruction. */
+ * Where pd_run is, it keeps in registers and not in the CPU: hp, the host
+ * address of the instruction in flight, and e, its entry in the decode cache.
+ * A guest page is contiguous in host memory and its 1024 entries are in the
+ * cache, so within the page the two just move along together, an instruction
+ * on or by a taken branch's displacement, and everything else follows from hp:
+ *
+ *   the guest's pc    hp + vadj
+ *   icount            top - (bound - hp) / 4: `bound` is where a straight run
+ *                     would be when icount reaches `top`, so that executing an
+ *                     instruction changes neither, and a taken branch moves
+ *                     bound along with hp, one instruction short
+ *   hend              the page's end or bound, whichever comes first: the one
+ *                     thing the end of every handler has to compare hp with
+ *
+ * So c->pc, c->cur_insn_pc and c->icount are not up to date while a handler
+ * runs. They are written where something reads them: for exec_a64 (L_GENERIC,
+ * which leaves them as cpu_step does), and on the way out. Whoever interrupts
+ * a handler -- a host bus error on a page of a file somebody truncated, a
+ * SIGINT that prints the CPU -- finds hp, bound, vadj and top in c->eng.run
+ * and has them turned back (pd_sync): each dispatch stores hp there, which
+ * measured within the noise, and which makes the instruction in flight, its
+ * own fetch included, always the one named.
+ *
+ * Each handler ends in NEXT or BRANCH, which fetch, validate and dispatch the
+ * next instruction themselves (computed goto). Replicating the dispatch jump
+ * into every handler gives each one its own branch-predictor slot that learns
+ * the guest's instruction sequencing; a single shared switch site mispredicts
+ * nearly every dispatch.
+ *
+ * Handlers write Rt only after the access succeeds, and the base of a
+ * writeback form only after all of them have. A handler that cannot do all of
+ * its instruction -- the D-TLB does not answer for a memory access, SP is
+ * misaligned, FP is trapped -- goes to L_GENERIC having done none of it.
+ *
+ * pd_run executes instructions back-to-back and returns to the run loop when
+ * the CPU asks for attention, when icount reaches `deadline`, or on an
+ * instruction-fetch fault (cpu.h, "Run control"); it executes at least one
+ * instruction. It looks for attention where the run is not straight: at a
+ * taken branch, at a page's end and after exec_a64; and as it begins, to run
+ * that one instruction only. What an instruction itself raises -- an
+ * exception, a stop, an interrupt it unmasked -- comes out of exec_a64 and is
+ * thus seen before the next one runs; what comes from outside waits for a
+ * page's worth of instructions at most. */
+void pd_sync(CPU *c) {
+    struct PDRun *r = &c->eng.run;
+    const u8 *hp = r->hp;
+    if (!hp) return;                     /* the CPU's own fields are right */
+    c->pc = c->cur_insn_pc = (u64)(uintptr_t)hp + r->vadj;
+    c->icount = r->top - ((r->bound - (uintptr_t)hp) >> 2);
+    r->hp = NULL;
+}
+
 void pd_run(CPU *c, u64 deadline) {
-    PDEnt *pd = pd_cache(c);
-    if (UNLIKELY(!pd)) { cpu_step(c); return; }
+    if (UNLIKELY(!pd_cache(c))) { cpu_step(c); return; }
     /* Range default + per-id overrides: the override is the point. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Woverride-init"
-    static const void *pd_tab[256] = {
+    static const void *const pd_tab[256] = {
         [0 ... 255] = &&L_GENERIC,
         [PD_NOP] = &&L_NOP,
         [PD_B] = &&L_B,
@@ -217,13 +241,13 @@ void pd_run(CPU *c, u64 deadline) {
         [PD_BICS64] = &&L_BICS64,
         [PD_BICS32] = &&L_BICS32,
         [PD_AND64S] = &&L_AND64S,
-        [PD_AND32S] = &&L_AND64S,
-        [PD_ORR64S] = &&L_AND64S,
-        [PD_ORR32S] = &&L_AND64S,
-        [PD_EOR64S] = &&L_AND64S,
-        [PD_EOR32S] = &&L_AND64S,
-        [PD_ANDS64S] = &&L_AND64S,
-        [PD_ANDS32S] = &&L_AND64S,
+        [PD_AND32S] = &&L_AND32S,
+        [PD_ORR64S] = &&L_ORR64S,
+        [PD_ORR32S] = &&L_ORR32S,
+        [PD_EOR64S] = &&L_EOR64S,
+        [PD_EOR32S] = &&L_EOR32S,
+        [PD_ANDS64S] = &&L_ANDS64S,
+        [PD_ANDS32S] = &&L_ANDS32S,
         [PD_ADD64R] = &&L_ADD64R,
         [PD_ADD32R] = &&L_ADD32R,
         [PD_SUB64R] = &&L_SUB64R,
@@ -233,21 +257,21 @@ void pd_run(CPU *c, u64 deadline) {
         [PD_SUBS64R] = &&L_SUBS64R,
         [PD_SUBS32R] = &&L_SUBS32R,
         [PD_ADD64RS] = &&L_ADD64RS,
-        [PD_ADD32RS] = &&L_ADD64RS,
-        [PD_SUB64RS] = &&L_ADD64RS,
-        [PD_SUB32RS] = &&L_ADD64RS,
-        [PD_ADDS64RS] = &&L_ADD64RS,
-        [PD_ADDS32RS] = &&L_ADD64RS,
-        [PD_SUBS64RS] = &&L_ADD64RS,
-        [PD_SUBS32RS] = &&L_ADD64RS,
+        [PD_ADD32RS] = &&L_ADD32RS,
+        [PD_SUB64RS] = &&L_SUB64RS,
+        [PD_SUB32RS] = &&L_SUB32RS,
+        [PD_ADDS64RS] = &&L_ADDS64RS,
+        [PD_ADDS32RS] = &&L_ADDS32RS,
+        [PD_SUBS64RS] = &&L_SUBS64RS,
+        [PD_SUBS32RS] = &&L_SUBS32RS,
         [PD_ADDX64] = &&L_ADDX64,
-        [PD_ADDX32] = &&L_ADDX64,
-        [PD_SUBX64] = &&L_ADDX64,
-        [PD_SUBX32] = &&L_ADDX64,
-        [PD_ADDSX64] = &&L_ADDX64,
-        [PD_ADDSX32] = &&L_ADDX64,
-        [PD_SUBSX64] = &&L_ADDX64,
-        [PD_SUBSX32] = &&L_ADDX64,
+        [PD_ADDX32] = &&L_ADDX32,
+        [PD_SUBX64] = &&L_SUBX64,
+        [PD_SUBX32] = &&L_SUBX32,
+        [PD_ADDSX64] = &&L_ADDSX64,
+        [PD_ADDSX32] = &&L_ADDSX32,
+        [PD_SUBSX64] = &&L_SUBSX64,
+        [PD_SUBSX32] = &&L_SUBSX32,
         [PD_MADD64] = &&L_MADD64,
         [PD_MADD32] = &&L_MADD32,
         [PD_MSUB64] = &&L_MSUB64,
@@ -259,21 +283,21 @@ void pd_run(CPU *c, u64 deadline) {
         [PD_SMULH] = &&L_SMULH,
         [PD_UMULH] = &&L_UMULH,
         [PD_CSEL64] = &&L_CSEL64,
-        [PD_CSEL32] = &&L_CSEL64,
-        [PD_CSINC64] = &&L_CSEL64,
-        [PD_CSINC32] = &&L_CSEL64,
-        [PD_CSINV64] = &&L_CSEL64,
-        [PD_CSINV32] = &&L_CSEL64,
-        [PD_CSNEG64] = &&L_CSEL64,
-        [PD_CSNEG32] = &&L_CSEL64,
+        [PD_CSEL32] = &&L_CSEL32,
+        [PD_CSINC64] = &&L_CSINC64,
+        [PD_CSINC32] = &&L_CSINC32,
+        [PD_CSINV64] = &&L_CSINV64,
+        [PD_CSINV32] = &&L_CSINV32,
+        [PD_CSNEG64] = &&L_CSNEG64,
+        [PD_CSNEG32] = &&L_CSNEG32,
         [PD_CCMP64I] = &&L_CCMP64I,
-        [PD_CCMP32I] = &&L_CCMP64I,
-        [PD_CCMP64R] = &&L_CCMP64I,
-        [PD_CCMP32R] = &&L_CCMP64I,
-        [PD_CCMN64I] = &&L_CCMP64I,
-        [PD_CCMN32I] = &&L_CCMP64I,
-        [PD_CCMN64R] = &&L_CCMP64I,
-        [PD_CCMN32R] = &&L_CCMP64I,
+        [PD_CCMP32I] = &&L_CCMP32I,
+        [PD_CCMP64R] = &&L_CCMP64R,
+        [PD_CCMP32R] = &&L_CCMP32R,
+        [PD_CCMN64I] = &&L_CCMN64I,
+        [PD_CCMN32I] = &&L_CCMN32I,
+        [PD_CCMN64R] = &&L_CCMN64R,
+        [PD_CCMN32R] = &&L_CCMN32R,
         [PD_REV64] = &&L_REV64,
         [PD_REVW] = &&L_REVW,
         [PD_CLZ64] = &&L_CLZ64,
@@ -314,28 +338,28 @@ void pd_run(CPU *c, u64 deadline) {
         [PD_LDRBPOST] = &&L_LDRBPOST,
         [PD_STRBPOST] = &&L_STRBPOST,
         [PD_LDR64RO] = &&L_LDR64RO,
-        [PD_LDR32RO] = &&L_LDR64RO,
-        [PD_LDRBRO] = &&L_LDR64RO,
-        [PD_LDRHRO] = &&L_LDR64RO,
-        [PD_STR64RO] = &&L_LDR64RO,
-        [PD_STR32RO] = &&L_LDR64RO,
-        [PD_STRBRO] = &&L_LDR64RO,
-        [PD_STRHRO] = &&L_LDR64RO,
+        [PD_LDR32RO] = &&L_LDR32RO,
+        [PD_LDRBRO] = &&L_LDRBRO,
+        [PD_LDRHRO] = &&L_LDRHRO,
+        [PD_STR64RO] = &&L_STR64RO,
+        [PD_STR32RO] = &&L_STR32RO,
+        [PD_STRBRO] = &&L_STRBRO,
+        [PD_STRHRO] = &&L_STRHRO,
         [PD_LDRLIT64] = &&L_LDRLIT64,
         [PD_LDRLIT32] = &&L_LDRLIT32,
         [PD_LDRLITV] = &&L_LDRLITV,
         [PD_LDP64] = &&L_LDP64,
-        [PD_LDP64PRE] = &&L_LDP64,
-        [PD_LDP64POST] = &&L_LDP64,
-        [PD_LDP32] = &&L_LDP64,
-        [PD_LDP32PRE] = &&L_LDP64,
-        [PD_LDP32POST] = &&L_LDP64,
+        [PD_LDP64PRE] = &&L_LDP64PRE,
+        [PD_LDP64POST] = &&L_LDP64POST,
+        [PD_LDP32] = &&L_LDP32,
+        [PD_LDP32PRE] = &&L_LDP32PRE,
+        [PD_LDP32POST] = &&L_LDP32POST,
         [PD_STP64] = &&L_STP64,
-        [PD_STP64PRE] = &&L_STP64,
-        [PD_STP64POST] = &&L_STP64,
-        [PD_STP32] = &&L_STP64,
-        [PD_STP32PRE] = &&L_STP64,
-        [PD_STP32POST] = &&L_STP64,
+        [PD_STP64PRE] = &&L_STP64PRE,
+        [PD_STP64POST] = &&L_STP64POST,
+        [PD_STP32] = &&L_STP32,
+        [PD_STP32PRE] = &&L_STP32PRE,
+        [PD_STP32POST] = &&L_STP32POST,
         [PD_LDRQ] = &&L_LDRQ,
         [PD_STRQ] = &&L_STRQ,
         [PD_LDRV] = &&L_LDRV,
@@ -345,86 +369,183 @@ void pd_run(CPU *c, u64 deadline) {
         [PD_STRQPRE] = &&L_STRQPRE,
         [PD_STRQPOST] = &&L_STRQPOST,
         [PD_LDPQ] = &&L_LDPQ,
-        [PD_LDPQPRE] = &&L_LDPQ,
-        [PD_LDPQPOST] = &&L_LDPQ,
+        [PD_LDPQPRE] = &&L_LDPQPRE,
+        [PD_LDPQPOST] = &&L_LDPQPOST,
         [PD_STPQ] = &&L_STPQ,
-        [PD_STPQPRE] = &&L_STPQ,
-        [PD_STPQPOST] = &&L_STPQ,
+        [PD_STPQPRE] = &&L_STPQPRE,
+        [PD_STPQPOST] = &&L_STPQPOST,
         [PD_LDPD] = &&L_LDPD,
-        [PD_LDPDPRE] = &&L_LDPD,
-        [PD_LDPDPOST] = &&L_LDPD,
+        [PD_LDPDPRE] = &&L_LDPDPRE,
+        [PD_LDPDPOST] = &&L_LDPDPOST,
         [PD_STPD] = &&L_STPD,
-        [PD_STPDPRE] = &&L_STPD,
-        [PD_STPDPOST] = &&L_STPD,
+        [PD_STPDPRE] = &&L_STPDPRE,
+        [PD_STPDPOST] = &&L_STPDPOST,
     };
 #pragma GCC diagnostic pop
-    PDEnt *e;
-    u32 insn;
+    struct PDRun *const run = &c->eng.run;
+    const u8 *hp;            /* the instruction in flight */
+    PDEnt *e;                /* its entry */
+    const u8 *hend;          /* the run's end */
+    u64 far_pc;              /* where a branch out of the page goes */
+    const void *const *tab = pd_tab;
+#ifndef __i386__
+    /* Kept in a register, which the compiler would rather save by loading the
+     * table's address again at each of its uses; i386 has none to spare. */
+    __asm__("" : "+r" (tab));
+#endif
 
-    /* Each handler ends in NEXT: bump icount, ask whether the run loop wants
-     * the CPU back, fetch+validate+dispatch. A raised synchronous exception
-     * has already done what it does (vectored, or asked for attention), so
-     * there is nothing extra to check here. */
+#define PC()     ((u64)(uintptr_t)hp + run->vadj)
+#define ICOUNT() (run->top - ((run->bound - (uintptr_t)hp) >> 2))
+    /* The guest's code, read live: self-modifying code in the page is seen at
+     * once, by the entry's own copy of the word it was made from. A bus error
+     * on the fetch is the new instruction's, with the last one's results in
+     * place: hence volatile, which keeps it behind DISPATCH's store of hp,
+     * volatile too, and may_alias, which keeps it behind the registers'. */
+    typedef u32 __attribute__((may_alias)) CodeWord;
+#define WORD()   __atomic_load_n((const volatile CodeWord *)(const void *)hp, __ATOMIC_RELAXED)
+#define DISPATCH() do { \
+        run->hp = hp; \
+        if (UNLIKELY(e->insn != WORD())) goto refill; \
+        goto *tab[e->op]; \
+    } while (0)
+    /* On to the next instruction. */
 #define NEXT do { \
-        c->icount++; \
-        if (UNLIKELY(cpu_attn_pending(c) | (c->icount >= deadline))) return; \
-        c->cur_insn_pc = c->pc; \
-        if (UNLIKELY(!mem_ifetch(c, c->pc, &insn))) return; \
-        c->pc += 4; \
-        e = &pd[(c->cur_insn_pc >> 2) & PD_MASK]; \
-        if (UNLIKELY(e->insn != insn)) pd_fill_tier(e, insn); \
-        goto *pd_tab[e->op]; \
+        hp += 4; e++; \
+        if (UNLIKELY(hp == hend)) goto run_end; \
+        DISPATCH(); \
+    } while (0)
+    /* A taken branch, by `disp` bytes. An entry is four times an
+     * instruction's size, so e moves by four times what hp does. */
+#define BRANCH(disp) do { \
+        const intptr_t d_ = (intptr_t)(disp); \
+        if (UNLIKELY((uintptr_t)hp + (uintptr_t)d_ - (uintptr_t)run->page > 0xfff)) { \
+            far_pc = PC() + (u64)(s64)d_; \
+            goto far; \
+        } \
+        hp += d_; \
+        e = (PDEnt *)(void *)((char *)e + d_ * 4); \
+        const uintptr_t b_ = run->bound += (uintptr_t)d_ - 4; \
+        hend = run->page + 0x1000; \
+        if ((uintptr_t)hend > b_) hend = (const u8 *)b_; \
+        if (UNLIKELY((hp == hend) | cpu_attn_pending(c))) goto run_end; \
+        DISPATCH(); \
+    } while (0)
+    /* A taken branch to the guest address `tgt`: a misaligned one is not in
+     * the page either, and refetch has the fault raised. */
+#define JUMP(tgt) do { \
+        far_pc = (tgt); \
+        if (UNLIKELY(((far_pc ^ PC()) & ~0xffcULL) != 0)) goto far; \
+        BRANCH(far_pc - PC()); \
     } while (0)
 
-    /* The first instruction: the run loop has just looked at what it acts on. */
-    c->cur_insn_pc = c->pc;
-    if (UNLIKELY(!mem_ifetch(c, c->pc, &insn))) return;
-    c->pc += 4;
-    e = &pd[(c->cur_insn_pc >> 2) & PD_MASK];
-    if (UNLIKELY(e->insn != insn)) pd_fill_tier(e, insn);
-    goto *pd_tab[e->op];
+    /* One instruction at least, and no more than that where attention is asked
+     * for already, since the run loop looked: a second signal caught together
+     * with the one it has just built a frame for, say, which is due before the
+     * handler is in the middle of something. */
+    run->deadline = LIKELY(deadline > c->icount && !cpu_attn_pending(c)) ? deadline
+                                                                         : c->icount + 1;
+    goto refetch;
+
+far:
+    c->pc = far_pc;
+    c->icount = ICOUNT() + 1;
+    goto look;
+run_end:
+    c->pc = PC();
+    c->icount = ICOUNT();
+    goto look;
 
 L_GENERIC:
-    exec_a64(c, insn); NEXT;
+    c->cur_insn_pc = PC();
+    c->pc = c->cur_insn_pc + 4;
+    c->icount = ICOUNT();
+    exec_a64(c, e->insn);
+    /* Nearly always the next instruction follows in place. Not so after an
+     * exception, a branch or a change of the translation regime, and the
+     * fetch cache's word for the page is as good here as at any fetch. */
+    if (LIKELY(c->pc == PC() + 4 && !cpu_attn_pending(c) &&
+               c->eng.fetch[0].host == run->page &&
+               c->eng.fetch[0].page - (u64)(uintptr_t)run->page == run->vadj))
+        NEXT;
+decoded:
+    c->icount++;
+look:
+    run->hp = NULL;    /* no run: c->pc and c->icount are what they say */
+    if (UNLIKELY(cpu_attn_pending(c) | (c->icount >= run->deadline))) return;
+refetch:
+    /* Start a run at c->pc. */
+    {
+        const u64 pc = c->pc;
+        const FetchCache *f = &c->eng.fetch[0];
+        if (UNLIKELY(!(f->host && f->page == (pc & ~0xffcULL)))) {   /* mem.h's mem_ifetch */
+            u32 insn;
+            c->cur_insn_pc = pc;
+            if (UNLIKELY(!mem_ifetch_slow(c, pc, &insn))) return;
+            if (UNLIKELY(!(f->host && f->page == (pc & ~0xffcULL)))) {
+                c->pc = pc + 4;          /* a device's: no page to run in */
+                exec_a64(c, insn);
+                goto decoded;
+            }
+        }
+        const u8 *const page = f->host;
+        hp = page + (pc & 0xfff);
+        e = &c->eng.pd[(pc >> 2) & PD_MASK];
+        /* bound must not wrap around the end of the host's address space,
+         * which is near where it is 32 bits wide: a run that long stops
+         * early, looks, and goes on. */
+        u64 left = run->deadline - c->icount;
+        const u64 most = (UINTPTR_MAX - (uintptr_t)page - 0xfff) >> 2;
+        if (UNLIKELY(left > most)) left = most;
+        const uintptr_t b = (uintptr_t)hp + (uintptr_t)(left << 2);
+        hend = page + 0x1000;
+        if ((uintptr_t)hend > b) hend = (const u8 *)b;
+        run->page = page;
+        run->bound = b;
+        run->top = c->icount + left;
+        run->vadj = pc - (u64)(uintptr_t)hp;
+        DISPATCH();
+    }
+refill:
+    pd_fill_tier(e, WORD());
+    goto *tab[e->op];
+
 L_NOP:
     NEXT;
 
     /* ---- branches ---- */
 L_B:
-    c->pc = c->cur_insn_pc + e->imm; NEXT;
+    BRANCH(e->imm);
 L_BL:
-        set_x(c, 30, c->cur_insn_pc + 4);
-        c->pc = c->cur_insn_pc + e->imm;
-        NEXT;
+    c->x[30] = PC() + 4;
+    BRANCH(e->imm);
 L_BCOND:
-        if (cond_holds(c, e->rd)) c->pc = c->cur_insn_pc + e->imm;
-        NEXT;
+    if (cond_holds(c, e->rd)) BRANCH(e->imm);
+    NEXT;
 L_CBZ64:
-    if (reg_x(c, e->rd) == 0) c->pc = c->cur_insn_pc + e->imm;
+    if (reg_x(c, e->rd) == 0) BRANCH(e->imm);
     NEXT;
 L_CBZ32:
-    if ((u32)reg_x(c, e->rd) == 0) c->pc = c->cur_insn_pc + e->imm;
+    if ((u32)reg_x(c, e->rd) == 0) BRANCH(e->imm);
     NEXT;
 L_CBNZ64:
-    if (reg_x(c, e->rd) != 0) c->pc = c->cur_insn_pc + e->imm;
+    if (reg_x(c, e->rd) != 0) BRANCH(e->imm);
     NEXT;
 L_CBNZ32:
-    if ((u32)reg_x(c, e->rd) != 0) c->pc = c->cur_insn_pc + e->imm;
+    if ((u32)reg_x(c, e->rd) != 0) BRANCH(e->imm);
     NEXT;
 L_TBZ:
-    if (!((reg_x(c, e->rd) >> e->rm) & 1)) c->pc = c->cur_insn_pc + e->imm;
+    if (!((reg_x(c, e->rd) >> e->rm) & 1)) BRANCH(e->imm);
     NEXT;
 L_TBNZ:
-    if (((reg_x(c, e->rd) >> e->rm) & 1)) c->pc = c->cur_insn_pc + e->imm;
+    if ((reg_x(c, e->rd) >> e->rm) & 1) BRANCH(e->imm);
     NEXT;
 L_BR:
-    c->pc = reg_x(c, e->rn); NEXT;
+    JUMP(reg_x(c, e->rn));
 L_BLR:
     {
-        u64 tgt = reg_x(c, e->rn);           /* read before writing x30 */
-        set_x(c, 30, c->cur_insn_pc + 4);
-        c->pc = tgt;
-        NEXT;
+        const u64 tgt = reg_x(c, e->rn);     /* read before writing x30 */
+        c->x[30] = PC() + 4;
+        JUMP(tgt);
     }
 
     /* ---- add/sub immediate ---- */
@@ -491,9 +612,9 @@ L_MOVK32:
         set_x(c, e->rd, (u32)((reg_x(c, e->rd) & ~(0xffffULL << e->rm)) | e->imm));
         NEXT;
 L_ADR:
-    set_x(c, e->rd, c->cur_insn_pc + e->imm); NEXT;
+    set_x(c, e->rd, PC() + e->imm); NEXT;
 L_ADRP:
-    set_x(c, e->rd, (c->cur_insn_pc & ~0xfffULL) + e->imm); NEXT;
+    set_x(c, e->rd, (PC() & ~0xfffULL) + e->imm); NEXT;
 
     /* ---- bitfield aliases ---- */
 L_LSL64I:
@@ -583,23 +704,26 @@ L_BICS32:
     }
 
     /* ---- logical shifted register with shift (imm = N<<8|type<<6|amt) ---- */
-L_AND64S:
-    {
-        bool is64 = (e->op == PD_AND64S || e->op == PD_ORR64S ||
-                     e->op == PD_EOR64S || e->op == PD_ANDS64S);
-        u64 op2 = pd_shift_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 6) & 3,
-                               (unsigned)e->imm & 63, is64);
-        if (e->imm & 256) op2 = ~op2;
-        u64 n = reg_x(c, e->rn), r;
-        if (e->op == PD_AND64S || e->op == PD_AND32S ||
-            e->op == PD_ANDS64S || e->op == PD_ANDS32S) r = n & op2;
-        else if (e->op == PD_ORR64S || e->op == PD_ORR32S) r = n | op2;
-        else r = n ^ op2;
-        if (!is64) r = (u32)r;
-        if (e->op == PD_ANDS64S || e->op == PD_ANDS32S) pd_logical_flags(c, r, is64);
-        set_x(c, e->rd, r);
-        NEXT;
+#define LOGICAL_S(name, is64, op, setflags) \
+L_##name: \
+    { \
+        u64 m = pd_shift_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 6) & 3, \
+                             (unsigned)e->imm & 63, is64); \
+        if (e->imm & 256) m = ~m; \
+        const u64 r = reg_x(c, e->rn) op m; \
+        if (setflags) pd_logical_flags(c, r, is64); \
+        set_x_sz(c, e->rd, is64, r); \
+        NEXT; \
     }
+    LOGICAL_S(AND64S,  true,  &, false)
+    LOGICAL_S(AND32S,  false, &, false)
+    LOGICAL_S(ORR64S,  true,  |, false)
+    LOGICAL_S(ORR32S,  false, |, false)
+    LOGICAL_S(EOR64S,  true,  ^, false)
+    LOGICAL_S(EOR32S,  false, ^, false)
+    LOGICAL_S(ANDS64S, true,  &, true)
+    LOGICAL_S(ANDS32S, false, &, true)
+#undef LOGICAL_S
 
     /* ---- add/sub shifted register, LSL #0 ---- */
 L_ADD64R:
@@ -632,44 +756,49 @@ L_SUBS32R:
     }
 
     /* ---- add/sub shifted register with shift (imm = type<<6|amt) ---- */
-L_ADD64RS:
-    {
-        bool is64 = (e->op == PD_ADD64RS || e->op == PD_SUB64RS ||
-                     e->op == PD_ADDS64RS || e->op == PD_SUBS64RS);
-        bool sub = (e->op == PD_SUB64RS || e->op == PD_SUB32RS ||
-                    e->op == PD_SUBS64RS || e->op == PD_SUBS32RS);
-        bool S = (e->op == PD_ADDS64RS || e->op == PD_ADDS32RS ||
-                  e->op == PD_SUBS64RS || e->op == PD_SUBS32RS);
-        u64 op2 = pd_shift_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 6) & 3,
-                               (unsigned)e->imm & 63, is64);
-        u32 fl;
-        u64 n = reg_x(c, e->rn);
-        u64 r = sub ? pd_awc(n, ~op2, 1, is64, &fl)
-                    : pd_awc(n, op2, 0, is64, &fl);
-        if (S) c->nzcv = fl;
-        set_x_sz(c, e->rd, is64, r);
-        NEXT;
+#define ADDSUB_S(name, is64, sub, setflags) \
+L_##name: \
+    { \
+        const u64 m = pd_shift_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 6) & 3, \
+                                   (unsigned)e->imm & 63, is64); \
+        u32 fl; \
+        const u64 r = pd_awc(reg_x(c, e->rn), (sub) ? ~m : m, sub, is64, &fl); \
+        if (setflags) c->nzcv = fl; \
+        set_x_sz(c, e->rd, is64, r); \
+        NEXT; \
     }
+    ADDSUB_S(ADD64RS,  true,  0, false)
+    ADDSUB_S(ADD32RS,  false, 0, false)
+    ADDSUB_S(SUB64RS,  true,  1, false)
+    ADDSUB_S(SUB32RS,  false, 1, false)
+    ADDSUB_S(ADDS64RS, true,  0, true)
+    ADDSUB_S(ADDS32RS, false, 0, true)
+    ADDSUB_S(SUBS64RS, true,  1, true)
+    ADDSUB_S(SUBS32RS, false, 1, true)
+#undef ADDSUB_S
 
-    /* ---- add/sub extended register (imm = option<<3|imm3) ---- */
-L_ADDX64:
-    {
-        bool is64 = (e->op == PD_ADDX64 || e->op == PD_SUBX64 ||
-                     e->op == PD_ADDSX64 || e->op == PD_SUBSX64);
-        bool sub = (e->op == PD_SUBX64 || e->op == PD_SUBX32 ||
-                    e->op == PD_SUBSX64 || e->op == PD_SUBSX32);
-        bool S = (e->op == PD_ADDSX64 || e->op == PD_ADDSX32 ||
-                  e->op == PD_SUBSX64 || e->op == PD_SUBSX32);
-        u64 op2 = pd_extend_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 3) & 7,
-                                (unsigned)e->imm & 7);
-        u64 n = reg_xsp(c, e->rn);
-        u32 fl;
-        u64 r = sub ? pd_awc(n, ~op2, 1, is64, &fl)
-                    : pd_awc(n, op2, 0, is64, &fl);
-        if (S) { c->nzcv = fl; set_x_sz(c, e->rd, is64, r); }
-        else set_xsp(c, e->rd, is64 ? r : (u32)r);
-        NEXT;
+    /* ---- add/sub extended register (imm = option<<3|imm3): Rn is Xn|SP, and
+     * Rd too where the flags are not set ---- */
+#define ADDSUB_X(name, is64, sub, setflags) \
+L_##name: \
+    { \
+        const u64 m = pd_extend_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 3) & 7, \
+                                    (unsigned)e->imm & 7); \
+        u32 fl; \
+        const u64 r = pd_awc(reg_xsp(c, e->rn), (sub) ? ~m : m, sub, is64, &fl); \
+        if (setflags) { c->nzcv = fl; set_x_sz(c, e->rd, is64, r); } \
+        else set_xsp(c, e->rd, (is64) ? r : (u32)r); \
+        NEXT; \
     }
+    ADDSUB_X(ADDX64,  true,  0, false)
+    ADDSUB_X(ADDX32,  false, 0, false)
+    ADDSUB_X(SUBX64,  true,  1, false)
+    ADDSUB_X(SUBX32,  false, 1, false)
+    ADDSUB_X(ADDSX64, true,  0, true)
+    ADDSUB_X(ADDSX32, false, 0, true)
+    ADDSUB_X(SUBSX64, true,  1, true)
+    ADDSUB_X(SUBSX32, false, 1, true)
+#undef ADDSUB_X
 
     /* ---- 3-source ---- */
 L_MADD64:
@@ -707,49 +836,50 @@ L_UMULH:
         set_x(c, e->rd, umulh64(reg_x(c, e->rn), reg_x(c, e->rm)));
         NEXT;
 
-    /* ---- conditional select (imm = cond) ---- */
-L_CSEL64:
-    {
-        bool is64 = (e->op == PD_CSEL64 || e->op == PD_CSINC64 ||
-                     e->op == PD_CSINV64 || e->op == PD_CSNEG64);
-        u64 r;
-        if (cond_holds(c, (unsigned)e->imm)) r = reg_x(c, e->rn);
-        else {
-            u64 m = reg_x(c, e->rm);
-            if (e->op == PD_CSEL64 || e->op == PD_CSEL32) r = m;
-            else if (e->op == PD_CSINC64 || e->op == PD_CSINC32) r = m + 1;
-            else if (e->op == PD_CSINV64 || e->op == PD_CSINV32) r = ~m;
-            else r = 0 - m;                          /* CSNEG: unsigned
-                                                      * negation, so the
-                                                      * INT64_MIN operand is
-                                                      * arithmetic and not
-                                                      * signed overflow */
-        }
-        set_x_sz(c, e->rd, is64, r);
-        NEXT;
+    /* ---- conditional select (imm = cond): Rn, or `other` made of Rm. CSNEG's
+     * is an unsigned negation, so that INT64_MIN is arithmetic and not a
+     * signed overflow ---- */
+#define CSEL(name, is64, other) \
+L_##name: \
+    { \
+        u64 r; \
+        if (cond_holds(c, (unsigned)e->imm)) r = reg_x(c, e->rn); \
+        else { const u64 m = reg_x(c, e->rm); r = (other); } \
+        set_x_sz(c, e->rd, is64, r); \
+        NEXT; \
     }
+    CSEL(CSEL64,  true,  m)
+    CSEL(CSEL32,  false, m)
+    CSEL(CSINC64, true,  m + 1)
+    CSEL(CSINC32, false, m + 1)
+    CSEL(CSINV64, true,  ~m)
+    CSEL(CSINV32, false, ~m)
+    CSEL(CSNEG64, true,  0 - m)
+    CSEL(CSNEG32, false, 0 - m)
+#undef CSEL
 
-    /* ---- conditional compare (imm = cond | imm5<<8 | flags<<32) ---- */
-L_CCMP64I:
-    {
-        bool is64 = (e->op == PD_CCMP64I || e->op == PD_CCMP64R ||
-                     e->op == PD_CCMN64I || e->op == PD_CCMN64R);
-        bool cmp = (e->op == PD_CCMP64I || e->op == PD_CCMP32I ||
-                    e->op == PD_CCMP64R || e->op == PD_CCMP32R);
-        bool is_imm = (e->op == PD_CCMP64I || e->op == PD_CCMP32I ||
-                       e->op == PD_CCMN64I || e->op == PD_CCMN32I);
-        if (cond_holds(c, (unsigned)e->imm & 15)) {
-            u64 n = reg_x(c, e->rn);
-            u64 m = is_imm ? ((e->imm >> 8) & 31) : reg_x(c, e->rm);
-            u32 fl;
-            if (cmp) pd_awc(n, ~m, 1, is64, &fl);
-            else pd_awc(n, m, 0, is64, &fl);
-            c->nzcv = fl;
-        } else {
-            c->nzcv = (u32)(e->imm >> 32);   /* precomputed flags word */
-        }
-        NEXT;
+    /* ---- conditional compare (imm = cond | imm5<<8 | flags<<32, the last
+     * already the NZCV word) ---- */
+#define CCMP(name, is64, sub, operand) \
+L_##name: \
+    { \
+        u32 fl = (u32)(e->imm >> 32); \
+        if (cond_holds(c, (unsigned)e->imm)) { \
+            const u64 m = (operand); \
+            pd_awc(reg_x(c, e->rn), (sub) ? ~m : m, sub, is64, &fl); \
+        } \
+        c->nzcv = fl; \
+        NEXT; \
     }
+    CCMP(CCMP64I, true,  1, (e->imm >> 8) & 31)
+    CCMP(CCMP32I, false, 1, (e->imm >> 8) & 31)
+    CCMP(CCMP64R, true,  1, reg_x(c, e->rm))
+    CCMP(CCMP32R, false, 1, reg_x(c, e->rm))
+    CCMP(CCMN64I, true,  0, (e->imm >> 8) & 31)
+    CCMP(CCMN32I, false, 0, (e->imm >> 8) & 31)
+    CCMP(CCMN64R, true,  0, reg_x(c, e->rm))
+    CCMP(CCMN32R, false, 0, reg_x(c, e->rm))
+#undef CCMP
 
     /* ---- 1-source (hot subset) ---- */
 L_REV64:
@@ -811,406 +941,231 @@ L_RORV64:
 L_RORV32:
     set_x(c, e->rd, (u32)pd_shift_reg(reg_x(c, e->rn), 3, (unsigned)reg_x(c, e->rm), false)); NEXT;
 
-    /* Ahead of the access and of any writeback, as the architecture checks
-     * (pd_sp_misaligned): exec_a64 raises the fault. */
-#define SP_CHECK(base) do { \
-        if (UNLIKELY(pd_sp_misaligned(c, e, (base)))) goto L_GENERIC; \
+    /* ---- memory ----
+     * An access is made here only where the D-TLB answers for the whole of
+     * it, whatever the instruction transfers, in one probe. Anything else --
+     * a miss, a fault, a page crossed, a device -- is exec_a64's from the
+     * start, and nothing of the instruction has been done.
+     *
+     * HOST: `p` becomes the host address of [va, va+size).
+     * BASE: `base`, the value of Xn|SP. A misaligned SP where the CPU checks
+     * it (SCTLR_EL1.SA/SA0, decode.c's sp_align_ok) is a fault before
+     * anything else happens. Sending every SP-based access to exec_a64 for
+     * that cost call-heavy guest code 16% in user mode, where the check is
+     * always on: they are every function's prologue and epilogue.
+     * FP_GUARD: CPACR_EL1.FPEN, for the forms that touch V registers. FP data
+     * processing needs none here, being exec_a64's. */
+#define HOST(p, va, size, need) do { \
+        (p) = dtlb_hit(c, (va), (size), (need)); \
+        if (UNLIKELY(!(p))) goto L_GENERIC; \
     } while (0)
-
-    /* ---- integer load/store, va = base + imm ---- */
-L_LDR64U:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 8, &v)) set_x(c, e->rd, v);
-        NEXT;
-    }
-L_LDR32U:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 4, &v)) set_x(c, e->rd, (u32)v);
-        NEXT;
-    }
-L_LDRB:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 1, &v)) set_x(c, e->rd, v);
-        NEXT;
-    }
-L_LDRH:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 2, &v)) set_x(c, e->rd, v);
-        NEXT;
-    }
-L_LDRSB64:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 1, &v)) set_x(c, e->rd, sign_extend(v, 8));
-        NEXT;
-    }
-L_LDRSB32:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 1, &v)) set_x(c, e->rd, (u32)sign_extend(v, 8));
-        NEXT;
-    }
-L_LDRSH64:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 2, &v)) set_x(c, e->rd, sign_extend(v, 16));
-        NEXT;
-    }
-L_LDRSH32:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 2, &v)) set_x(c, e->rd, (u32)sign_extend(v, 16));
-        NEXT;
-    }
-L_LDRSW:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (mem_read(c, va, 4, &v)) set_x(c, e->rd, sign_extend(v, 32));
-        NEXT;
-    }
-L_STR64U:
-    {
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        mem_write(c, base + e->imm, 8, reg_x(c, e->rd)); NEXT;
-    }
-L_STR32U:
-    {
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        mem_write(c, base + e->imm, 4, reg_x(c, e->rd)); NEXT;
-    }
-L_STRB:
-    {
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        mem_write(c, base + e->imm, 1, reg_x(c, e->rd)); NEXT;
-    }
-L_STRH:
-    {
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        mem_write(c, base + e->imm, 2, reg_x(c, e->rd)); NEXT;
-    }
-
-    /* ---- pre/post-indexed (writeback commits only after success) ---- */
-L_LDR64PRE:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (!mem_read(c, va, 8, &v)) NEXT;
-        set_x(c, e->rd, v); set_xsp(c, e->rn, va);
-        NEXT;
-    }
-L_LDR64POST:
-    {
-        u64 base = reg_xsp(c, e->rn), v;
-        SP_CHECK(base);
-        if (!mem_read(c, base, 8, &v)) NEXT;
-        set_x(c, e->rd, v); set_xsp(c, e->rn, base + e->imm);
-        NEXT;
-    }
-L_LDR32PRE:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm, v;
-        SP_CHECK(base);
-        if (!mem_read(c, va, 4, &v)) NEXT;
-        set_x(c, e->rd, (u32)v); set_xsp(c, e->rn, va);
-        NEXT;
-    }
-L_LDR32POST:
-    {
-        u64 base = reg_xsp(c, e->rn), v;
-        SP_CHECK(base);
-        if (!mem_read(c, base, 4, &v)) NEXT;
-        set_x(c, e->rd, (u32)v); set_xsp(c, e->rn, base + e->imm);
-        NEXT;
-    }
-L_STR64PRE:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm;
-        SP_CHECK(base);
-        if (!mem_write(c, va, 8, reg_x(c, e->rd))) NEXT;
-        set_xsp(c, e->rn, va);
-        NEXT;
-    }
-L_STR64POST:
-    {
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        if (!mem_write(c, base, 8, reg_x(c, e->rd))) NEXT;
-        set_xsp(c, e->rn, base + e->imm);
-        NEXT;
-    }
-L_STR32PRE:
-    {
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm;
-        SP_CHECK(base);
-        if (!mem_write(c, va, 4, reg_x(c, e->rd))) NEXT;
-        set_xsp(c, e->rn, va);
-        NEXT;
-    }
-L_STR32POST:
-    {
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        if (!mem_write(c, base, 4, reg_x(c, e->rd))) NEXT;
-        set_xsp(c, e->rn, base + e->imm);
-        NEXT;
-    }
-L_LDRBPOST:
-    {
-        u64 base = reg_xsp(c, e->rn), v;
-        SP_CHECK(base);
-        if (!mem_read(c, base, 1, &v)) NEXT;
-        set_x(c, e->rd, v); set_xsp(c, e->rn, base + e->imm);
-        NEXT;
-    }
-L_STRBPOST:
-    {
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        if (!mem_write(c, base, 1, reg_x(c, e->rd))) NEXT;
-        set_xsp(c, e->rn, base + e->imm);
-        NEXT;
-    }
-
-    /* ---- register offset (imm = option<<3|shift) ---- */
-L_LDR64RO:
-    {
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        u64 va = base +
-                 pd_extend_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 3) & 7,
-                               (unsigned)e->imm & 7);
-        u64 v;
-        if (e->op == PD_LDR64RO) { if (mem_read(c, va, 8, &v)) set_x(c, e->rd, v); }
-        else if (e->op == PD_LDR32RO) { if (mem_read(c, va, 4, &v)) set_x(c, e->rd, (u32)v); }
-        else if (e->op == PD_LDRBRO) { if (mem_read(c, va, 1, &v)) set_x(c, e->rd, v); }
-        else if (e->op == PD_LDRHRO) { if (mem_read(c, va, 2, &v)) set_x(c, e->rd, v); }
-        else if (e->op == PD_STR64RO) mem_write(c, va, 8, reg_x(c, e->rd));
-        else if (e->op == PD_STR32RO) mem_write(c, va, 4, reg_x(c, e->rd));
-        else if (e->op == PD_STRBRO) mem_write(c, va, 1, reg_x(c, e->rd));
-        else mem_write(c, va, 2, reg_x(c, e->rd));
-        NEXT;
-    }
-
-    /* Handlers that touch V registers execute natively (no exec_a64 fallback),
-     * so they must apply the CPACR_EL1.FPEN guard themselves; cur_insn_pc is
-     * already set by the dispatch preamble, and NEXT follows the redirected
-     * c->pc into the vector. FP *data-processing* needs no guard here: it is
-     * PD_GENERIC and exec_a64's dispatch guard covers it. */
+#define BASE() \
+        u64 base; \
+        if (e->rn != 31) base = c->x[e->rn]; \
+        else if (UNLIKELY(((base = *cpu_cur_sp(c)) & 15) && c->sp_chk)) goto L_GENERIC
 #define FP_GUARD() do { \
-        if (__builtin_expect(c->fp_trapped, 0)) { cpu_fp_trap(c); NEXT; } \
+        if (UNLIKELY(c->fp_trapped)) goto L_GENERIC; \
     } while (0)
+
+    /* The addressing modes: the address, and what becomes of the base --
+     * [Xn, #imm]; [Xn, #imm]! and [Xn], #imm, whose writeback comes after the
+     * access; [Xn, Xm, extend #shift] (imm = option<<3|shift); a literal. */
+#define VA_OFF   (base + e->imm)
+#define VA_PRE   (base + e->imm)
+#define VA_POST  (base)
+#define VA_REG   (base + pd_extend_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 3) & 7, \
+                                       (unsigned)e->imm & 7))
+#define WB_OFF   ((void)0)
+#define WB_PRE   set_xsp(c, e->rn, base + e->imm)
+#define WB_POST  set_xsp(c, e->rn, base + e->imm)
+#define WB_REG   ((void)0)
+
+    /* A load is what it does with the bytes at p, a store what it puts there
+     * (the last argument); `guard`: FP_GUARD() for a V register's. A bus error
+     * may be what an access meets: hence MEM_MADE where the register may be
+     * XZR, and MEM_THEN between the halves of a pair (mem.h, "the bytes of an
+     * access"). */
+#define LOAD(name, mode, guard, size, ...) \
+L_##name: \
+    { \
+        const u8 *p; \
+        guard; \
+        BASE(); \
+        HOST(p, VA_##mode, size, DTLB_R); \
+        __VA_ARGS__; \
+        WB_##mode; \
+        NEXT; \
+    }
+#define STORE(name, mode, guard, size, ...) \
+L_##name: \
+    { \
+        u8 *p; \
+        guard; \
+        BASE(); \
+        HOST(p, VA_##mode, size, DTLB_W); \
+        __VA_ARGS__; \
+        WB_##mode; \
+        NEXT; \
+    }
+#define INT ((void)0)
+#define VEC FP_GUARD()
+
+    /* ---- integer load/store ---- */
+#define SET_LD(val)                 const u64 v = (val); MEM_MADE(v); set_x(c, e->rd, v)
+#define LDX(name, mode, size)       LOAD(name, mode, INT, size, SET_LD(mem_ld(p, size)))
+#define LDSX64(name, mode, size)    LOAD(name, mode, INT, size, \
+        SET_LD(sign_extend(mem_ld(p, size), 8 * (size))))
+#define LDSX32(name, mode, size)    LOAD(name, mode, INT, size, \
+        SET_LD((u32)sign_extend(mem_ld(p, size), 8 * (size))))
+#define STX(name, mode, size)       STORE(name, mode, INT, size, mem_st(p, size, reg_x(c, e->rd)))
+    LDX(LDR64U, OFF, 8)
+    LDX(LDR32U, OFF, 4)
+    LDX(LDRB, OFF, 1)
+    LDX(LDRH, OFF, 2)
+    LDSX64(LDRSB64, OFF, 1)
+    LDSX32(LDRSB32, OFF, 1)
+    LDSX64(LDRSH64, OFF, 2)
+    LDSX32(LDRSH32, OFF, 2)
+    LDSX64(LDRSW, OFF, 4)
+    STX(STR64U, OFF, 8)
+    STX(STR32U, OFF, 4)
+    STX(STRB, OFF, 1)
+    STX(STRH, OFF, 2)
+    LDX(LDR64PRE, PRE, 8)
+    LDX(LDR64POST, POST, 8)
+    LDX(LDR32PRE, PRE, 4)
+    LDX(LDR32POST, POST, 4)
+    STX(STR64PRE, PRE, 8)
+    STX(STR64POST, POST, 8)
+    STX(STR32PRE, PRE, 4)
+    STX(STR32POST, POST, 4)
+    LDX(LDRBPOST, POST, 1)
+    STX(STRBPOST, POST, 1)
+    LDX(LDR64RO, REG, 8)
+    LDX(LDR32RO, REG, 4)
+    LDX(LDRBRO, REG, 1)
+    LDX(LDRHRO, REG, 2)
+    STX(STR64RO, REG, 8)
+    STX(STR32RO, REG, 4)
+    STX(STRBRO, REG, 1)
+    STX(STRHRO, REG, 2)
+#undef LDX
+#undef LDSX64
+#undef LDSX32
+#undef STX
+
+    /* ---- integer pairs (rm = Rt2; both loads land before either write) ---- */
+#define LDP(name, mode, size)       LOAD(name, mode, INT, 2 * (size), \
+        const u64 a = mem_ld(p, size); MEM_MADE(a); MEM_THEN(); \
+        const u64 b = mem_ld(p + (size), size); \
+        set_x(c, e->rd, a); set_x(c, e->rm, b))
+#define STP(name, mode, size)       STORE(name, mode, INT, 2 * (size), \
+        mem_st(p, size, reg_x(c, e->rd)); MEM_THEN(); mem_st(p + (size), size, reg_x(c, e->rm)))
+    LDP(LDP64, OFF, 8)
+    LDP(LDP64PRE, PRE, 8)
+    LDP(LDP64POST, POST, 8)
+    LDP(LDP32, OFF, 4)
+    LDP(LDP32PRE, PRE, 4)
+    LDP(LDP32POST, POST, 4)
+    STP(STP64, OFF, 8)
+    STP(STP64PRE, PRE, 8)
+    STP(STP64POST, POST, 8)
+    STP(STP32, OFF, 4)
+    STP(STP32PRE, PRE, 4)
+    STP(STP32POST, POST, 4)
+#undef LDP
+#undef STP
+
+    /* ---- FP/SIMD register load/store (rd = Vt): Q, and the scalar forms, whose
+     * rm is the byte count 1/2/4/8 and whose load clears the high bits ---- */
+#define LDQ(name, mode)             LOAD(name, mode, VEC, 16, mem_ld128(p, &c->v[e->rd]))
+#define STQ(name, mode)             STORE(name, mode, VEC, 16, mem_st128(p, &c->v[e->rd]))
+    LDQ(LDRQ, OFF)
+    LDQ(LDRQPRE, PRE)
+    LDQ(LDRQPOST, POST)
+    STQ(STRQ, OFF)
+    STQ(STRQPRE, PRE)
+    STQ(STRQPOST, POST)
+#undef LDQ
+#undef STQ
+    LOAD(LDRV, OFF, VEC, e->rm, V128 *const v = &c->v[e->rd];
+         v->d[0] = mem_ld(p, e->rm); v->d[1] = 0)
+    STORE(STRV, OFF, VEC, e->rm, mem_st(p, e->rm, c->v[e->rd].d[0]))
+
+    /* ---- FP/SIMD pairs (rm = Vt2) ---- */
+#define LDPQ(name, mode)            LOAD(name, mode, VEC, 32, \
+        mem_ld128(p, &c->v[e->rd]); MEM_THEN(); mem_ld128(p + 16, &c->v[e->rm]))
+#define STPQ(name, mode)            STORE(name, mode, VEC, 32, \
+        mem_st128(p, &c->v[e->rd]); MEM_THEN(); mem_st128(p + 16, &c->v[e->rm]))
+#define LDPD(name, mode)            LOAD(name, mode, VEC, 16, \
+        V128 *const v = &c->v[e->rd], *const w = &c->v[e->rm]; \
+        v->d[0] = mem_ld(p, 8); v->d[1] = 0; MEM_THEN(); \
+        w->d[0] = mem_ld(p + 8, 8); w->d[1] = 0)
+#define STPD(name, mode)            STORE(name, mode, VEC, 16, \
+        mem_st(p, 8, c->v[e->rd].d[0]); MEM_THEN(); mem_st(p + 8, 8, c->v[e->rm].d[0]))
+    LDPQ(LDPQ, OFF)
+    LDPQ(LDPQPRE, PRE)
+    LDPQ(LDPQPOST, POST)
+    STPQ(STPQ, OFF)
+    STPQ(STPQPRE, PRE)
+    STPQ(STPQPOST, POST)
+    LDPD(LDPD, OFF)
+    LDPD(LDPDPRE, PRE)
+    LDPD(LDPDPOST, POST)
+    STPD(STPD, OFF)
+    STPD(STPDPRE, PRE)
+    STPD(STPDPOST, POST)
+#undef LDPQ
+#undef STPQ
+#undef LDPD
+#undef STPD
 
     /* ---- literal ---- */
 L_LDRLIT64:
     {
-        u64 v;
-        if (mem_read(c, c->cur_insn_pc + e->imm, 8, &v)) set_x(c, e->rd, v);
-        NEXT;
+        const u8 *p;
+        HOST(p, PC() + e->imm, 8, DTLB_R);
+        SET_LD(mem_ld(p, 8)); NEXT;
     }
 L_LDRLIT32:
     {
-        u64 v;
-        if (mem_read(c, c->cur_insn_pc + e->imm, 4, &v)) set_x(c, e->rd, (u32)v);
-        NEXT;
+        const u8 *p;
+        HOST(p, PC() + e->imm, 4, DTLB_R);
+        SET_LD(mem_ld(p, 4)); NEXT;
     }
 L_LDRLITV:
     {   /* SIMD&FP literal: rm = byte count 4/8/16; zero-extends into V[rd] */
+        const u8 *p;
         FP_GUARD();
-        V128 v; v.d[0] = 0; v.d[1] = 0;
-        u64 va = c->cur_insn_pc + e->imm;
-        if (e->rm == 16) { if (mem_read128(c, va, &v)) c->v[e->rd] = v; }
-        else { u64 t; if (mem_read(c, va, e->rm, &t)) { v.d[0] = t; c->v[e->rd] = v; } }
-        NEXT;
+        HOST(p, PC() + e->imm, e->rm, DTLB_R);
+        V128 v;
+        v.d[0] = v.d[1] = 0;
+        if (e->rm == 16) mem_ld128(p, &v);
+        else v.d[0] = mem_ld(p, e->rm);
+        c->v[e->rd] = v; NEXT;
     }
 
-    /* ---- integer pairs (rm = Rt2; both loads land before either write) ---- */
-L_LDP64:
-    {
-        bool is64 = (e->op == PD_LDP64 || e->op == PD_LDP64PRE || e->op == PD_LDP64POST);
-        bool post = (e->op == PD_LDP64POST || e->op == PD_LDP32POST);
-        bool wb = post || e->op == PD_LDP64PRE || e->op == PD_LDP32PRE;
-        unsigned esz = is64 ? 8 : 4;
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        u64 addr = post ? base : base + e->imm;
-        u64 a, b;
-        if (!mem_read(c, addr, esz, &a)) NEXT;
-        if (!mem_read(c, addr + esz, esz, &b)) NEXT;
-        if (is64) { set_x(c, e->rd, a); set_x(c, e->rm, b); }
-        else { set_x(c, e->rd, (u32)a); set_x(c, e->rm, (u32)b); }
-        if (wb) set_xsp(c, e->rn, post ? base + e->imm : addr);
-        NEXT;
-    }
-L_STP64:
-    {
-        bool is64 = (e->op == PD_STP64 || e->op == PD_STP64PRE || e->op == PD_STP64POST);
-        bool post = (e->op == PD_STP64POST || e->op == PD_STP32POST);
-        bool wb = post || e->op == PD_STP64PRE || e->op == PD_STP32PRE;
-        unsigned esz = is64 ? 8 : 4;
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        u64 addr = post ? base : base + e->imm;
-        if (!mem_write(c, addr, esz, reg_x(c, e->rd))) NEXT;
-        if (!mem_write(c, addr + esz, esz, reg_x(c, e->rm))) NEXT;
-        if (wb) set_xsp(c, e->rn, post ? base + e->imm : addr);
-        NEXT;
-    }
-
-    /* ---- FP/SIMD register load/store (rd = Vt) ----
-     * FP_GUARD (defined above the literal section, which has a V-register form
-     * of its own) applies CPACR_EL1.FPEN to each of these. */
-L_LDRQ:
-    {
-        FP_GUARD();
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        V128 v;
-        if (mem_read128(c, base + e->imm, &v)) c->v[e->rd] = v;
-        NEXT;
-    }
-L_STRQ:
-    {
-        FP_GUARD();
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        mem_write128(c, base + e->imm, &c->v[e->rd]); NEXT;
-    }
-L_LDRV:
-    {   /* rm = byte count 1/2/4/8; high half cleared */
-        FP_GUARD();
-        u64 base = reg_xsp(c, e->rn), t;
-        SP_CHECK(base);
-        if (mem_read(c, base + e->imm, e->rm, &t)) {
-            c->v[e->rd].d[0] = t;
-            c->v[e->rd].d[1] = 0;
-        }
-        NEXT;
-    }
-L_STRV:
-    {
-        FP_GUARD();
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        mem_write(c, base + e->imm, e->rm, c->v[e->rd].d[0]); NEXT;
-    }
-L_LDRQPRE:
-    {
-        FP_GUARD();
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm;
-        SP_CHECK(base);
-        V128 v;
-        if (!mem_read128(c, va, &v)) NEXT;
-        c->v[e->rd] = v; set_xsp(c, e->rn, va);
-        NEXT;
-    }
-L_LDRQPOST:
-    {
-        FP_GUARD();
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        V128 v;
-        if (!mem_read128(c, base, &v)) NEXT;
-        c->v[e->rd] = v; set_xsp(c, e->rn, base + e->imm);
-        NEXT;
-    }
-L_STRQPRE:
-    {
-        FP_GUARD();
-        u64 base = reg_xsp(c, e->rn), va = base + e->imm;
-        SP_CHECK(base);
-        if (!mem_write128(c, va, &c->v[e->rd])) NEXT;
-        set_xsp(c, e->rn, va);
-        NEXT;
-    }
-L_STRQPOST:
-    {
-        FP_GUARD();
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        if (!mem_write128(c, base, &c->v[e->rd])) NEXT;
-        set_xsp(c, e->rn, base + e->imm);
-        NEXT;
-    }
-
-    /* ---- FP/SIMD pairs (rm = Vt2; first element commits even if the
-     * second faults — matches decode.c's vreg_load ordering) ---- */
-L_LDPQ:
-    {
-        FP_GUARD();
-        bool post = (e->op == PD_LDPQPOST);
-        bool wb = post || e->op == PD_LDPQPRE;
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        u64 addr = post ? base : base + e->imm;
-        V128 v;
-        if (!mem_read128(c, addr, &v)) NEXT;
-        c->v[e->rd] = v;
-        if (!mem_read128(c, addr + 16, &v)) NEXT;
-        c->v[e->rm] = v;
-        if (wb) set_xsp(c, e->rn, post ? base + e->imm : addr);
-        NEXT;
-    }
-L_STPQ:
-    {
-        FP_GUARD();
-        bool post = (e->op == PD_STPQPOST);
-        bool wb = post || e->op == PD_STPQPRE;
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        u64 addr = post ? base : base + e->imm;
-        if (!mem_write128(c, addr, &c->v[e->rd])) NEXT;
-        if (!mem_write128(c, addr + 16, &c->v[e->rm])) NEXT;
-        if (wb) set_xsp(c, e->rn, post ? base + e->imm : addr);
-        NEXT;
-    }
-L_LDPD:
-    {
-        FP_GUARD();
-        bool post = (e->op == PD_LDPDPOST);
-        bool wb = post || e->op == PD_LDPDPRE;
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        u64 addr = post ? base : base + e->imm;
-        u64 t;
-        if (!mem_read(c, addr, 8, &t)) NEXT;
-        c->v[e->rd].d[0] = t; c->v[e->rd].d[1] = 0;
-        if (!mem_read(c, addr + 8, 8, &t)) NEXT;
-        c->v[e->rm].d[0] = t; c->v[e->rm].d[1] = 0;
-        if (wb) set_xsp(c, e->rn, post ? base + e->imm : addr);
-        NEXT;
-    }
-L_STPD:
-    {
-        FP_GUARD();
-        bool post = (e->op == PD_STPDPOST);
-        bool wb = post || e->op == PD_STPDPRE;
-        u64 base = reg_xsp(c, e->rn);
-        SP_CHECK(base);
-        u64 addr = post ? base : base + e->imm;
-        if (!mem_write(c, addr, 8, c->v[e->rd].d[0])) NEXT;
-        if (!mem_write(c, addr + 8, 8, c->v[e->rm].d[0])) NEXT;
-        if (wb) set_xsp(c, e->rn, post ? base + e->imm : addr);
-        NEXT;
-    }
-
+#undef SET_LD
+#undef LOAD
+#undef STORE
+#undef INT
+#undef VEC
+#undef VA_OFF
+#undef VA_PRE
+#undef VA_POST
+#undef VA_REG
+#undef WB_OFF
+#undef WB_PRE
+#undef WB_POST
+#undef WB_REG
 #undef FP_GUARD
-#undef SP_CHECK
+#undef BASE
+#undef HOST
 #undef NEXT
+#undef BRANCH
+#undef JUMP
+#undef DISPATCH
+#undef WORD
+#undef ICOUNT
+#undef PC
 }

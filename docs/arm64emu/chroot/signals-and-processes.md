@@ -433,8 +433,9 @@ time under qemu-user, which hands signals on late
 A guest signal reaches a thread as a host signal, and the host handler queues
 it for the run loop to deliver at its next safe boundary. Where the thread is
 at that instant decides how it gets there: in guest code, the engines' levers
-bring it out (every instruction for the interpreter, block entries for the
-JIT); blocked in a host syscall, the handler's return gives that syscall
+bring it out (every instruction for the plain interpreter, taken branches and
+page ends for the predecoded tier, block entries for the JIT); blocked in a host
+syscall, the handler's return gives that syscall
 `EINTR` (no catcher has `SA_RESTART`) and the dispatcher brings it out. Two
 more places used to be holes. A capture that landed after the engine's last
 check and before the SVC — inside the JIT block that ends in it — was found
@@ -2162,8 +2163,9 @@ thread-local `g_ptrace_*` int gates the hot paths):
   (`src/arm64emu/chroot/mem.c`), which bypasses the software write-permission bit (the host
   backing of anon/`MAP_PRIVATE` code is always RW) and drops any JIT translations
   over the patched line — the same self-modifying-code coherence path guest
-  `IC IVAU` uses. The predecode interpreter needs no invalidation: its `NEXT`
-  macro re-fetches and re-classifies each instruction word on change.
+  `IC IVAU` uses. The predecoded tier needs no invalidation: each dispatch
+  compares the word in memory with the one its entry was made from, and
+  classifies it anew on a change.
 - *execve* stop after the new image is loaded but before its first instruction
   (`do_execve`), so a `PTRACE_TRACEME` + `execve` child stops for its tracer
   (a `PTRACE_EVENT_EXEC` event stop under `PTRACE_O_TRACEEXEC`, whose

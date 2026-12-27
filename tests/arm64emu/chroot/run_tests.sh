@@ -2048,13 +2048,14 @@ fi
 fi
 
 # ---- a bus error out of nowhere, on a page the engine is using (src/arm64emu/
-# chroot/mem.c bus_catcher): the frame has the pc of the access and the address
-# it begins at, the registers as they were before it, and everything ahead of
-# it done once -- for each way to load and store, and for the page the code
-# itself is in. Self-checking: qemu-user goes on running a page it has
-# translated, and so does --jit, which is not asked those last three -- in any
-# row of the JIT suites, whose wrapper's --jit wins over the engine flags given
-# here. ----
+# chroot/mem.c bus_catcher; lib/arm64/pdrun.c pd_sync, the pc the predecoded
+# tier keeps in a register; lib/arm64/mem.h, the bytes of an access): the frame
+# has the pc of the access and the address it begins at, the registers as they
+# were before it, and everything ahead of it done once -- for each way to load
+# and store, and for the page the code itself is in. Self-checking: qemu-user
+# goes on running a page it has translated, and so does --jit, which is not
+# asked those last three -- in any row of the JIT suites, whose wrapper's --jit
+# wins over the engine flags given here. ----
 if want faultpc; then
 if [ -n "$AGCC" ]; then
     FPC=build/tests/arm64emu/chroot/fixtures/faultpc.bin
@@ -2086,7 +2087,7 @@ fi
 fi
 
 # ---- the SP-alignment check (lib/arm64/sysreg.c sets SCTLR_EL1.SA0 as Linux
-# does; decode.c sp_align_ok, pdrun.c pd_sp_misaligned, the JIT backends'
+# does; decode.c sp_align_ok, pdrun.c's BASE, the JIT backends'
 # emit_spchk; src/arm64emu/chroot/loop.c, the signal): a load or store
 # through a misaligned SP is SIGBUS, BUS_ADRALN, si_addr = SP, in every
 # engine, with the frame a kernel builds; a prefetch, another base register,

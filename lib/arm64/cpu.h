@@ -120,6 +120,18 @@ typedef struct CpuEngine {
      * them along. */
     struct PDEnt *pd;
     struct JitEnv *jit;
+    /* Where pd_run is (pdrun.c, "direct-threaded dispatch"): it keeps the pc
+     * and the count of instructions in registers, and pd_sync makes c->pc,
+     * c->cur_insn_pc and c->icount of these for whoever interrupts it. hp is
+     * NULL while it does not run, and those three then say it themselves. */
+    struct PDRun {
+        const u8 *volatile hp;  /* host address of the instruction in flight */
+        const u8 *page;     /* and of the page it is in */
+        uintptr_t bound;    /* icount = top - (bound - hp) / 4 */
+        u64 top;
+        u64 vadj;           /* the guest's pc = hp + vadj */
+        u64 deadline;       /* the icount to return at */
+    } run;
     /* The step diagnostics' own: the CPU's recent-instruction ring buffer
      * (g_ring), allocated by its first record and, like the engines' state,
      * the host thread's (cpu_diag_release). */
@@ -324,6 +336,10 @@ void cpu_fp_trap(CPU *c);
  * looks at the reasons, so one raised while it does is seen next time rather
  * than lost.
  *
+ * c->pc, c->cur_insn_pc and c->icount are up to date where an engine calls out
+ * -- exec_a64, the program's ops -- and once it has returned, not in between:
+ * a signal handler that interrupts pd_run has them written first (pd_sync).
+ *
  * Raised from wherever the reason arises: the CPU's own thread, a signal
  * handler on that thread, or another thread. Hence the relaxed atomics: one
  * plain byte access each, which the compiler may neither cache in a register
@@ -416,8 +432,22 @@ void cpu_dump(CPU *c);
 /* Decoder entry: execute one already-fetched instruction word. Defined in decode.c. */
 void exec_a64(CPU *c, u32 insn);
 
-/* Condition code evaluation (cond 0..15) using current NZCV. */
-bool cond_holds(CPU *c, unsigned cond);
+/* Whether the condition `cond` (0..15, the field of a B.cond, CSEL or CCMP)
+ * holds for the current NZCV: each is a mask over the 16 values the flags can
+ * have, bit f for the flags f. */
+static inline bool cond_holds(const CPU *c, unsigned cond) {
+    static const u16 holds[16] = {
+        0xf0f0, 0x0f0f,     /* EQ NE: Z */
+        0xcccc, 0x3333,     /* CS CC: C */
+        0xff00, 0x00ff,     /* MI PL: N */
+        0xaaaa, 0x5555,     /* VS VC: V */
+        0x0c0c, 0xf3f3,     /* HI LS: C && !Z */
+        0xaa55, 0x55aa,     /* GE LT: N == V */
+        0x0a05, 0xf5fa,     /* GT LE: N == V && !Z */
+        0xffff, 0xffff,     /* AL NV: always */
+    };
+    return (holds[cond & 15] >> (c->nzcv >> 28)) & 1;
+}
 
 /* The step driver's diagnostics (cpu.c), set by the program from its command
  * line and environment; all off by default. Every per-instruction one runs
