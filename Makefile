@@ -58,6 +58,21 @@ lib_arm64_atomic = $(shell echo 'int main(){return 0;}' | $(1) $(2) \
 LIB_ARM64_NOATOMICWARN := $(shell echo 'int main(){return 0;}' | $(CC) -Werror \
                     -Wno-atomic-alignment -x c - -o /dev/null 2>/dev/null \
                     && echo -Wno-atomic-alignment)
+# An x86-64 build keeps its jumps off the 32-byte boundaries of the code. Intel's
+# CPUs from Skylake to Comet Lake do not cache the decoded form of code whose
+# jumps cross such a boundary or end at one (how the microcode mends their "JCC
+# erratum"): they decode it again each time it runs, and in an interpreter's
+# loop there is always some. The assembler moves them, with prefixes and nops
+# before them: on an i7-8665U (gcc 13) the default engine runs 6 to 28% faster,
+# --jit up to 9%. To any other CPU it is 2.5% more code for nothing.
+# Probed for the spelling: clang has an option of its own (10 and later), gcc
+# hands one to GNU as (2.34 and later). There is none where neither is taken or
+# CC is for another target. LTO assembles as it links, so the link has it too.
+# `make ARM64EMU_X86_JUMPS=` builds without.
+ARM64EMU_X86_JUMPS := $(shell for o in -mbranches-within-32B-boundaries \
+                        -Wa,-mbranches-within-32B-boundaries; do \
+                        echo 'extern char x[__x86_64__];' | $(CC) $(CFLAGS) $$o -c -x c - \
+                          -o /dev/null 2>/dev/null && { echo $$o; break; }; done)
 # Hardlink emulation, shared by both of chroot mode's tiers.
 LIB_L2S := $(wildcard lib/link2symlink/*.c)
 
@@ -89,7 +104,7 @@ DEPFLAGS := -MMD -MP
 LIB_ARM64_BASEFLAGS = -O2 -g -std=gnu11 -Wall -Wextra -Wno-unused-parameter -fno-math-errno \
                       -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 \
                       -Ilib/arm64 -Ilib/arm64/jit
-LIB_ARM64_FLAGS     = $(LIB_ARM64_BASEFLAGS) $(LIB_ARM64_NOATOMICWARN) $(CFLAGS)
+LIB_ARM64_FLAGS     = $(LIB_ARM64_BASEFLAGS) $(LIB_ARM64_NOATOMICWARN) $(ARM64EMU_X86_JUMPS) $(CFLAGS)
 LIB_ARM64_OBJ  := $(LIB_ARM64:%.c=$(OBJDIR)/arm64/native/%.o)
 LIB_ARM64_CFG   = $(call cfgstamp,arm64/native,$(CC) $(LIB_ARM64_FLAGS))
 
@@ -141,7 +156,7 @@ ARM64EMU_OPT    ?= -O2
 ARM64EMU_BASEFLAGS = $(ARM64EMU_OPT) -g -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
                      -fno-math-errno -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 \
                      -Isrc/arm64emu -Ilib/arm64 -Ilib/arm64/jit -Ilib/link2symlink
-ARM64EMU_FLAGS     = $(ARM64EMU_BASEFLAGS) $(LIB_ARM64_NOATOMICWARN) $(CFLAGS)
+ARM64EMU_FLAGS     = $(ARM64EMU_BASEFLAGS) $(LIB_ARM64_NOATOMICWARN) $(ARM64EMU_X86_JUMPS) $(CFLAGS)
 # Each mode's sources see the headers of their own directory and none of the
 # other's: both modes have a machine.h and an mmu.h, each its own Machine.
 # The native tier (src/arm64emu/chroot/native) sees its own alone, and is
@@ -224,26 +239,30 @@ else
 ARM64EMU_M32CC    ?= $(CC)
 ARM64EMU_M32FLAGS ?= -m32 -msse2 -mfpmath=sse
 endif
+# The flags of the other builds, but for the x86-64 one's jumps
+# (ARM64EMU_X86_JUMPS): this compiler may be one for ARM.
+LIB_ARM64_ILP32_FLAGS = $(LIB_ARM64_BASEFLAGS) $(LIB_ARM64_NOATOMICWARN) $(CFLAGS) $(ARM64EMU_M32FLAGS)
+ARM64EMU_ILP32_FLAGS  = $(ARM64EMU_BASEFLAGS) $(LIB_ARM64_NOATOMICWARN) $(CFLAGS) $(ARM64EMU_M32FLAGS)
 
 # Its own copy of lib/arm64, built by its own compiler.
 LIB_ARM64_M32_OBJ := $(LIB_ARM64:%.c=$(OBJDIR)/arm64/m32/%.o)
-LIB_ARM64_M32_CFG  = $(call cfgstamp,arm64/m32,$(ARM64EMU_M32CC) $(LIB_ARM64_FLAGS) $(ARM64EMU_M32FLAGS))
+LIB_ARM64_M32_CFG  = $(call cfgstamp,arm64/m32,$(ARM64EMU_M32CC) $(LIB_ARM64_ILP32_FLAGS))
 $(OBJDIR)/arm64/m32/%.o: %.c $(LIB_ARM64_M32_CFG)
 	@mkdir -p $(@D)
-	$(ARM64EMU_M32CC) $(LIB_ARM64_FLAGS) $(ARM64EMU_M32FLAGS) $(LIB_ARM64_PIN) $(DEPFLAGS) -c -o $@ $<
+	$(ARM64EMU_M32CC) $(LIB_ARM64_ILP32_FLAGS) $(LIB_ARM64_PIN) $(DEPFLAGS) -c -o $@ $<
 $(addprefix $(OBJDIR)/arm64/m32/,$(LIB_ARM64_PINNED)): LIB_ARM64_PIN := -O2 -fno-lto
 
 ARM64EMU_M32_OBJ := $(ARM64EMU_COMMON:%.c=$(OBJDIR)/arm64emu/m32/%.o) \
                     $(ARM64EMU_CHROOT:%.c=$(OBJDIR)/arm64emu/m32/%.o)
-ARM64EMU_M32_CFG  = $(call cfgstamp,arm64emu/m32,$(ARM64EMU_M32CC) $(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS))
+ARM64EMU_M32_CFG  = $(call cfgstamp,arm64emu/m32,$(ARM64EMU_M32CC) $(ARM64EMU_ILP32_FLAGS))
 $(OBJDIR)/arm64emu/m32/%.o: %.c $(ARM64EMU_M32_CFG)
 	@mkdir -p $(@D)
-	$(ARM64EMU_M32CC) $(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS) $(ARM64EMU_VER) $(call arm64emu_modeinc,$<,) \
+	$(ARM64EMU_M32CC) $(ARM64EMU_ILP32_FLAGS) $(ARM64EMU_VER) $(call arm64emu_modeinc,$<,) \
 	    $(DEPFLAGS) -c -o $@ $<
 
 $(BUILD)/arm64emu32: $(ARM64EMU_M32_OBJ) $(LIB_ARM64_M32_OBJ)
-	$(ARM64EMU_M32CC) $(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS) $(LDFLAGS) -o $@ $^ $(ARM64EMU_LIBS) \
-	    $(call lib_arm64_atomic,$(ARM64EMU_M32CC),$(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS))
+	$(ARM64EMU_M32CC) $(ARM64EMU_ILP32_FLAGS) $(LDFLAGS) -o $@ $^ $(ARM64EMU_LIBS) \
+	    $(call lib_arm64_atomic,$(ARM64EMU_M32CC),$(ARM64EMU_ILP32_FLAGS))
 
 # The Android-behavior build: A64_LINK2SYMLINK compiles in the
 # emulated-hardlink scheme that __ANDROID__ enables automatically, and
@@ -534,14 +553,14 @@ test-arm64emu-chroot-jit:
 # is the final test's, so it can drive an `if`.
 arm64emu_m32_runnable = t=$$(mktemp -d) || exit 1; \
 	printf 'int main(void){return 0;}' | \
-	  $(ARM64EMU_M32CC) $(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS) -x c - -o $$t/probe 2>/dev/null && \
+	  $(ARM64EMU_M32CC) $(ARM64EMU_ILP32_FLAGS) -x c - -o $$t/probe 2>/dev/null && \
 	  $$t/probe >/dev/null 2>&1; \
 	rc=$$?; rm -rf $$t; [ $$rc = 0 ]
 
 test-arm64emu-chroot32:
 	@if $(arm64emu_m32_runnable); then \
 	    $(MAKE) --no-print-directory $(call suite_needs,arm64emu32) && \
-	    ARM64EMU_EMU_CC="$(ARM64EMU_M32CC)" ARM64EMU_EMU_CFLAGS="$(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS)" \
+	    ARM64EMU_EMU_CC="$(ARM64EMU_M32CC)" ARM64EMU_EMU_CFLAGS="$(ARM64EMU_ILP32_FLAGS)" \
 	      bash tests/arm64emu/chroot/run_tests.sh $(BUILD)/arm64emu32; \
 	else \
 	    echo "SKIP $@: no runnable 32-bit host toolchain ($(ARM64EMU_M32CC) $(ARM64EMU_M32FLAGS))"; \
@@ -558,7 +577,7 @@ test-arm64emu-chroot32-jit:
 	    $(MAKE) --no-print-directory $(call suite_needs,arm64emu32); \
 	    sh tests/arm64emu/chroot/run_consist.sh $(BUILD)/arm64emu32; \
 	    $(call arm64emu_jit_wrapper,$(BUILD)/arm64emu32,$(ARM64EMU_CHROOT_TESTS)/jit32_emu.sh); \
-	    ARM64EMU_EMU_CC="$(ARM64EMU_M32CC)" ARM64EMU_EMU_CFLAGS="$(ARM64EMU_FLAGS) $(ARM64EMU_M32FLAGS)" \
+	    ARM64EMU_EMU_CC="$(ARM64EMU_M32CC)" ARM64EMU_EMU_CFLAGS="$(ARM64EMU_ILP32_FLAGS)" \
 	      bash tests/arm64emu/chroot/run_tests.sh $(ARM64EMU_CHROOT_TESTS)/jit32_emu.sh; \
 	else \
 	    echo "SKIP $@: no runnable 32-bit host toolchain ($(ARM64EMU_M32CC) $(ARM64EMU_M32FLAGS))"; \

@@ -87,14 +87,20 @@ gcc 13):
 
 | mode | time | MIPS | vs interp |
 |------|------|------|-----------|
-| plain interpreter (`--no-predecode`) | 10.4 s | ~38 | 1.0× |
-| predecoded tier (default) | 1.80 s | ~222 | **5.8×** |
+| plain interpreter (`--no-predecode`) | 9.8 s | ~41 | 1.0× |
+| predecoded tier (default) | 1.65 s | ~242 | **5.9×** |
 
 Before the loop kept its state in registers — each instruction then went through
 `c->pc`, `c->icount` and the fetch cache — the same boot took it 2.79 s. Integer
-code gained most (a loop of calls ran at 145 to 156 MIPS and runs at 290 to 340),
+code gained most (a loop of calls ran at 145 to 156 MIPS and then at 290 to 340),
 code bound by D-TLB misses or by FP/SIMD data processing, which is `exec_a64`'s,
 least.
+
+An x86-64 build also keeps its jumps off 32-byte boundaries (`ARM64EMU_X86_JUMPS`
+in the Makefile), which CPUs like this one, Skylake to Comet Lake, are slow at:
+without that the boot takes 1.93 s, and the loop of calls runs at 315 MIPS, not
+400. It also leaves such a CPU's timings less to chance: a change that merely
+moved the jumps of some handler used to show as a few percent, either way.
 
 `--jit` remains faster (~500 MIPS) where a native backend is available; the
 predecoded tier is the win for the portable path (and hosts without a JIT

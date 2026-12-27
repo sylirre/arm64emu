@@ -70,7 +70,11 @@ make CC=aarch64-linux-gnu-gcc LDFLAGS=-static arm64emu     # 64-bit ARM host
 ```
 
 `make CFLAGS="-O3 -flto=8"` is the fast recipe; the default is plain `-O2`
-(see the Makefile for the measurements).
+(see the Makefile for the measurements). On x86-64 it is best built with GNU
+binutils 2.34 or clang 10, or later: these keep its jumps off 32-byte
+boundaries, which Intel's CPUs from Skylake to Comet Lake are slow at (the
+default engine runs 6 to 28% faster there). With an older one it is built
+without that.
 
 ### Termux
 
@@ -261,7 +265,7 @@ an exception-return bug (instruction-abort ELR pointing at the wrong PC).
   working CFI-flash variable store.
 - **Linux**: the EFI-stub kernel boots to **userspace** — kernel init completes,
   `/init` runs, and a **BusyBox shell** is reached over the serial console.
-- **Performance**: ~220 MIPS by default (the predecoded tier), ~40 with
+- **Performance**: ~240 MIPS by default (the predecoded tier), ~40 with
   `--no-predecode` (the plain interpreter), and ~500 with `--jit`, so a full
   distro boot is slow (see [Performance notes](#performance-notes) below).
 
@@ -856,13 +860,13 @@ A direct-threaded executor over a per-CPU cache of the *decoded* form of each
 instruction (opcode id + pre-extracted operands), which self-validates against
 the word in memory, so self-modifying or remapped code needs no flush; ~200 hot
 forms run there, with the pc and the instruction count in host registers, and
-everything else falls back to `exec_a64`. ~5.8× the plain interpreter on boot
+everything else falls back to `exec_a64`. ~5.9× the plain interpreter on boot
 mode's Linux-boot workload. See [pd.md](pd.md).
 
 ### JIT (`--jit`, off by default)
 
 An opt-in basic-block JIT translates guest code to host x86-64, AArch64, i686
-or ARM32 code: **~500 MIPS (≈13×)** on boot mode's Linux-boot workload, >99.9%
+or ARM32 code: **~500 MIPS (≈12×)** on boot mode's Linux-boot workload, >99.9%
 of instructions native in steady state. The interpreter stays the reference —
 `make test-arm64emu-boot-jit` requires byte-identical CPU state between the
 engines on a deterministic-clock boot (`ARM64EMU_RTCLOCK=0`, which the gate

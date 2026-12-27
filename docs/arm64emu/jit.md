@@ -15,7 +15,7 @@ the gate pins; the runtime default is now the host wall clock).
 
 Measured on the first 400M instructions of the firmware+Linux boot that
 `tests/arm64emu/boot/run_jit_consist.sh` uses, on an x86-64 host (i7-8665U):
-~38 MIPS interpreted, ~500 MIPS with `--jit` (≈13×). Steady state runs
+~41 MIPS interpreted, ~500 MIPS with `--jit` (≈12×). Steady state runs
 >99.9% of instructions natively; the remaining helper residue
 (~0.04% over the full 1.6B-instruction boot) is IC IVAU, TLBI and cold
 sysreg moves — `ARM64EMU_JIT_STATS=1` classifies it as `system`, which is the
