@@ -3,8 +3,9 @@
 # Copyright 2026 Sylirre
 # Cross-engine differential fuzzing: random instruction blocks over the JIT's
 # inlined surface (tests/arm64emu/boot/scripts/fuzz_gen.c), each image run under the plain
-# interpreter, the predecoded tier, --jit, and --jit with the memory/fusing/V-cache machinery
-# individually disabled. The blocks are fault-free and device-free, so every
+# interpreter, the predecoded tier, --jit, --jit with the memory/fusing/V-cache machinery
+# individually disabled, and on an x86-64 host --jit with the code its oldest CPUs get
+# (jit_sse2). The blocks are fault-free and device-free, so every
 # configuration must produce byte-identical output (serial + cpu_dump +
 # HLT line). A run that never reaches HLT (maxinsn hit) is a generator bug.
 #
@@ -35,6 +36,8 @@ ${CC:-cc} -std=c11 -O2 -Wall -Wextra -o "$OUT/fuzz_gen" \
     "$ROOT/tests/arm64emu/boot/scripts/fuzz_gen.c" || exit 1
 
 CFGS="pd jit jit_slowmem jit_nofuse jit_novra"
+# The knob is the x86-64 code generator's: another one's code is jit's again.
+case "$(uname -m):${ARM64EMU_RUNNER:-}" in x86_64:) CFGS="$CFGS jit_sse2" ;; esac
 run_cfg() { # $1=cfg $2=bin $3=outprefix
     local flags="" envs=""
     case "$1" in
@@ -44,6 +47,7 @@ run_cfg() { # $1=cfg $2=bin $3=outprefix
         jit_slowmem) flags=--jit; envs="ARM64EMU_JIT_SLOWMEM=1" ;;
         jit_nofuse)  flags=--jit; envs="ARM64EMU_JIT_NOFUSE=1" ;;
         jit_novra)   flags=--jit; envs="ARM64EMU_JIT_NOVRA=1" ;;
+        jit_sse2)    flags=--jit; envs="ARM64EMU_JIT_SSE=2" ;;
     esac
     timeout -k 5 "$ARM64EMU_TIMEOUT" env $envs ${ARM64EMU_RUNNER:-} "$EMU" boot $flags --bin "$2@0x40000000" \
         --max-insn "${MAXI_OVERRIDE:-200000}" \

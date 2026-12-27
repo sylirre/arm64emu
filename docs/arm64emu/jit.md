@@ -13,8 +13,9 @@ calling `exec_a64`, and `make test-arm64emu-boot-jit` requires interpreter-vs-JI
 byte-identical CPU state on a deterministic-clock boot (`ARM64EMU_RTCLOCK=0`, which
 the gate pins; the runtime default is now the host wall clock).
 
-Measured on the firmware+Linux boot used by `tests/arm64emu/boot/run_jit_consist.sh`:
-~36 MIPS interpreted, ~370 MIPS with `--jit` (≈10×). Steady state runs
+Measured on the first 400M instructions of the firmware+Linux boot that
+`tests/arm64emu/boot/run_jit_consist.sh` uses, on an x86-64 host (i7-8665U):
+~38 MIPS interpreted, ~500 MIPS with `--jit` (≈13×). Steady state runs
 >99.9% of instructions natively; the remaining helper residue
 (~0.04% over the full 1.6B-instruction boot) is IC IVAU, TLBI and cold
 sysreg moves — `ARM64EMU_JIT_STATS=1` classifies it as `system`, which is the
@@ -153,8 +154,10 @@ context says the live SP is a different bank — otherwise sp_el[0] may be
 cached in the backend's SP register), `DAIF` reads, `DAIFSet` (masking;
 under ARM64EMU_DBG it stays on the helper so sysreg.c's break-on-mask hook
 fires), and `DCZID_EL0` (constant). `MSR DAIF`/`DAIFClr` are inline but
-still end the block: they may unmask, and the dispatcher must see
-pending IRQ lines at the same boundary the helper path gave. Every other `0xD5` system
+still end the block: they may unmask, and the dispatcher, which asks the
+IRQ lines itself, sees a pending one at the same boundary the helper path
+gave. Once that exit is chained the dispatcher is not passed, and the line
+is seen at the slice's end. Every other `0xD5` system
 instruction — sysreg moves, TLBI, cache ops — runs through `exec_a64`
 and *ends the block*, because it may change translation state; ISB ends
 the block by definition (context synchronization = re-dispatch). SVC/
@@ -200,6 +203,15 @@ fault, and the block ends.
   timestamps. `tests/arm64emu/boot/run_jit_consist.sh`'s checkpoints (through 300M
   instructions, past many timer IRQs) are byte-identical; a divergence
   there is a real bug, not this deviation.
+- **Where in a slice an interrupt is taken** depends on the translations: a
+  slice ends at a block's entry, a block whose host code exceeds its budget
+  (`JIT_BLOCK_MAX_BYTES`) is cut in half, and a line that is up as the guest
+  unmasks it is seen at once or at the slice's end, as that exit is chained or
+  not. So two builds whose encodings differ in length, or one build at two
+  sizes of the code cache, may print other timestamps from some point of a boot
+  on. To compare two encoders, take that away: with `JIT_INSN_MAX_BYTES` 256,
+  no thrash guard and no look at the raw lines in `jit_run`, a boot is the same
+  to the byte with either, at any cache size.
 - **Same-page self-modification.** A store into the *currently running*
   block's page invalidates the page's translations but lets the stale
   tail run to the block end (≤128 instructions) — architecturally
@@ -224,9 +236,11 @@ fault, and the block ends.
 - `ARM64EMU_JIT_NOFUSE=1` / `ARM64EMU_JIT_NOVRA=1` / `ARM64EMU_JIT_NOFP16=1` — disable memory-
   run fusing / the V-register cache / FP16 inlining.
 - `ARM64EMU_JIT_SSE=2` (x86-64) — answer every capability probe at the SSE2
-  baseline, so the FMA3 and SSE4.1 paths take their declines instead. Worth
-  running the suite and the fuzzer under it: those fallbacks are otherwise
-  only exercised on old hardware nobody tests on.
+  baseline, so the FMA3 and SSE4.1 paths take their declines instead, and the
+  flags are read with `pushfq` rather than `lahf`. The fuzzer runs a
+  configuration under it (`jit_sse2`), and the suites are worth running under
+  it: those fallbacks are otherwise only exercised on old hardware nobody
+  tests on.
 
 ## Verification
 

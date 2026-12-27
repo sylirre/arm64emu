@@ -14,13 +14,19 @@
  * it uses the host condition directly (with the ARM->x86 carry sense flip
  * for subtraction handled in the condition tables); otherwise the flags are
  * immediately recomposed into the architectural c->nzcv word. Terminals
- * entered with live host flags snapshot them with pushfq and each exit stub
- * recomposes NZCV before the (patchable) jump, so chained blocks always see
- * architectural state in memory. */
+ * entered with live host flags snapshot them into rax (flags_snapshot) and
+ * each exit stub recomposes NZCV before the (patchable) jump, so chained
+ * blocks always see architectural state in memory.
+ *
+ * Code size is time: guest code is translated into some 25 times its bytes,
+ * and what runs of that goes through the host's instruction cache and
+ * decoders. So every displacement and immediate takes its short form where it
+ * fits (disp_rm, alu_ri32). */
 #include "ir.h"
 
 #ifdef __x86_64__
 
+#include <cpuid.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -111,12 +117,18 @@ static void op0f_rr(Emit *e, int w, u8 opc, int reg, int rm) {
     e8(e, 0x0F); e8(e, opc);
     e8(e, (u8)(0xC0 | ((reg & 7) << 3) | (rm & 7)));
 }
-/* [base + disp32] with base in {r14, r15} (low3 6/7: no SIB/RIP cases) */
+/* The ModRM byte of an operand [base + disp] and its displacement, a byte or
+ * four. `reg` is the other operand's register or the opcode's /n. For a base
+ * that needs no SIB byte: any but rsp and r12. */
+static void disp_rm(Emit *e, int reg, int base, s32 disp) {
+    const u8 rm = (u8)(((reg & 7) << 3) | (base & 7));
+    if (disp >= -128 && disp <= 127) { e8(e, 0x40 | rm); e8(e, (u8)disp); }
+    else                             { e8(e, 0x80 | rm); e32(e, (u32)disp); }
+}
 static void op_rm(Emit *e, int w, u8 opc, int reg, int base, s32 disp) {
     rex(e, w, reg, 0, base);
     e8(e, opc);
-    e8(e, (u8)(0x80 | ((reg & 7) << 3) | (base & 7)));
-    e32(e, (u32)disp);
+    disp_rm(e, reg, base, disp);
 }
 static void ld64(Emit *e, int reg, int base, s32 disp) { op_rm(e, 1, 0x8B, reg, base, disp); }
 static void st64(Emit *e, int reg, int base, s32 disp) { op_rm(e, 1, 0x89, reg, base, disp); }
@@ -139,12 +151,20 @@ static void mov_rr(Emit *e, int w, int dst, int src) {
     op_rr(e, w, 0x8B, dst, src);
 }
 
-/* 81 /n imm32 group (n: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp) */
+/* op reg, imm32, sign-extended (n: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp):
+ * 83 /n ib where a byte holds it, rax's own opcode, or 81 /n id */
 static void alu_ri32(Emit *e, int w, int n, int rm, u32 imm) {
+    const int byte = (s32)imm >= -128 && (s32)imm <= 127;
     rex(e, w, 0, 0, rm);
-    e8(e, 0x81);
+    if (!byte && rm == RAX) {
+        e8(e, (u8)((n << 3) | 5));
+        e32(e, imm);
+        return;
+    }
+    e8(e, byte ? 0x83 : 0x81);
     e8(e, (u8)(0xC0 | (n << 3) | (rm & 7)));
-    e32(e, imm);
+    if (byte) e8(e, (u8)imm);
+    else      e32(e, imm);
 }
 static int imm_is_s32(u64 v) { return (u64)(s64)(s32)v == v; }
 
@@ -287,6 +307,17 @@ static void sync_all(BE *be) {                   /* flag-safe (movs only) */
         if (be->v2h[v] >= 0 && be->dirty[v]) { v_store(be, v); be->dirty[v] = 0; }
     vra_sync_all(be);
 }
+/* The same ahead of a block's terminal, past which its temporaries are of no
+ * use to anybody: only what has a home in the CPU is stored. One the terminal
+ * itself reads (a branch's operand) stays where it is, in its register. */
+static void sync_exit(BE *be) {
+    for (int v = 0; v < VREG_N; v++)
+        if (be->v2h[v] >= 0 && be->dirty[v] && v_home(be, v) >= 0) {
+            v_store(be, v);
+            be->dirty[v] = 0;
+        }
+    vra_sync_all(be);
+}
 static void invalidate_all(BE *be) {
     for (int v = 0; v < VREG_N; v++)
         if (be->v2h[v] >= 0) ra_unmap(be, v);
@@ -315,35 +346,42 @@ static void slow_reload_clobbered(BE *be) {
 
 /* ---- guest flags ---- */
 
-/* Recompose NZCV from a pushfq snapshot in rax into c->nzcv.
- * x86 FLAGS: CF=0, ZF=6, SF=7, OF=11. Guest: N=31 Z=30 C=29 V=28.
- * kind FL_SUB inverts C (ARM C = NOT borrow). Clobbers rax/rcx/rdx. */
+/* The host flags into rax, themselves untouched: lahf puts SF, ZF and CF into
+ * ah (its bits 7, 6 and 0), seto OF into al. pushfq and pop, several times
+ * dearer, are for the first x86-64 CPUs, which have no lahf in 64-bit mode. */
+static int cpu_has_lahf(void);
+static void flags_snapshot(Emit *e) {
+    if (cpu_has_lahf()) {
+        e8(e, 0x9F);                             /* lahf */
+        e8(e, 0x0F); e8(e, 0x90); e8(e, 0xC0);   /* seto al */
+    } else {
+        e8(e, 0x9C);                             /* pushfq */
+        e8(e, 0x58);                             /* pop rax */
+    }
+}
+
+/* Recompose NZCV from the snapshot in rax into c->nzcv: N=31 Z=30 C=29 V=28.
+ * One multiplication moves the four bits there, by the sum of the powers of
+ * two each needs; the bits a wrong pairing makes stay below 28 and do not
+ * carry into it (lahf's SF=15 ZF=14 CF=8 with OF=0: 2^16 for the first two,
+ * 2^21, 2^28; pushfq's SF=7 ZF=6 CF=0 OF=11: 2^24, 2^29, 2^17). `kind` FL_SUB
+ * inverts C (ARM C = NOT borrow); after a logical operation, FL_LOGIC, the
+ * host has CF and OF clear, as the guest has C and V. Clobbers rax alone. */
 static void recompose_from_rax(BE *be, int kind) {
     Emit *e = be->e;
-    mov_rr(e, 0, RCX, RAX);
-    shift_ri(e, 0, 4, RCX, 24);                  /* SF->31, ZF->30 */
-    alu_ri32(e, 0, 4, RCX, 0xC0000000u);         /* and */
-    if (kind != FL_LOGIC) {
-        mov_rr(e, 0, RDX, RAX);
-        shift_ri(e, 0, 4, RDX, 29);              /* CF -> bit29 */
-        alu_ri32(e, 0, 4, RDX, 0x20000000u);
-        op_rr(e, 0, 0x09, RDX, RCX);             /* or rcx, rdx */
-        mov_rr(e, 0, RDX, RAX);
-        shift_ri(e, 0, 4, RDX, 17);              /* OF(11) -> bit28 */
-        alu_ri32(e, 0, 4, RDX, 0x10000000u);
-        op_rr(e, 0, 0x09, RDX, RCX);
-        if (kind == FL_SUB)
-            alu_ri32(e, 0, 6, RCX, 0x20000000u); /* xor: C = !borrow */
-    }
-    st32(e, RCX, R14, OFF_NZCV);
+    const int lahf = cpu_has_lahf();
+    alu_ri32(e, 0, 4, RAX, lahf ? 0xC101 : 0x8C1);
+    e8(e, 0x69); e8(e, 0xC0);                    /* imul eax, eax, imm32 */
+    e32(e, lahf ? 0x10210000u : 0x21020000u);
+    alu_ri32(e, 0, 4, RAX, 0xF0000000u);
+    if (kind == FL_SUB) alu_ri32(e, 0, 6, RAX, PS_C);
+    st32(e, RAX, R14, OFF_NZCV);
 }
 
 /* Live host flags -> c->nzcv now. */
 static void materialize_flags(BE *be) {
     if (be->fl == FL_MEM) return;
-    Emit *e = be->e;
-    e8(e, 0x9C);                                 /* pushfq */
-    e8(e, 0x58);                                 /* pop rax */
+    flags_snapshot(be->e);
     recompose_from_rax(be, be->fl);
     be->fl = FL_MEM;
 }
@@ -480,8 +518,8 @@ static void carry_to_host(BE *be, int inverted) {
 
 /* lea dst, [base + idx + disp8]: a flag-free 3-operand add. mod01+SIB
  * uniformly (covers the r12/r13 special cases; the pool has no rsp). */
-static void lea_bid(Emit *e, int dst, int base, int idx, int disp) {
-    rex(e, 1, dst, idx, base);
+static void lea_bid(Emit *e, int w, int dst, int base, int idx, int disp) {
+    rex(e, w, dst, idx, base);
     e8(e, 0x8D);
     e8(e, (u8)(0x44 | ((dst & 7) << 3)));
     e8(e, (u8)(((idx & 7) << 3) | (base & 7)));
@@ -491,7 +529,11 @@ static void lea_bid(Emit *e, int dst, int base, int idx, int disp) {
 /* ---- common op patterns ---- */
 
 /* dst = a; returns host reg of dst primed with a's value. Safe for d == a.
- * (Callers must not read `b` through this reg before using it.) */
+ * (Callers must not read `b` through this reg before using it.) With w == 0
+ * the value is the low half alone and the rest of the register whatever it
+ * was: the caller goes on with a 32-bit operation on it, and those clear the
+ * upper half of what they write, as the guest's do. Hence no extending move
+ * after one either, here and below. */
 static int def_alias(BE *be, int d, int a, int w) {
     /* Not where both are XZR: a write to it is discarded, and the register
      * ra_use has for it holds the zero every later reader of XZR in the block
@@ -499,14 +541,11 @@ static int def_alias(BE *be, int d, int a, int w) {
     if (d == a && d != VREG_ZERO) {
         int h = ra_use(be, a);
         be->dirty[d] = 1;
-        if (!w) mov_rr(be->e, 0, h, h);          /* zext32 in place */
         return h;
     }
     int ha = ra_use(be, a);
     int hd = ra_def(be, d);
-    if (hd != ha) mov_rr(be->e, w, hd, ha);
-    if (!w && hd == ha) mov_rr(be->e, 0, hd, hd);
-    else if (!w) mov_rr(be->e, 0, hd, hd);
+    mov_rr(be->e, w, hd, ha);
     return hd;
 }
 
@@ -516,12 +555,14 @@ static int def_alias(BE *be, int d, int a, int w) {
 static void icount_add(BE *be, u32 n) {
     if (!n) return;
     Emit *e = be->e;
-    op_rm(e, 1, 0x81, 0, R14, OFF_ICOUNT);       /* add qword [r14+d], n */
-    e32(e, n);
+    const int byte = n <= 127;                   /* add qword [r14+d], n */
+    op_rm(e, 1, byte ? 0x83 : 0x81, 0, R14, OFF_ICOUNT);
+    if (byte) e8(e, (u8)n);
+    else      e32(e, n);
 }
 
 /* Exit stub: [recompose flags][icount][patch site: store pc, return eid].
- * stub_kind: FL_* to recompose from the rax pushfq snapshot, FL_MEM = none. */
+ * stub_kind: FL_* to recompose from the snapshot in rax, FL_MEM = none. */
 static void exit_stub(BE *be, int slot, u64 target_pc, int stub_kind,
                       u32 icnt) {
     Emit *e = be->e;
@@ -599,13 +640,11 @@ static void alu_rrr(BE *be, int w, u8 opc_rr, int commut, int d, int a, int b) {
         int hd = ra_use(be, b);
         be->dirty[d] = 1;
         op_rr(e, w, opc_rr, ha, hd);              /* hd op= ha */
-        if (!w) mov_rr(e, 0, hd, hd);
         return;
     }
-    int hd = def_alias(be, d, a, 1);
+    int hd = def_alias(be, d, a, w);
     hb = ra_use(be, b);
     op_rr(e, w, opc_rr, hb, hd);                  /* hd op= hb */
-    if (!w) mov_rr(be->e, 0, hd, hd);
 }
 
 /* S-variants must leave the flag-setting op LAST; result width w applies to
@@ -631,7 +670,7 @@ static void alu_rrr_S(BE *be, int w, u8 opc_rr, int d, int a, int b) {
         mov_rr(e, w, hd, RAX);                    /* mov: flags preserved */
         return;
     }
-    int hd = def_alias(be, d, a, 1);
+    int hd = def_alias(be, d, a, w);
     hb = ra_use(be, b);
     op_rr(e, w, opc_rr, hb, hd);
 }
@@ -647,17 +686,26 @@ static void ld_home(BE *be, int h, int v) {
 
 #define OFF_V(n) ((s32)(offsetof(CPU, v) + 16 * (n)))
 
-/* lea reg, [base + disp32] — general base, incl. the SIB-needing r12. */
-static void lea_rbd(Emit *e, int reg, int base, s32 disp) {
-    rex(e, 1, reg, 0, base);
+/* lea reg, [base + disp] — general base, incl. the SIB-needing r12. */
+static void lea_rbd(Emit *e, int w, int reg, int base, s32 disp) {
+    rex(e, w, reg, 0, base);
     e8(e, 0x8D);
     if ((base & 7) == 4) {                       /* rsp/r12 base: SIB */
         e8(e, (u8)(0x84 | ((reg & 7) << 3)));
         e8(e, 0x24);
+        e32(e, (u32)disp);
     } else {
-        e8(e, (u8)(0x80 | ((reg & 7) << 3) | (base & 7)));
+        disp_rm(e, reg, base, disp);
     }
-    e32(e, (u32)disp);
+}
+
+/* dst = the byte offset of va's entry in the D-TLB: its page number under the
+ * mask, times the entry's 16 bytes, in one shift. */
+static void dtlb_index(BE *be, int dst, int va) {
+    Emit *e = be->e;
+    mov_rr(e, 0, dst, va);
+    shift_ri(e, 0, 5, dst, 12 - 4);
+    alu_ri32(e, 0, 4, dst, dtlb_mask(be) << 4);
 }
 
 /* mov [rdx], reg of size 1<<szlog, for any pool reg (REX for dil/r8b..). */
@@ -730,7 +778,7 @@ static void emit_mem(BE *be, const IRBlock *ir, int i) {
     if (o->imm == 0) {
         mov_rr(e, 1, RSI, ha);
     } else if (imm_is_s32(o->imm)) {
-        lea_rbd(e, RSI, ha, (s32)o->imm);
+        lea_rbd(e, 1, RSI, ha, (s32)o->imm);
     } else {
         mov_ri(e, 1, RSI, o->imm);
         op_rr(e, 1, 0x03, RSI, ha);              /* add rsi, ha */
@@ -746,16 +794,13 @@ static void emit_mem(BE *be, const IRBlock *ir, int i) {
      * a page-crossing access mismatches and falls to the slow helper, so no
      * separate cross gate is needed. (TBI-tagged VAs mismatch the stripped
      * stored tag the same way.) */
-    if (sz > 1) lea_rbd(e, RAX, RSI, (s32)(sz - 1));
+    if (sz > 1) lea_rbd(e, 1, RAX, RSI, (s32)(sz - 1));
     else        mov_rr(e, 1, RAX, RSI);
     alu_ri32(e, 1, 4, RAX, 0xFFFFF000u);       /* page ADDRESS of last byte
                                                 * (imm32 sign-extends: ~0xfff) */
     op_rm(e, 1, 0x0B, RAX, R15,                /* or rax, gen/MMU/EL0 tag bits */
           (s32)offsetof(JitEnv, dtlb_ctxgen));
-    mov_rr(e, 0, RCX, RSI);
-    shift_ri(e, 0, 5, RCX, 12);
-    alu_ri32(e, 0, 4, RCX, dtlb_mask(be));
-    shift_ri(e, 0, 4, RCX, 4);
+    dtlb_index(be, RCX, RSI);
     op_rm(e, 1, 0x03, RCX, R15, (s32)offsetof(JitEnv, dtlb));  /* add rcx,[r15+dtlb] */
     op_rm(e, 1, 0x39, RAX, RCX, 0);            /* cmp [rcx], rax (tag) */
     slow1 = jcc_fwd(e, CC_NE);
@@ -943,7 +988,7 @@ static void emit_mem_run(BE *be, const IRBlock *ir, int i, int k) {
 
     /* rsi = va0 = base + lo */
     if (lo == 0) mov_rr(e, 1, RSI, ha);
-    else if (lo >= INT32_MIN && lo <= INT32_MAX) lea_rbd(e, RSI, ha, (s32)lo);
+    else if (lo >= INT32_MIN && lo <= INT32_MAX) lea_rbd(e, 1, RSI, ha, (s32)lo);
     else { mov_ri(e, 1, RSI, (u64)lo); op_rr(e, 1, 0x03, RSI, ha); }
 
     u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL;
@@ -953,14 +998,11 @@ static void emit_mem_run(BE *be, const IRBlock *ir, int i, int k) {
     }
     /* the probe compares the SPAN's last byte's page against the tag
      * stored for va0's page: any crossing of the whole run mismatches */
-    lea_rbd(e, RAX, RSI, (s32)(hi - lo - 1));
+    lea_rbd(e, 1, RAX, RSI, (s32)(hi - lo - 1));
     alu_ri32(e, 1, 4, RAX, 0xFFFFF000u);         /* page address (~0xfff) */
     op_rm(e, 1, 0x0B, RAX, R15,
           (s32)offsetof(JitEnv, dtlb_ctxgen));   /* | gen/MMU/EL0 bits */
-    mov_rr(e, 0, RCX, RSI);
-    shift_ri(e, 0, 5, RCX, 12);
-    alu_ri32(e, 0, 4, RCX, dtlb_mask(be));
-    shift_ri(e, 0, 4, RCX, 4);
+    dtlb_index(be, RCX, RSI);
     op_rm(e, 1, 0x03, RCX, R15, (s32)offsetof(JitEnv, dtlb));
     op_rm(e, 1, 0x39, RAX, RCX, 0);
     slow1 = jcc_fwd(e, CC_NE);
@@ -993,7 +1035,7 @@ fast:;
         const IROp *p = &ir->ops[i + t];
         s32 d = (s32)((s64)p->imm - lo);
         ld64(e, RSI, R15, FUSE_VA_SLOT);
-        if (d) lea_rbd(e, RSI, RSI, d);
+        if (d) lea_rbd(e, 1, RSI, RSI, d);
         mov_rr(e, 1, RDI, R14);
         if (is_st) {
             ld_home(be, RDX, p->b);              /* homes are current */
@@ -1033,8 +1075,7 @@ static void sse_mem(Emit *e, u8 pfx, u8 opc, int xreg, s32 disp) {
     if (pfx) e8(e, pfx);
     e8(e, (u8)(0x41 | ((xreg >> 3) << 2)));      /* REX.B r14 (+.R xmm8+) */
     e8(e, 0x0F); e8(e, opc);
-    e8(e, (u8)(0x80 | ((xreg & 7) << 3) | (R14 & 7)));
-    e32(e, (u32)disp);
+    disp_rm(e, xreg, R14, disp);
 }
 static void sse_rr(Emit *e, u8 pfx, u8 opc, int xdst, int xsrc) {
     if (pfx) e8(e, pfx);
@@ -1068,8 +1109,7 @@ static void vex3(Emit *e, int map, int reg, int rm) {
 static void vcvtph2ps_m(Emit *e, int xdst, s32 disp) {
     vex3(e, 0x02, xdst, R14);
     e8(e, 0x13);
-    e8(e, (u8)(0x80 | ((xdst & 7) << 3) | (R14 & 7)));   /* mod=10, disp32 */
-    e32(e, (u32)disp);
+    disp_rm(e, xdst, R14, disp);
 }
 /* vcvtph2ps xmm_dst, xmm_src: the register form of the above. */
 static void vcvtph2ps_rr(Emit *e, int xdst, int xsrc) {
@@ -1145,13 +1185,11 @@ static void sse_shift_i(Emit *e, u8 opc, unsigned ext, int xreg, u8 imm) {
 /* mov qword [r14+disp], imm32 (sign-extended; imm is tiny here). */
 static void st_imm_r14(Emit *e, s32 disp, u32 imm) {
     e8(e, 0x49); e8(e, 0xC7);
-    e8(e, (u8)(0x80 | (R14 & 7)));
-    e32(e, (u32)disp); e32(e, imm);
+    disp_rm(e, 0, R14, disp); e32(e, imm);
 }
 static void st_imm32_r14(Emit *e, s32 disp, u32 imm) {  /* mov dword [r14+d],i */
     e8(e, 0x41); e8(e, 0xC7);
-    e8(e, (u8)(0x80 | (R14 & 7)));
-    e32(e, (u32)disp); e32(e, imm);
+    disp_rm(e, 0, R14, disp); e32(e, imm);
 }
 /* Zero-extending lane load [r14+disp] -> rax, and the sized store back. */
 static void ld_lane_rax(Emit *e, unsigned size, s32 disp) {
@@ -1161,8 +1199,7 @@ static void ld_lane_rax(Emit *e, unsigned size, s32 disp) {
         case 2: e8(e, 0x41); e8(e, 0x8B); break;
         default: e8(e, 0x49); e8(e, 0x8B); break;
     }
-    e8(e, (u8)(0x80 | (R14 & 7)));
-    e32(e, (u32)disp);
+    disp_rm(e, RAX, R14, disp);
 }
 static void st_lane_rax(Emit *e, unsigned size, s32 disp) {
     switch (size) {
@@ -1171,8 +1208,7 @@ static void st_lane_rax(Emit *e, unsigned size, s32 disp) {
         case 2: e8(e, 0x41); e8(e, 0x89); break;
         default: e8(e, 0x49); e8(e, 0x89); break;
     }
-    e8(e, (u8)(0x80 | (R14 & 7)));
-    e32(e, (u32)disp);
+    disp_rm(e, RAX, R14, disp);
 }
 
 /* Baseline is SSE2 (x86-64); some vector ops need SSSE3/SSE4.1/SSE4.2 (any
@@ -1183,6 +1219,14 @@ static int sse_forced_baseline(void) {
     static int v = -1;
     const char *s;
     return PROBE_ONCE(v, (s = arm64_getenv("JIT_SSE")) != NULL && atoi(s) == 2);
+}
+/* LAHF and SAHF in 64-bit mode: every CPU but the first few of the ISA's
+ * (flags_snapshot). */
+static int cpu_has_lahf(void) {
+    static int v = -1;
+    unsigned a, b, c, d;
+    return PROBE_ONCE(v, __get_cpuid(0x80000001u, &a, &b, &c, &d) && (c & 1)) &&
+           !sse_forced_baseline();
 }
 static int cpu_has_sse41(void) {
     static int v = -1;
@@ -1248,8 +1292,7 @@ static void sse_mem15(Emit *e, u8 pfx, u8 opc, int xreg, s32 disp) {
     if (pfx) e8(e, pfx);
     e8(e, (u8)(0x41 | ((xreg >> 3) << 2)));      /* REX.B: r15 base */
     e8(e, 0x0F); e8(e, opc);
-    e8(e, (u8)(0x80 | ((xreg & 7) << 3) | (R15 & 7)));
-    e32(e, (u32)disp);
+    disp_rm(e, xreg, R15, disp);
 }
 
 /* xreg = a translate-time 128-bit constant, staged through env->vconst
@@ -3422,10 +3465,7 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
         alu_ri32(e, 1, 4, RAX, 0xFFFFF000u);     /* page address */
         op_rm(e, 1, 0x0B, RAX, R15,              /* | the tag's low bits */
               (s32)offsetof(JitEnv, dtlb_ctxgen));
-        mov_rr(e, 0, RCX, RSI);
-        shift_ri(e, 0, 5, RCX, 12);
-        alu_ri32(e, 0, 4, RCX, dtlb_mask(be));
-        shift_ri(e, 0, 4, RCX, 4);
+        dtlb_index(be, RCX, RSI);
         op_rm(e, 1, 0x03, RCX, R15, (s32)offsetof(JitEnv, dtlb));
         op_rm(e, 1, 0x39, RAX, RCX, 0);
         slow2 = jcc_fwd(e, CC_NE);
@@ -3452,9 +3492,8 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
             break;                               /* x86 loads are acquire */
         case AT_STX: {
             /* monitor check; on any mismatch status=1 without a store */
-            e8(e, 0x41); e8(e, 0x83);            /* cmp dword [r14+..], 0 */
-            e8(e, (u8)(0xB8 | (R14 & 7)));
-            e32(e, (u32)OFF_EXCL_VALID); e8(e, 0);
+            op_rm(e, 0, 0x83, 7, R14, OFF_EXCL_VALID);
+            e8(e, 0);                            /* cmp dword [r14+..], 0 */
             u8 *f1 = jcc_fwd(e, CC_E);
             ld64(e, RAX, R14, OFF_EXCL_ADDR);
             op_rr(e, 1, 0x39, RSI, RAX);         /* cmp rax, rsi */
@@ -3681,13 +3720,12 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             int ha = ra_use(be, o->a);
             int hd = ra_def(be, o->dst);
             mov_rr(e, w, hd, ha);
-            if (!w) mov_rr(e, 0, hd, hd);
             break;
         }
         case IRO_MOVK: {
             unsigned sh = o->cc;
             u64 keep = ~(0xffffULL << sh);
-            int hd = def_alias(be, o->dst, o->a, 1);
+            int hd = def_alias(be, o->dst, o->a, w);
             if (w && !imm_is_s32(keep)) {
                 mov_ri(e, 1, RDX, keep);
                 op_rr(e, 1, 0x21, RDX, hd);       /* and hd, rdx */
@@ -3702,7 +3740,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                     alu_ri32(e, w, 1, hd, (u32)o->imm);
                 }
             }
-            if (!w) mov_rr(e, 0, hd, hd);
             break;
         }
 
@@ -3711,8 +3748,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                 int ha = ra_use(be, o->a);
                 int hb = ra_use(be, o->b);
                 int hd = ra_def(be, o->dst);
-                lea_bid(e, hd, ha, hb, 0);
-                if (!w) mov_rr(e, 0, hd, hd);
+                lea_bid(e, w, hd, ha, hb, 0);
                 break;
             }
             alu_rrr(be, w, 0x01, 1, o->dst, o->a, o->b);
@@ -3724,8 +3760,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                 mov_rr(e, 1, RDX, hb);
                 rex(e, 1, 0, 0, RDX); e8(e, 0xF7); e8(e, 0xD2);   /* not */
                 int hd = ra_def(be, o->dst);
-                lea_bid(e, hd, ha, RDX, 1);      /* a + ~b + 1 */
-                if (!w) mov_rr(e, 0, hd, hd);
+                lea_bid(e, w, hd, ha, RDX, 1);   /* a + ~b + 1 */
                 break;
             }
             alu_rrr(be, w, 0x29, 0, o->dst, o->a, o->b);
@@ -3737,10 +3772,9 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             int hb = ra_use(be, o->b);
             mov_rr(e, 1, RDX, hb);
             rex(e, 1, 0, 0, RDX); e8(e, 0xF7); e8(e, 0xD2);   /* not rdx */
-            int hd = def_alias(be, o->dst, o->a, 1);
+            int hd = def_alias(be, o->dst, o->a, w);
             u8 opc = o->op == IRO_BIC ? 0x21 : o->op == IRO_ORN ? 0x09 : 0x31;
             op_rr(e, w, opc, RDX, hd);
-            if (!w) mov_rr(e, 0, hd, hd);
             break;
         }
 
@@ -3784,6 +3818,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             set_flags_state(be, ir, i, FL_LOGIC);
             break;
         case IRO_BICS: {
+            if (o->flags_dead && o->dst == VREG_ZERO) break;   /* fully dead */
             int hb = ra_use(be, o->b);
             mov_rr(e, 1, RDX, hb);
             rex(e, 1, 0, 0, RDX); e8(e, 0xF7); e8(e, 0xD2);   /* not rdx */
@@ -3791,7 +3826,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                 int ha = ra_use(be, o->a);
                 op_rr(e, w, 0x85, RDX, ha);       /* test ha, rdx */
             } else {
-                int hd = def_alias(be, o->dst, o->a, 1);
+                int hd = def_alias(be, o->dst, o->a, w);
                 op_rr(e, w, 0x21, RDX, hd);
             }
             if (o->flags_dead) break;
@@ -3813,35 +3848,34 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             u64 imm = w ? o->imm : (u32)o->imm;
             if ((o->op == IRO_ADDI || o->op == IRO_SUBI) &&
                 be->fl != FL_MEM && flags_next_use(ir, i) == FLAGS_CONSUMED) {
-                /* flag-preserving: lea hd, [ha +- imm] (32-bit results
-                 * wrap identically in the low half, then zero-extend) */
+                /* flag-preserving: lea hd, [ha +- imm] (a 32-bit result is
+                 * the sum's low half) */
                 s64 d = o->op == IRO_ADDI ? (s64)imm : -(s64)imm;
                 if (!w) d = (s32)(u32)d;
                 if (d >= INT32_MIN && d <= INT32_MAX) {
                     int ha = ra_use(be, o->a);
                     int hd = ra_def(be, o->dst);
-                    lea_rbd(e, hd, ha, (s32)d);
-                    if (!w) mov_rr(e, 0, hd, hd);
+                    lea_rbd(e, w, hd, ha, (s32)d);
                     break;
                 }
             }
-            int hd = def_alias(be, o->dst, o->a, 1);
+            int hd = def_alias(be, o->dst, o->a, w);
             if (!w || imm_is_s32(imm)) {
                 alu_ri32(e, w, n, hd, (u32)imm);
             } else {
                 mov_ri(e, 1, RDX, imm);
                 op_rr(e, 1, rr, RDX, hd);
             }
-            if (!w) mov_rr(e, 0, hd, hd);
             break;
         }
         case IRO_ADDIS: case IRO_SUBIS: case IRO_ANDIS: {
             int plain = o->flags_dead;
+            if (plain && o->dst == VREG_ZERO) break;           /* fully dead */
             int n = o->op == IRO_ADDIS ? 0 : o->op == IRO_SUBIS ? 5 : 4;
             u64 imm = w ? o->imm : (u32)o->imm;
             int big = w && !imm_is_s32(imm);
             if (big) mov_ri(e, 1, RDX, imm);
-            if (o->dst == VREG_ZERO && !plain) {  /* cmp/cmn/tst */
+            if (o->dst == VREG_ZERO) {            /* cmp/cmn/tst */
                 int ha = ra_use(be, o->a);
                 if (o->op == IRO_ADDIS) {         /* cmn: need add result */
                     mov_rr(e, 1, RAX, ha);
@@ -3859,7 +3893,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                     }
                 }
             } else {
-                int hd = def_alias(be, o->dst, o->a, 1);
+                int hd = def_alias(be, o->dst, o->a, w);
                 if (big) {
                     u8 rr2 = o->op == IRO_ADDIS ? 0x01
                            : o->op == IRO_SUBIS ? 0x29 : 0x21;
@@ -3868,11 +3902,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                     alu_ri32(e, w, n, hd, (u32)imm);
                 }
             }
-            if (plain) {
-                if (!w && o->dst != VREG_ZERO)
-                    mov_rr(e, 0, be->v2h[o->dst], be->v2h[o->dst]);
-                break;
-            }
+            if (plain) break;
             set_flags_state(be, ir, i,
                             o->op == IRO_ADDIS ? FL_ADD
                           : o->op == IRO_SUBIS ? FL_SUB : FL_LOGIC);
@@ -3881,19 +3911,18 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
 
         case IRO_LSLI: case IRO_LSRI: case IRO_ASRI: case IRO_RORI: {
             static const u8 n[] = { 4, 5, 7, 1 };
-            int hd = def_alias(be, o->dst, o->a, w ? 1 : 0);
+            int hd = def_alias(be, o->dst, o->a, w);
             if (o->imm) shift_ri(e, w, n[o->op - IRO_LSLI], hd,
                                  (unsigned)o->imm);
-            if (!w) mov_rr(e, 0, hd, hd);
+            else if (!w) mov_rr(e, 0, hd, hd);    /* no operation: extend */
             break;
         }
         case IRO_LSLV: case IRO_LSRV: case IRO_ASRV: case IRO_RORV: {
             static const u8 n[] = { 4, 5, 7, 1 };
             int hb = ra_use(be, o->b);
             mov_rr(e, 1, RCX, hb);
-            int hd = def_alias(be, o->dst, o->a, w ? 1 : 0);
-            shift_cl(e, w, n[o->op - IRO_LSLV], hd);
-            if (!w) mov_rr(e, 0, hd, hd);
+            int hd = def_alias(be, o->dst, o->a, w);
+            shift_cl(e, w, n[o->op - IRO_LSLV], hd);   /* by 0 too: a write */
             break;
         }
         case IRO_EXTR: {
@@ -3907,7 +3936,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             e8(e, (u8)o->imm);
             int hd = ra_def(be, o->dst);
             mov_rr(e, w, hd, RAX);
-            if (!w) mov_rr(e, 0, hd, hd);
             break;
         }
 
@@ -3922,14 +3950,12 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                     op_rr(e, w, 0x01, hr, RAX);   /* add rax, hr */
                     int hd = ra_def(be, o->dst);
                     mov_rr(e, w, hd, RAX);
-                    if (!w) mov_rr(e, 0, hd, hd);
                     break;
                 }
                 mov_rr(e, 1, RDX, hr);
                 op_rr(e, w, 0x29, RAX, RDX);      /* sub rdx, rax */
                 int hd = ra_def(be, o->dst);
                 mov_rr(e, w, hd, RDX);
-                if (!w) mov_rr(e, 0, hd, hd);
                 break;
             }
             if (o->op == IRO_MSUB) {              /* 0 - a*b */
@@ -3937,7 +3963,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             }
             int hd = ra_def(be, o->dst);
             mov_rr(e, w, hd, RAX);
-            if (!w) mov_rr(e, 0, hd, hd);
             break;
         }
         case IRO_SMADDL: case IRO_SMSUBL: case IRO_UMADDL: case IRO_UMSUBL: {
@@ -4018,7 +4043,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             if (ovf_done) fwd_here(e, ovf_done);
             int hd = ra_def(be, o->dst);
             mov_rr(e, w, hd, RAX);
-            if (!w) mov_rr(e, 0, hd, hd);
             break;
         }
 
@@ -4037,10 +4061,9 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
         }
         case IRO_REV64: case IRO_REV32: {
             int w2 = (o->op == IRO_REV64);
-            int hd = def_alias(be, o->dst, o->a, w2 ? 1 : 0);
+            int hd = def_alias(be, o->dst, o->a, w2);
             rex(e, w2, 0, 0, hd);
             e8(e, 0x0F); e8(e, (u8)(0xC8 | (hd & 7)));      /* bswap */
-            if (!w2) mov_rr(e, 0, hd, hd);
             break;
         }
 
@@ -4076,16 +4099,12 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             if (hb < 0) mov_ri(e, 0, RAX, 0);
             else mov_rr(e, w, RAX, hb);
             if (o->op == IRO_CSINC) {
-                rex(e, w, RAX, 0, RAX); e8(e, 0x8D);         /* lea rax,[rax+1] */
-                e8(e, 0x80 | ((RAX & 7) << 3) | (RAX & 7));
-                e32(e, 1);
+                lea_rbd(e, w, RAX, RAX, 1);
             } else if (o->op == IRO_CSINV) {
                 rex(e, w, 0, 0, RAX); e8(e, 0xF7); e8(e, 0xD0);   /* not */
             } else if (o->op == IRO_CSNEG) {
                 rex(e, w, 0, 0, RAX); e8(e, 0xF7); e8(e, 0xD0);
-                rex(e, w, RAX, 0, RAX); e8(e, 0x8D);
-                e8(e, 0x80 | ((RAX & 7) << 3) | (RAX & 7));
-                e32(e, 1);
+                lea_rbd(e, w, RAX, RAX, 1);
             }
             if (cc == CC_ALWAYS) {
                 if (ha < 0) mov_ri(e, 0, RAX, 0);
@@ -4099,7 +4118,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             }
             int hd = ra_def(be, o->dst);
             mov_rr(e, w, hd, RAX);
-            if (!w) mov_rr(e, 0, hd, hd);
             /* CSEL preserved EFLAGS (mov/lea/not/cmov only), but the next
              * op may clobber them: keep host flags only for a following
              * consumer, else store NZCV now. */
@@ -4151,18 +4169,18 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
 
         /* ---- terminals ---- */
         case IRO_JMP: {
-            sync_all(be);
+            sync_exit(be);
             int kind = be->fl;
-            if (kind != FL_MEM) { e8(e, 0x9C); e8(e, 0x58); }   /* pushfq;pop rax */
+            if (kind != FL_MEM) flags_snapshot(e);
             be->fl = FL_MEM;
             exit_stub(be, 0, o->imm, kind, o->icnt);
             break;
         }
         case IRO_BCOND: {
-            sync_all(be);
+            sync_exit(be);
             int cc = cond_setup(be, o->cc);       /* may switch fl to MEM */
             int kind = be->fl;                    /* stub recompose kind */
-            if (kind != FL_MEM) { e8(e, 0x9C); e8(e, 0x58); }   /* snapshot */
+            if (kind != FL_MEM) flags_snapshot(e);
             be->fl = FL_MEM;
             const IROp *nxt = &ir->ops[i + 1];    /* the fallthrough IRO_JMP */
             if (cc == CC_ALWAYS) {
@@ -4180,9 +4198,9 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             return 2;
         }
         case IRO_CBZ: case IRO_CBNZ: {
-            sync_all(be);
+            sync_exit(be);
             int kind = be->fl;
-            if (kind != FL_MEM) { e8(e, 0x9C); e8(e, 0x58); }
+            if (kind != FL_MEM) flags_snapshot(e);
             be->fl = FL_MEM;
             int ha = ra_use(be, o->a);
             op_rr(e, w, 0x85, ha, ha);            /* test (after snapshot) */
@@ -4194,9 +4212,9 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             return 2;
         }
         case IRO_TBZ: case IRO_TBNZ: {
-            sync_all(be);
+            sync_exit(be);
             int kind = be->fl;
-            if (kind != FL_MEM) { e8(e, 0x9C); e8(e, 0x58); }
+            if (kind != FL_MEM) flags_snapshot(e);
             be->fl = FL_MEM;
             int ha = ra_use(be, o->a);
             /* bt ha, bit */
@@ -4212,28 +4230,21 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             return 2;
         }
         case IRO_JMPIND: {
-            sync_all(be);
+            sync_exit(be);
             materialize_flags(be);
             int ha = ra_use(be, o->a);
             mov_rr(e, 1, RAX, ha);
             st64(e, RAX, R14, OFF_PC);
-            /* plain add is fine: guest flags are in memory now */
-            if (o->icnt) {
-                rex(e, 1, 0, 0, R14); e8(e, 0x81);
-                e8(e, (u8)(0x80 | (0 << 3) | (R14 & 7)));
-                e32(e, (u32)OFF_ICOUNT);
-                e32(e, o->icnt);
-            }
-            /* rcx = &env->jcache[(pc >> 2) & mask] */
-            mov_rr(e, 1, RCX, RAX);
-            shift_ri(e, 1, 5, RCX, 2);
-            alu_ri32(e, 0, 4, RCX, JIT_JC_SIZE - 1);
-            shift_ri(e, 1, 4, RCX, 4);
-            /* lea rcx, [r15 + rcx + off] (SIB) */
-            rex(e, 1, RCX, RCX, R15);
+            icount_add(be, o->icnt);
+            /* rcx = &env->jcache[(pc >> 2) & mask], the scaling by the entry's
+             * 16 bytes and the pc's >> 2 in one shift */
+            mov_rr(e, 0, RCX, RAX);
+            shift_ri(e, 0, 4, RCX, 4 - 2);
+            alu_ri32(e, 0, 4, RCX, (JIT_JC_SIZE - 1) << 4);
+            rex(e, 1, RCX, RCX, R15);             /* lea rcx, [r15+rcx+off] */
             e8(e, 0x8D);
-            e8(e, 0x84 | ((RCX & 7) << 3));       /* mod10 rm=100 (SIB) */
-            e8(e, (u8)((0 << 6) | ((RCX & 7) << 3) | (R15 & 7)));
+            e8(e, (u8)(0x84 | ((RCX & 7) << 3)));
+            e8(e, (u8)(((RCX & 7) << 3) | (R15 & 7)));
             e32(e, (u32)offsetof(JitEnv, jcache));
             if (be->sys) {
                 /* rax = key = (pc << 3) | env->ctx (pc is already stored to
@@ -4242,18 +4253,10 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                 shift_ri(e, 1, 4, RAX, 3);
                 op_rm(e, 1, 0x0B, RAX, R15, (s32)offsetof(JitEnv, ctx));
             }
-            op_rm(e, 1, 0x3B, RAX, RCX, 0);       /* cmp rax, [rcx] — needs
-                                                     base rcx: rm=1 ok */
-            u8 *miss = jcc_fwd(e, CC_NE);
-            /* jmp [rcx+8] loaded */
-            rex(e, 1, RCX, 0, RCX);
-            e8(e, 0x8B);
-            e8(e, 0x49); /* mod01 rm=rcx: mov rcx,[rcx+disp8] */
-            e8(e, 0x08);
+            op_rm(e, 1, 0x3B, RAX, RCX, 0);       /* cmp rax, [rcx] */
+            jcc_to(e, CC_NE, be->env->jc_miss_rx);
+            ld64(e, RCX, RCX, 8);
             e8(e, 0xFF); e8(e, 0xE1);             /* jmp rcx */
-            fwd_here(e, miss);
-            mov_ri(e, 0, RAX, JIT_EXIT_NONE);
-            jmp_to(e, be->env->epilogue_rx);
             break;
         }
         case IRO_LD: case IRO_ST: {

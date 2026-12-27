@@ -455,7 +455,8 @@ test-arm64emu-embed:
 
 # Cross-engine differential fuzzing: random blocks over the JIT's inlined
 # surface, interpreter vs the predecoded tier vs --jit (+ SLOWMEM/NOFUSE/NOVRA
-# variants), byte-identical HLT line and full register dump required per seed.
+# variants, and SSE=2 on x86-64), byte-identical HLT line and full register dump
+# required per seed.
 # ARM64EMU_SEEDS overrides the seed count (default 200); see docs/arm64emu/parity.md.
 fuzz-arm64emu:
 	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)

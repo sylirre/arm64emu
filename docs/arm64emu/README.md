@@ -262,7 +262,7 @@ an exception-return bug (instruction-abort ELR pointing at the wrong PC).
 - **Linux**: the EFI-stub kernel boots to **userspace** — kernel init completes,
   `/init` runs, and a **BusyBox shell** is reached over the serial console.
 - **Performance**: ~220 MIPS by default (the predecoded tier), ~40 with
-  `--no-predecode` (the plain interpreter), and ~370 with `--jit`, so a full
+  `--no-predecode` (the plain interpreter), and ~500 with `--jit`, so a full
   distro boot is slow (see [Performance notes](#performance-notes) below).
 
 The hard parts — a correct CPU/MMU/exception core, the device model, the CFI
@@ -862,7 +862,7 @@ mode's Linux-boot workload. See [pd.md](pd.md).
 ### JIT (`--jit`, off by default)
 
 An opt-in basic-block JIT translates guest code to host x86-64, AArch64, i686
-or ARM32 code: **~370 MIPS (≈10×)** on boot mode's Linux-boot workload, >99.9%
+or ARM32 code: **~500 MIPS (≈13×)** on boot mode's Linux-boot workload, >99.9%
 of instructions native in steady state. The interpreter stays the reference —
 `make test-arm64emu-boot-jit` requires byte-identical CPU state between the
 engines on a deterministic-clock boot (`ARM64EMU_RTCLOCK=0`, which the gate

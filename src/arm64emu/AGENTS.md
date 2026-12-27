@@ -525,7 +525,7 @@ Extras:
 
 * `make test-arm64emu-boot-pd-full`: the above plus run_bootlog_gate.sh (full 1.6B-insn boot log diff)
 * `make test-arm64emu-boot-jit-full`: same as previous but under JIT
-* `make fuzz-arm64emu`: 200 random-block seeds across interpreter/pd/jit/jit-slowmem/nofuse/novra
+* `make fuzz-arm64emu`: 200 random-block seeds across interpreter/pd/jit/jit-slowmem/nofuse/novra, on an x86-64 host also `ARM64EMU_JIT_SSE=2`
 * `make test-arm64emu-boot-jit-a64`: cross-builds a static-PIE aarch64 binary (clang+lld) and runs the JIT suite under qemu-aarch64
 * `make test-arm64emu-embed`: builds the `-DANDROID_JNI` embedded configuration (`arm64emu_main`, `_exit` on fatal paths) behind a stub main and runs the asm suite against it
 

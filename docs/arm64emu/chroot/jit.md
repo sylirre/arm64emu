@@ -23,20 +23,22 @@ mm invalidation hooks, the signal catcher, thread/fork lifecycle).
 ## What you get
 
 Measured on an x86-64 host with small static AArch64 kernels
-(`tests/arm64emu/chroot/bench/`), wall-clock vs. the interpreter:
+(`tests/arm64emu/chroot/bench/`), wall-clock vs. the default engine, the
+predecoded tier ([../pd.md](../pd.md)), which itself runs integer code several
+times as fast as the plain interpreter:
 
 | kernel   | speedup | notes                                       |
 |----------|---------|---------------------------------------------|
-| int_alu  | ~16×    | register-bound ALU + data-dependent branches (lazy-flag windows keep NZCV in host flags across the loop body) |
-| strops   | ~14×    | glibc strlen/memchr/strcmp/memset/memcpy (string-idiom vectors, DC ZVA; ~2× faster than qemu) |
-| fpvec    | ~11×    | scalar FP recurrence + vectorized byte loop (inline FP/SIMD incl. FMA and conversions, V-register cache; ~2.5× faster than qemu) |
-| calls    | ~8×     | recursion + indirect calls (block chaining, jump cache) |
-| lockping | ~7×     | pthread mutex ping-pong + LSE fetch-add (inline atomics; faster than qemu) |
-| memops   | ~3×     | pure load/store/pointer-chase (softmmu-bound: a table walk per access is the price of decoupled guest VAs; qemu-user pays none) |
+| strops   | ~13×    | glibc strlen/memchr/strcmp/memset/memcpy (string-idiom vectors, DC ZVA; ~2.6× faster than qemu) |
+| int_alu  | ~8×     | register-bound ALU + data-dependent branches (lazy-flag windows keep NZCV in host flags across the loop body) |
+| fpvec    | ~4×     | scalar FP recurrence + vectorized byte loop (inline FP/SIMD incl. FMA and conversions, V-register cache) |
+| calls    | ~3.5×   | recursion + indirect calls (block chaining, jump cache; ~3× faster than qemu) |
+| memops   | ~3.4×   | pure load/store/pointer-chase (softmmu-bound: a D-TLB probe per access is the price of decoupled guest VAs; qemu-user pays none) |
+| lockping | ~2×     | pthread mutex ping-pong + LSE fetch-add (inline atomics; faster than qemu) |
 
-Real workloads land near the top of that range once translation warms up:
-`gzip` and `find` over a Debian rootfs retire **99.9%+ of their instructions
-natively** (`ARM64EMU_JIT_STATS`, below).
+Once translation has warmed up, real workloads retire **99.9%+ of their
+instructions natively**: `gzip` and `find` over a Debian rootfs do
+(`ARM64EMU_JIT_STATS`, below).
 
 Run `tests/arm64emu/chroot/bench/run_bench.sh build/arm64emu` to reproduce (also times
 `qemu-aarch64` for scale). `ARM64EMU_JIT_MB=N` sets the per-thread code-cache
@@ -90,7 +92,17 @@ the non-flag ALU forms) to decide a producer's fate: if a `cc`-consumer or an
 exit will read the flags first they stay live in host flags (the x86 backend
 even emits `lea`-based `ADD/SUB` so a `SUBS; …; B.cond` window never leaves
 `EFLAGS`); if an `S`-op will redefine them unread first, the recompose is
-skipped entirely.
+skipped entirely. Where the word is needed after all, the x86-64 backend reads
+the flags with `lahf` and `seto` -- a block's terminal once, for all its exits --
+and one multiplication moves the four bits to their places; the earliest x86-64
+CPUs have no `lahf` in 64-bit mode, and get `pushfq` (`cpu_has_lahf`).
+
+**Size of the code.** A guest instruction becomes some 95 bytes of x86-64 code on
+average, and a program's hot code has to fit the host's instruction cache and
+decoders, so the size costs time of its own. Displacements and immediates are
+encoded in a byte where they fit, a table index is computed in one shift, a
+32-bit operation's result is not extended a second time, and what only the block
+itself knows (the IR's temporaries) is not stored as it ends (`sync_exit`).
 
 `ADC/ADCS/SBC/SBCS` (and the `NGC` aliases) consume the guest carry inline:
 the AArch64 backend emits native `adc`/`sbc` (guest `NZCV` is already in host
@@ -423,8 +435,8 @@ Debug/bisection knobs (all off by default):
   per op); `ARM64EMU_JIT_NOFUSE=1` disables D-TLB probe sharing; `ARM64EMU_JIT_NOFP16=1`
   (AArch64) forces the half-precision surface through the interpreter helper;
   `ARM64EMU_JIT_SSE=2` (x86-64) forces the SSE2-baseline capability answers (which
-  also disables the F16C half-precision path). Each isolates its feature's
-  codegen from the rest, and the full suite must pass under every one.
+  also disables the F16C half-precision path and `lahf`). Each isolates its
+  feature's codegen from the rest, and the full suite must pass under every one.
 
 ## 32-bit hosts (i686 / ARM32)
 
@@ -575,16 +587,16 @@ condition reads Z, since the host's ZF describes the high word alone — which i
 most compares. The eager recipe stands.
 
 **Measured payoff** (`tests/arm64emu/chroot/bench/run_bench.sh build/arm64emu32`), i686 JIT vs
-the i686 interpreter:
+the default engine of the same build, the predecoded tier:
 
 | kernel   | speedup | |
 |----------|---------|--|
-| lockping | ~7.6×   | pthread mutex ping-pong; the frame traffic went inline |
-| calls    | ~7.3×   | recursion: block chaining, the jump cache, fused `stp`/`ldp` |
-| int_alu  | ~5.9×   | register-bound ALU: the pair model at its best |
-| fpvec    | ~1.7×   | FP is entirely helper calls |
-| memops   | ~1.5×   | pointer chase: one 20-instruction probe per access, nothing to fuse |
-| strops   | ~1.2×   | glibc's string routines are SIMD, i.e. helper calls |
+| calls    | ~3×     | recursion: block chaining, the jump cache, fused `stp`/`ldp` |
+| int_alu  | ~2.5×   | register-bound ALU: the pair model at its best |
+| lockping | ~1.5×   | pthread mutex ping-pong; the frame traffic went inline |
+| memops   | ~1.2×   | pointer chase: one 20-instruction probe per access, nothing to fuse |
+| fpvec    | ~1.1×   | FP is entirely helper calls |
+| strops   | ~1.1×   | glibc's string routines are SIMD, i.e. helper calls |
 
 What the two ends of that table say is that the remaining win here is the
 FP/SIMD tier: `strops` is glibc's SIMD string routines and `fpvec` is FP, so both

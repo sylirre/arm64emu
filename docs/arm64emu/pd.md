@@ -96,7 +96,7 @@ code gained most (a loop of calls ran at 145 to 156 MIPS and runs at 290 to 340)
 code bound by D-TLB misses or by FP/SIMD data processing, which is `exec_a64`'s,
 least.
 
-`--jit` remains faster (~370 MIPS) where a native backend is available; the
+`--jit` remains faster (~500 MIPS) where a native backend is available; the
 predecoded tier is the win for the portable path (and hosts without a JIT
 backend). `--jit` supersedes it when given.
 
