@@ -5035,6 +5035,12 @@ check_fixture vforkthr $'one mapping, exit: rc=0 stores undone: 0, child\'s writ
 # execve took back a file of the system's properties which that libc had mapped
 # and went on reading (Android 8). Self-checking.
 check_fixture forkchurn $'fork: 0 not made, 0 hung, 0 died, threads made meanwhile: yes\nvfork: 0 not made, 0 hung, 0 died, threads made meanwhile: yes\nfork, two threads at once: 0 not made, 0 hung, 0 died, threads made meanwhile: yes\nexecve, forks and threads beside it: every program came to its end'
+# Threads that call execve at the same time: one whose call comes while another's
+# is being refused is not ended by it, its program is run, and an execve that a
+# second thread asks for leaves nothing of that thread behind. Under --native the
+# second to come was gone at once, and each such execve left the thread's stack
+# and record in the next program. Self-checking.
+check_fixture execthr $'refused, 4 threads at once: 4 of them came to their end, 0 wrong answers\nprograms executed beside refused calls: each ran, and left nothing behind'
 # sigaltstack: the flags word kept as given and written raw into the frame's
 # uc_stack, the modes judged, SS_AUTODISARM disarming the stack for the
 # handler's run and rt_sigreturn restoring it. Self-checking: qemu-user knows

@@ -939,12 +939,14 @@ handler asks the kernel with a call only the filter in question traps.
   `SIGSYS` carrying a die request (the one signal the guest can never block),
   and a non-leader caller hands its planned exec to the group leader over the
   same signal and exits, so the leader carries it and the new program is one
-  thread whose tid is its pid. For that to reach every thread, the waits that
-  install a mask of their own (`rt_sigsuspend`, `rt_sigtimedwait`, `ppoll`,
-  `pselect6`, `epoll_pwait[2]`) and `signalfd4` are trapped when they carry a
-  mask and `SIGSYS` is taken out of it; on the `SIGSYS` tier such a wait is run
-  from the guest's own context through a stub in the gate, since the handler,
-  which runs with every other signal blocked, cannot run it itself.
+  thread whose tid is its pid. A thread whose `execve` comes while another's is
+  under way waits for its turn, as at the kernel's `cred_guard_mutex`: the one
+  before it may yet be refused. For the request to reach every thread, the
+  waits that install a mask of their own (`rt_sigsuspend`, `rt_sigtimedwait`,
+  `ppoll`, `pselect6`, `epoll_pwait[2]`) and `signalfd4` are trapped when they
+  carry a mask and `SIGSYS` is taken out of it; on the `SIGSYS` tier such a wait
+  is run from the guest's own context through a stub in the gate, since the
+  handler, which runs with every other signal blocked, cannot run it itself.
 - A call that blocks inside that handler cannot be interrupted at all: a
   server in `accept` outlived `SIGTERM`, `^C` did not reach a FIFO's `open`, a
   guest handler ran only after the call returned, and a ptrace attach, whose

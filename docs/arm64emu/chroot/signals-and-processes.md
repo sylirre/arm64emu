@@ -1518,7 +1518,8 @@ looks at the children themselves: made while threads begin and end, by `fork`
 and by `vfork`, each has to make a thread of its own, and so has each of thirty
 programs executed one by the other while threads fork. The native tier
 holds its threads off the libc in a way of its own (native.md, "Guest threads
-are the host's").
+are the host's"). `execthr.c` has threads call `execve` at the same time: a call
+that is refused harms no other, and the program of one that is not is run.
 
 #### A child inherits no descriptor of the emulator's own
 

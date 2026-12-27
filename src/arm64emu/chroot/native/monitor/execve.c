@@ -467,18 +467,20 @@ static long exec_args_take(struct exec_args *a, const char *path, char **argv,
  *    out of the exec runs on the leader, tid == pid, with the requester's
  *    signal mask, exactly as the kernel arranges it. One that has SIGSYS
  *    held off for the moment, in the middle of a clone, takes it when that is
- *    over. A leader that cannot be reached (a zombie: it called pthread_exit)
- *    or that keeps SIGSYS blocked is not handed anything, or not for longer
- *    than a couple of seconds, and the requester carries the exec itself: the
- *    old shape, one divergence (its tid, and with it a /proc/self that is the
- *    zombie's), no hang.
+ *    over. The requester leaves the way every thread of ours does, through
+ *    its libc (exec_leave). A leader that cannot be reached (a zombie: it
+ *    called pthread_exit) or that keeps SIGSYS blocked is not handed anything,
+ *    or not for longer than a couple of seconds, and the requester carries the
+ *    exec itself: the old shape, one divergence (its tid, and with it a
+ *    /proc/self that is the zombie's), no hang.
  *
  * One exec at a time per process (g_exec_claim, the exec'ing thread's tid): a
- * second thread reaching execve while one is in flight is one the first will
- * kill, so it simply exits — unless it is the leader with a handoff pending,
- * in which case it carries that exec instead of its own, which is what the
- * kernel does with the loser's thread too (kills it; the winner's exec is the
- * one that happens). */
+ * second thread reaching execve while one is in flight waits for its turn, as
+ * at the kernel's cred_guard_mutex (exec_claim). It is killed there by the first
+ * one's de_thread, or handed that exec to carry, being the leader; or the first
+ * was refused, and the turn is its own. It used to exit instead of waiting, as
+ * one that is to be killed anyway: a thread whose execve came while another's
+ * failed was gone without a word, and the program it was to run never ran. */
 #define CNG_SI_DETHREAD (-7) /* SI_DETHREAD: the kernel's own code for this */
 #define CNG_DT_MAGIC    0x636e6744 /* "cngD" */
 #define CNG_DT_DIE      1
@@ -563,18 +565,27 @@ int cng_dethread_doomed(void) {
            __atomic_load_n(&g_dt_pid, __ATOMIC_RELAXED) == sys_getpid();
 }
 
+/* The calling thread goes, an exec having no more use for it. A guest thread of
+ * ours leaves through its start routine, as from an exit of its own (thread.c),
+ * for its libc to end it. One that had handed its exec to the leader used to
+ * leave by the bare call, and its stack, its record and whatever its libc had
+ * mapped for it stayed behind in the next program, half a megabyte for each
+ * such exec: more than a thousand of them, and there was no room left for the
+ * record of another thread. */
+static __attribute__((noreturn)) void exec_leave(void) {
+    if (cng_thread_unwinds())
+        cng_thread_exit();
+    for (;;)
+        sys_exit(0);
+}
+
 /* Exit as the kernel's de_thread kills: a SIGKILL, which ends the thread
  * with its group's exit code (do_group_exit) -- none, for an exec: a tracer
  * of this thread is shown an exit of 0 (measured), not the SIGKILL it used to
  * be. The per-task ptrace state goes back with the task. */
 void cng_dethread_die(void) {
     cng_pt_exit_report(0);
-    /* A guest thread of ours leaves through its start routine, as from an
-     * exit of its own (thread.c), for its libc to end it. */
-    if (cng_thread_unwinds())
-        cng_thread_exit();
-    for (;;)
-        sys_exit(0);
+    exec_leave();
 }
 
 int cng_dethread_request(const cng_siginfo_t *si) {
@@ -2452,6 +2463,41 @@ static void exec_claim_release(void) {
     __atomic_store_n(&g_exec_claim, 0, __ATOMIC_RELEASE);
 }
 
+/* The calling thread's turn to exec, waited for where another has it (see the
+ * exec-in-flight note above): 0 with the claim held, or CNG_EXEC_TAKEOVER. Asked
+ * for before the exec has anything to its name, as a thread killed while it
+ * waits gives nothing back. */
+static long exec_claim(void) {
+    long me = sys_gettid(), pid = sys_getpid();
+    for (int i = 0;; i++) {
+        long holder = 0;
+        if (__atomic_compare_exchange_n(&g_exec_claim, &holder, me, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 0;
+        if (cng_exec_pending()) {
+            /* A sibling planned an exec and handed it to the leader. The
+             * leader carries it; so does anyone, if the leader is gone. For
+             * the rest that exec is the end. */
+            if (me == pid || !leader_reachable())
+                return CNG_EXEC_TAKEOVER;
+            cng_dethread_die();
+        }
+        if (CNG_SYS(__NR_tgkill, pid, holder, 0, 0, 0, 0) == -ESRCH) {
+            /* Held by a thread that is gone: a fork child inherited it, or a
+             * requester died before it could hand off. Ours to take. */
+            __atomic_compare_exchange_n(&g_exec_claim, &holder, 0, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (i < 10) {
+            CNG_SYS(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+        } else {
+            struct cng_timespec nap = {0, 50 * 1000};
+            CNG_SYS(__NR_nanosleep, &nap, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
 /* What is wrong with the file an execve names, for one whose arguments were
  * refused: the kernel opens the image before it reads them, so a name that leads
  * nowhere, or to nothing that can be run, is the answer whatever they are. 0
@@ -2554,10 +2600,14 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
         flags &= ~CNG_AT_SYMLINK_NOFOLLOW; /* nothing left to follow */
     }
 
+    long rc = exec_claim();
+    if (rc)
+        return rc;
     struct exec_args a;
-    long rc = exec_args_take(&a, path, argv, envp);
+    rc = exec_args_take(&a, path, argv, envp);
     if (rc < 0) {
         long ir = exec_image_refused(dirfd, path, flags);
+        exec_claim_release();
         if (ir < 0)
             rc = ir;
         if (cng_g_debug) {
@@ -2588,41 +2638,12 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
     if (cng_g_l2s && cng_l2s_deny(dirfd, a.path)) {
         if (cng_g_debug)
             cng_dprintf(2, "[cng] execve %s -> l2s-hidden\n", a.path);
+        exec_claim_release();
         exec_args_free(&a);
         return -ENOENT;
     }
 
-    /* One exec at a time (see the exec-in-flight note above). */
     long me = sys_gettid(), pid = sys_getpid();
-    for (;;) {
-        long none = 0;
-        if (__atomic_compare_exchange_n(&g_exec_claim, &none, me, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            break;
-        if (cng_exec_pending()) {
-            /* A sibling planned an exec and handed it to the leader. The
-             * leader carries it; so does anyone, if the leader is gone. */
-            exec_args_free(&a);
-            if (me == pid || !leader_reachable())
-                return CNG_EXEC_TAKEOVER;
-            sys_exit(0); /* the exec in flight is about to kill this thread */
-        }
-        if (CNG_SYS(__NR_tgkill, pid, none, 0, 0, 0, 0) == -ESRCH) {
-            /* Held by a thread that is gone: a fork child inherited it, or a
-             * requester died before it could hand off. Ours to take. */
-            __atomic_compare_exchange_n(&g_exec_claim, &none, 0, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-            continue;
-        }
-        if (me != pid) {
-            exec_args_free(&a);
-            sys_exit(0); /* the holder's de_thread would kill us; go now */
-        }
-        /* The leader, with a sibling mid-plan: it will hand off to us or
-         * give the claim back. Either way, ask again. */
-        CNG_SYS(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
-    }
-
     rc = execve_plan(&g_job, dirfd, a.path, a.argv, a.envp, flags);
     if (rc < 0) {
         exec_claim_release();
@@ -2659,8 +2680,7 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
         unsigned long blocked_ns = 0;
         for (unsigned long nap = 100 * 1000;; nap = nap < 10000000 ? nap * 2 : nap) {
             if (!cng_exec_pending())
-                for (;;)
-                    sys_exit(0);
+                exec_leave();
             int st = task_state(pid);
             if (st == TASK_NONE || st == TASK_ZOMBIE ||
                 (st == TASK_BLOCKED && blocked_ns > 2000000000UL))
@@ -2826,8 +2846,7 @@ void cng_emulate_execve(struct cng_ucontext *uc, int dirfd, const char *path,
         /* Ours to carry — or another thread's already, whose de_thread is
          * about to reach this one: then there is nothing to resume here. */
         if (!cng_exec_takeover_frame(uc))
-            for (;;)
-                sys_exit(0);
+            exec_leave();
         return;
     }
 

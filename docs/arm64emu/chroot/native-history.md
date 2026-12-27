@@ -5844,6 +5844,23 @@ kernel 3.18 (Galaxy S7).
   - Fixture `forkchurn`, which M30 runs under both tiers; its last part is the
     program that executes itself, M130's too.
 
+- [x] **M132 — threads that call execve at the same time**
+  - Of two threads, the one that found the other's call under way ended there
+    and then, as the other's de_thread would have ended it; but when the other's
+    was refused, it was gone for nothing, and the program it was to run never
+    ran. It waits for its turn now (`exec_claim`), before it has anything to its
+    name.
+  - A thread other than the main one hands its execve to that one and goes, and
+    it went by the bare `exit`: its stack, its record and what the libc had
+    mapped for it stayed in the next program, half a megabyte or more and some
+    six mappings for each such execve. It leaves through its libc now, as every
+    thread does (`exec_leave`).
+  - Fixture `execthr`, under both tiers as well.
+  - Still so: a mapping of the program's that the kernel has merged with one of
+    the monitor's is kept whole, into the next program or for longer.
+  - The suite with M130 to M132: no failure on the Zenfone 10, the Pixel 5 and
+    the Galaxy S7.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes
