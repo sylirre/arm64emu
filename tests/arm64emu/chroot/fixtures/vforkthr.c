@@ -133,10 +133,37 @@ static void *numbers(void *a) {
     return NULL;
 }
 
+/* Android's posix_spawn, which came with version 9, does not say that there is no
+ * such program. So the child is made here as the other libcs make it: on a stack
+ * of its own in its caller's memory, where it leaves the error. */
+#ifdef __BIONIC__
+struct spawn { const char *path; char **av; int err; };
+static int spawned(void *a) {
+    struct spawn *s = a;
+    execve(s->path, s->av, environ);
+    s->err = errno;
+    _exit(127);
+}
+static int spawn(pid_t *p, const char *path, char **av) {
+    char stack[16384] __attribute__((aligned(16)));
+    struct spawn s = {path, av, 0};
+    *p = clone(spawned, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, &s);
+    if (*p < 0)
+        return errno;
+    if (s.err)
+        waitpid(*p, NULL, 0);
+    return s.err;
+}
+#else
+static int spawn(pid_t *p, const char *path, char **av) {
+    return posix_spawn(p, path, NULL, NULL, av, environ);
+}
+#endif
+
 static void *missing(void *a) {
     char *av[] = {"nonexistent", NULL};
     pid_t p;
-    int e = posix_spawn(&p, "/nonexistent/program", NULL, NULL, av, environ);
+    int e = spawn(&p, "/nonexistent/program", av);
     if (e == 0)
         waitpid(p, NULL, 0);
     *(int *)a = e;
