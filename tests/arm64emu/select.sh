@@ -43,7 +43,7 @@ if [ -z "$want_only$want_list$want_claims" ]; then
     want_done() { exit "$1"; }
 else
     want_all=
-    want_item= want_mine= want_met=
+    want_item= want_mine= want_met= want_rest=
     [ -z "$want_claims" ] || echo "@begin"
 
     want() {   # want ITEM: is it this run's to make?
@@ -81,8 +81,11 @@ else
     }
 
     # Items another script of the same suite makes: named here only so that
-    # want_done does not take them for a mistake.
-    want_elsewhere() {   # want_elsewhere ITEM...
+    # want_done does not take them for a mistake. A script beside the suite's
+    # main one says '*', whatever is not its own, and leaves it to that one to
+    # tell of a name that is no test's.
+    want_elsewhere() {   # want_elsewhere ITEM..., or '*'
+        [ "$*" != "*" ] || { want_rest=1; return; }
         for _want_i in "$@"; do want_named "$_want_i" || :; done
     }
 
@@ -104,6 +107,7 @@ else
     want_done() {   # want_done STATUS: the script's last line
         want_end
         if [ -n "$want_claims" ]; then echo "@done"; exit 0; fi
+        [ -z "$want_rest" ] || exit "$1"
         _want_rc=$1
         set -f
         for _want_p in $want_only; do

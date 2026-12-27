@@ -9,6 +9,7 @@ EMU=${1:-build/arm64emu}
 cd "$(dirname "$0")/../../.."
 mkdir -p build/tests/arm64emu/chroot
 . tests/arm64emu/select.sh
+want_elsewhere '*'                    # run_tests.sh's
 want fpconsist || want_done 0
 . tests/arm64emu/chroot/hostenv.sh
 [ -n "$AGCC" ] || { echo "SKIP fpconsist: no aarch64 C compiler"; want_done 0; }

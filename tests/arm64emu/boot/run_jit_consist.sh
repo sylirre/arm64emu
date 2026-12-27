@@ -25,6 +25,7 @@ export ARM64EMU_RTCLOCK="${ARM64EMU_RTCLOCK:-0}"
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 WANT_HOST=" boot/jit-consist "    # its kernel and initrd may be in $HOME
 . "$ROOT/tests/arm64emu/select.sh"
+want_elsewhere '*'                # run_tests.sh's
 want boot/jit-consist || want_done 0
 # ARM64EMU_EMU / ARM64EMU_RUNNER: alternate binary and launcher prefix (qemu-aarch64).
 EMU="${ARM64EMU_EMU:-$ROOT/build/arm64emu}"
