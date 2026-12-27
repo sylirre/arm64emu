@@ -46,10 +46,15 @@ PT_TIER_NAME=
 # when this host's kernel predates what the scenario asks for. There is no
 # reference to compare with then: the emulation answers as the kernel uname
 # advertises, not as the one underneath, so the leg is skipped, saying WHY.
+#
+# A line of the kernel's is left out: a stop that a killed tracee is found in
+# now and then on its way to its end (sc_stopdeath). One of the tier's counts.
 pt_case() {
     _sc=$1
     _oracle_out=$(cd "$PT_DIR" && timeout -s KILL 60 "./$(basename "$PT_ORACLE")" \
-        "$_sc" "./$(basename "$PT_ORACLE")" 2>/dev/null)
+        "$_sc" "./$(basename "$PT_ORACLE")" 2>/dev/null |
+        sed -e '/^stopped by 31 on its way to its end$/d' \
+            -e '/^stopped by 133 on its way to its end$/d')
     if [ -n "${2:-}" ]; then
         case "$_oracle_out" in
         *"$2"*)

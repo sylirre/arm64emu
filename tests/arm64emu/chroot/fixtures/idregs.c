@@ -8,12 +8,30 @@
  * having no AArch32 at EL0.
  *
  * Self-checking: the values are this emulator's CPU and nobody else's. When a
- * feature is added, its field changes here with it. */
+ * feature is added, its field changes here with it.
+ *
+ * The native tier's suite compares two runs of it on the host's own CPU
+ * (m30_parity.sh), and MIDR_EL1 is that of the core the program is on, of
+ * which a phone has several kinds. So each run is on the first it may use. */
+#define _GNU_SOURCE
+#include <sched.h>
 #include <stdio.h>
 
 #define RD(enc) ({ unsigned long v_; __asm__ volatile("mrs %0, " enc : "=r"(v_)); v_; })
 
+static void first_core(void) {
+    cpu_set_t may, one;
+    if (sched_getaffinity(0, sizeof may, &may) != 0) return;
+    int i = 0;
+    while (i < CPU_SETSIZE && !CPU_ISSET(i, &may)) i++;
+    if (i == CPU_SETSIZE) return;
+    CPU_ZERO(&one);
+    CPU_SET(i, &one);
+    sched_setaffinity(0, sizeof one, &one);
+}
+
 int main(void) {
+    first_core();
     printf("midr %#lx\n", RD("midr_el1"));
     printf("pfr0 %#lx pfr1 %#lx pfr2 %#lx\n", RD("S3_0_C0_C4_0"), RD("S3_0_C0_C4_1"),
            RD("S3_0_C0_C4_2"));

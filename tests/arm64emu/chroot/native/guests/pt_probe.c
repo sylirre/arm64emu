@@ -2777,7 +2777,17 @@ static int sc_stopdeath(void) {
     show(st);
     if (write(g_sd_go[1], "g", 1) != 1)
         return 1;
-    waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT);
+    /* Its death. But any wait of a tracer's is answered by a stop as well, and
+     * an older kernel has one here now and then (seen on 3.18 to 5.15, not on
+     * 7.0): a killed tracee goes through the stops on its way without sleeping
+     * in them, and for that moment it is found in the exit stop of the call it
+     * gives up (133), or, where an Android app's filter was asked about that
+     * call, number -1 by then, in the one of a SIGSYS (31). pt_case takes those
+     * out of the kernel's answer; the tier has none to show. */
+    for (int told = 0; waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) == 0 &&
+                       si.si_code == CLD_TRAPPED; usleep(1000))
+        if (!told++)
+            printf("stopped by %d on its way to its end\n", si.si_status);
     sd_asks(pid);
     wait_for(pid, &st);
     show(st);

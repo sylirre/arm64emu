@@ -200,6 +200,9 @@ the -1 that a refused `clone` returned would be one of everything the user runs.
 On a host without a `/tmp` (Android) it gets the scratch directory for the
 `/tmp` it names, and where the app filter would end it at a call, the `ENOSYS` a
 guest gets.
+What the core itself answers differs between the cores of a phone, which are of
+several kinds (MIDR_EL1): a test that prints it keeps to the first core it may
+use, in every run (`fixtures/idregs.c`).
 A kernel of before 4.19 leaves `si_status` unwritten in a siginfo whose
 `si_code` is 0, and what a test prints for it there is not compared.
 A test that differs all the same and says that it needs something of its host

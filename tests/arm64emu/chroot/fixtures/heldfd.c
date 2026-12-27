@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +48,8 @@
 #define ROOM  16     /* kept below the hard limit: the emulator's headroom */
 
 static volatile int stop;
-static long bad_reads, reads;
+static long bad_reads;
+static volatile long reads;
 static char want[64];
 
 static void *resolver(void *arg) {
@@ -108,6 +110,10 @@ int main(void) {
     if (pipe(p) != 0) return 1;
     pthread_t th;
     pthread_create(&th, NULL, resolver, NULL);
+    /* The dup3s are for a thread that is at it: they take some 30 ms on a slow
+     * phone, and one that had to wait for a CPU came to its first path when
+     * they were over. */
+    while (!reads) sched_yield();
 
     int dup_bad = 0;
     for (int n = FIRST; n <= top; n++)

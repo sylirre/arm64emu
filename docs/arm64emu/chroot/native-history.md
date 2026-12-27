@@ -5799,6 +5799,14 @@ kernel 3.18 (Galaxy S7).
     test took that stop for the end. 65 of 800 such tracees were, with no
     arm64emu at work, and none of 1600 killed in a stop of another kind. The
     row passed when M18 was run again.
+  - The test waits on for the end since then. The other two phones' kernels
+    show such a stop as well, though less often: a killed tracee goes through
+    the stops on its way without sleeping in them -- the SIGSYS's on the S7,
+    the exit stop of the call it gives up on all three -- and a wait may find
+    it there. Of tracees ended by a SIGKILL it found 376 of 1488 so on the S7,
+    15 of 9247 on the Zenfone and 5 of 14890 on the Pixel, and none of 58339
+    on a kernel 7.0. The kernel's answer is compared without the line that
+    tells of it (`pt_case`, m18); one of the tier's would fail the row.
 
 - [x] **M130 — a file of the libc's that an execve took**
   - bionic maps a file of the system's properties when it first looks up one
