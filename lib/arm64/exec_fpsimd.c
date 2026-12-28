@@ -71,8 +71,11 @@ static u64 expand_imm(unsigned op, unsigned cmode, unsigned imm8) {
 static void simd_modified_imm(CPU *c, u32 insn) {
     unsigned Q = BIT(30), op = BIT(29), cmode = BITS(15, 12), Rd = BITS(4, 0);
     unsigned imm8 = (BITS(18, 16) << 5) | BITS(9, 5);
-    unsigned hi = (cmode >> 1) & 7, lo = cmode & 1;
+    unsigned hi = (cmode >> 1) & 7, lo = cmode & 1, o2 = BIT(11);
 
+    /* o2 is FMOV .4H/.8H and nothing else; there is no FMOV .1D. The JIT's
+     * front end leaves the same ones to this. */
+    if (o2 ? op || cmode != 15 : op && cmode == 15 && !Q) { fpsimd_undef(c, insn); return; }
     bool orr_bic = (lo == 1) && (hi <= 5);   /* ORR/BIC (vector, immediate) */
     u64 v;
     if (orr_bic) {
@@ -82,7 +85,7 @@ static void simd_modified_imm(CPU *c, u32 insn) {
         if (!Q) c->v[Rd].d[1] = 0;
         return;
     }
-    v = expand_imm(op, cmode, imm8);
+    v = o2 ? rep16(vfp_imm16(imm8)) : expand_imm(op, cmode, imm8);
     /* MVNI: op==1 inverts, except the two cmode==111x special MOVI/FMOV forms */
     if (op == 1 && !(hi == 7)) v = ~v;
     c->v[Rd].d[0] = v;
@@ -113,10 +116,10 @@ static void velem_set(V128 *v, unsigned size, unsigned idx, u64 val) {
 static bool simd_copy_enc_valid(unsigned op, unsigned imm4, unsigned imm5, unsigned Q) {
     if ((imm5 & 0xf) == 0) return false;            /* no allocated element size */
     unsigned size = (imm5 & 1) ? 0 : (imm5 & 2) ? 1 : (imm5 & 4) ? 2 : 3;
-    if (op) return true;                            /* INS (element): any size */
+    if (op) return Q;                               /* INS (element): any size, Q set */
     switch (imm4) {
         case 0x0: case 0x1: return !(size == 3 && !Q);   /* DUP (element/general): .d needs Q */
-        case 0x3: return true;                           /* INS (general): any size */
+        case 0x3: return Q;                              /* INS (general): any size, Q set */
         case 0x5: return size <= (Q ? 2u : 1u);          /* SMOV: Wd{B,H} / Xd{B,H,S} */
         case 0x7: return Q ? (size == 3) : (size <= 2);  /* UMOV: Wd{B,H,S} / Xd{D} */
         default: return false;                           /* reserved imm4 */
@@ -1007,6 +1010,13 @@ static void fsqrt_raise_d(CPU *c, double x) {
 static void fsqrt_raise_s(CPU *c, float x) {
     if (x != x) { if (is_snan_s(x)) c->fpexc |= FPSR_IOC; return; }
     if (x < 0.0f) c->fpexc |= FPSR_IOC;
+}
+/* The root of a single held in a double, behind a call boundary for the reason
+ * i2f's are (above): picked by `dbl ?` in the vector form's loop, clang took
+ * both roots and selected one, and narrowing a double the guest never narrows
+ * left its Overflow and Underflow in the guest's FPSR (`fsqrt v0.2d` of 1e300). */
+static A64_NOSPEC double fsqrt_s_in_d(double x) {
+    return (double)__builtin_sqrtf((float)x);
 }
 
 /* ---- Fused multiply-add: result AND flags derived by hand on armv7 ----
@@ -3181,6 +3191,9 @@ static void simd_two_misc_fp(CPU *c, u32 insn) {
 
     /* Lane-size-changing converts: FCVTL/FCVTN, both half- and single-precision
      * source forms (sz selects .4h<->.4s vs .2s<->.2d). */
+    if ((opc == 0x16 || opc == 0x17) && hsz) {   /* BFCVTN (no FEAT_BF16), or unallocated */
+        fpsimd_undef(c, insn); return;
+    }
     if (opc == 0x17 && U == 0) {                 /* FCVTL: .4h -> .4s or .2s -> .2d */
         if (sz == 0) {                           /* FCVTL/FCVTL2: .4h -> .4s */
             unsigned base = Q ? 4 : 0;
@@ -3243,7 +3256,7 @@ static void simd_two_misc_fp(CPU *c, u32 insn) {
         u64 ires; int is_int = 0, is_mask = 0; double res = 0; u64 mask = 0;
         switch (key) {
             case 0x7f: fsqrt_raise_d(c, x);
-                       res = fpnan_d(dbl ? __builtin_sqrt(x) : (double)__builtin_sqrtf((float)x), x, x); break; /* FSQRT */
+                       res = fpnan_d(dbl ? __builtin_sqrt(x) : fsqrt_s_in_d(x), x, x); break; /* FSQRT */
             case 0x18: res = frint_d(c, x, 0, 0); break;                  /* FRINTN */
             case 0x38: res = frint_d(c, x, 1, 0); break;                  /* FRINTP */
             case 0x58: res = frint_d(c, x, 4, 0); break;                  /* FRINTA */

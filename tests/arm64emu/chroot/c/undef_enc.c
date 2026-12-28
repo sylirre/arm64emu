@@ -5,8 +5,9 @@
  * multiplies, SIMD&FP Q-form with size!=0, SIMD&FP forms in the LDTR/STTR
  * space) plus reserved AdvSIMD-copy imm5/imm4/Q combinations (gated in both
  * the interpreter and the JIT frontend), the sizes the AdvSIMD
- * three-different group does not allocate, CASP's odd registers, and CAS and
- * CASP with bits 14:10 not all ones. Each probe prints "sigill" or "ran"; qemu is the oracle, so a divergence in
+ * three-different group does not allocate, modified immediates with bit 11
+ * set, CASP's odd registers, and CAS and CASP with bits 14:10 not all ones.
+ * Each probe prints "sigill" or "ran"; qemu is the oracle, so a divergence in
  * either direction — an encoding we still accept, or one we over-tightened —
  * shows as a diff. */
 #include <stdio.h>
@@ -118,6 +119,23 @@ int main(void) {
     PROBE("copy imm5=0",         0x0E000420);  /* no allocated element size */
     PROBE("smov w, v.s",         0x0E042C20);  /* SMOV Wd takes only B/H */
     PROBE("umov w, v.d",         0x0E083C20);  /* UMOV .d form needs Q=1 */
+    PROBE("ins v.s, w, q=0",     0x0E0C1C20);  /* both INS forms need Q=1 */
+    PROBE("ins v.b, v.b, q=0",   0x2E030420);
+
+    /* ---- unallocated: AdvSIMD modified immediate ----
+     * Bit 11 is set in FMOV's half-precision form only (and in what qemu 8.2
+     * takes for that, bit 29 set: not asked here). */
+    PROBE("movi v.4s, o2=1",     0x4F000C20);
+    PROBE("mvni v.8h, o2=1",     0x6F008C20);
+    PROBE("movi v.16b, o2=1",    0x4F00EC20);
+    PROBE("fmov v.1d",           0x2F00F420);  /* .2d has no 64-bit form */
+
+    /* ---- unallocated: two-register miscellaneous, the converts ----
+     * The scalar half-precision one is a word the JIT's AArch64 backend gives
+     * the host as it is, for the instructions beside it. */
+    PROBE("fcvtn, size=3",       0x0EE16820);
+    PROBE("fcvtl, size=2",       0x0EA17820);
+    PROBE("frecpx h, bit23=0",   0x5E79F820);
 
     /* ---- unallocated: LSE atomic-memory-operation page with V=1 ----
      * The page is defined for V (bit 26) == 0 only. These are gated in the
@@ -179,6 +197,10 @@ int main(void) {
     PROBE("sqdmull v.2d",        0x0EA0D020);
     PROBE("dup v.2d q=1",        0x4E080420);
     PROBE("smov w, v.b",         0x0E012C20);
+    PROBE("movi v.4s",           0x4F000420);  /* bit 11 clear */
+    PROBE("fmov v.2d",           0x6F00F420);
+    PROBE("fcvtn v.4h",          0x0E216820);
+    PROBE("fcvtl v.4s",          0x0E217820);
     PROBE("movz w, lsl #16",     0x52A00020);  /* hw=1: the allowed neighbour */
     PROBE("extr w, #31",         0x1382FC20);
     PROBE("ldrsw x0, [x1]",      0xB9800020);  /* size=2 opc=2: the valid one */

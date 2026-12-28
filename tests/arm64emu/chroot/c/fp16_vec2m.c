@@ -6,7 +6,11 @@
  * the .8h element width. qemu is the oracle; result bits must be byte-identical.
  * fsqrt uses positive-only inputs (sqrt of a negative yields a NaN whose sign is
  * not bit-exact — documented caveat); frsqrte of a negative is the deterministic
- * default NaN and is fine. */
+ * default NaN and is fine.
+ *
+ * And FMOV .4h/.8h, an immediate for every lane: a form of the modified-immediate
+ * page told from the single-precision one by a bit of its own, which was not
+ * looked at. */
 /* REQUIRES: fphp asimdhp (a native oracle must implement FEAT_FP16 as well) */
 /* FEAT_FP16 intrinsics. Not a #pragma GCC target: clang does not accept
  * that as a way to enable a NEON feature ("needs target feature
@@ -30,6 +34,11 @@ static void pr(const char *tag, uint16x8_t v) {
 }
 #define PRF(tag, x) pr(tag, vreinterpretq_u16_f16(x))
 #define PRS(tag, x) pr(tag, vreinterpretq_u16_s16(x))
+#define IMM(tag, arr, imm) do {                                               \
+        uint16x8_t r = vdupq_n_u16(0xeeee);                                   \
+        __asm__("fmov %0." arr ", #" imm : "+w"(r));                          \
+        pr(tag, r);                                                           \
+    } while (0)
 
 int main(void) {
     float16x8_t a  = vreinterpretq_f16_u16(vld1q_u16(A));
@@ -66,5 +75,10 @@ int main(void) {
     pr("fcmlt0",  vcltzq_f16(a));
     PRF("frecpe",  vrecpeq_f16(a));
     PRF("frsqrte", vrsqrteq_f16(a));
+    IMM("fmov.8h", "8h", "1.0");
+    IMM("fmov.8h", "8h", "-0.125");
+    IMM("fmov.8h", "8h", "31.0");
+    IMM("fmov.4h", "4h", "-1.9375");
+    IMM("fmov.4h", "4h", "0.265625");
     return 0;
 }

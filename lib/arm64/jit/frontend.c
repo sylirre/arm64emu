@@ -230,7 +230,12 @@ static void put_ld_wb(IRBlock *ir, unsigned rn, s64 imm, unsigned rt,
  * interpreter computes FP in host C float/double, so host FP ops match it
  * bit-for-bit on the same host). Emits one IRO_VOP and returns 1 for
  * whitelisted encodings the host backend accepts (be_vop_ok); 0 = keep the
- * helper. Counted in ninsns (fully native, no faults). */
+ * helper. Counted in ninsns (fully native, no faults).
+ *
+ * An encoding that is not allocated is never one of them, though the
+ * interpreter is lenient with many and computes something: the AArch64 backend
+ * gives the word to the host with other registers in it, and a CPU refuses it.
+ * The SIGILL would be the emulator's own end. */
 
 /* VFPExpandImm / AdvSIMDExpandImm — transcribed from exec_fpsimd.c (spec
  * pseudocode; both must stay in sync with the interpreter's copies). */
@@ -283,10 +288,10 @@ static u64 fe_expand_imm(unsigned op, unsigned cmode, unsigned imm8) {
 static bool fe_simd_copy_valid(unsigned op, unsigned imm4, unsigned imm5, unsigned Q) {
     if ((imm5 & 0xf) == 0) return false;            /* no allocated element size */
     unsigned size = (imm5 & 1) ? 0 : (imm5 & 2) ? 1 : (imm5 & 4) ? 2 : 3;
-    if (op) return true;                            /* INS (element): any size */
+    if (op) return Q;                               /* INS (element): any size, Q set */
     switch (imm4) {
         case 0x0: case 0x1: return !(size == 3 && !Q);   /* DUP: .d needs Q */
-        case 0x3: return true;                           /* INS (general) */
+        case 0x3: return Q;                              /* INS (general) */
         case 0x5: return size <= (Q ? 2u : 1u);          /* SMOV */
         case 0x7: return Q ? (size == 3) : (size <= 2);  /* UMOV */
         default: return false;
@@ -304,15 +309,16 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
         unsigned U = (insn >> 29) & 1, Q = (insn >> 30) & 1;
         unsigned opc = (insn >> 11) & 0x1f;
         unsigned size3 = (insn >> 22) & 3;
+        const int d1 = size3 == 3 && !Q;         /* .1d: reserved throughout */
         if (opc == 0x03) vclass = VC_BITW;
-        else if (opc == 0x10) vclass = VC_ADDSUB;
-        else if (opc == 0x11 || opc == 0x06 || opc == 0x07)
+        else if (opc == 0x10 && !d1) vclass = VC_ADDSUB;
+        else if ((opc == 0x11 || opc == 0x06 || opc == 0x07) && !d1)
             vclass = VC_CM3;                     /* +CMTST (U=0 0x11) */
         else if ((opc == 0x0c || opc == 0x0d) && size3 != 3)
             vclass = VC_MINMAX;
         else if (opc == 0x13 && !U && size3 != 3)
             vclass = VC_MUL3;
-        else if ((opc == 0x17 && !U && !(size3 == 3 && !Q)) ||
+        else if ((opc == 0x17 && !U && !d1) ||
                  ((opc == 0x14 || opc == 0x15) && size3 != 3))
             vclass = VC_PAIRI;                   /* ADDP, S/U MAXP/MINP */
         else if (opc >= 0x18 && !(((insn >> 22) & 1) && !Q)) {
@@ -381,25 +387,30 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
     } else if ((insn & 0xDF7E0C00u) == 0x5E780800u) {
         /* AdvSIMD scalar two-reg misc, FP16 page: the half estimates. */
         unsigned U = (insn >> 29) & 1, opc = (insn >> 12) & 0x1f;
-        if (opc == 0x1d || (opc == 0x1f && U == 0))
+        if (((insn >> 23) & 1) == 1 &&           /* 0: a convert, or unallocated */
+            (opc == 0x1d || (opc == 0x1f && U == 0)))
             vclass = VC_FSMISC;
     } else if ((insn & 0x9F000400u) == 0x0F000000u) {
         /* AdvSIMD vector x indexed element (bit10=0). The FP subset —
          * FMLA(0x1)/FMLS(0x5) U=0, FMUL/FMULX(0x9) — in .2s/.4s/.2d and the
-         * FEAT_FP16 .4h/.8h form (size==0). size==1 is unallocated and the
+         * FEAT_FP16 .4h/.8h form (size==0). size==1 is unallocated, as are
+         * .1d and a .d lane with L (bit 21) set, and the
          * integer multiplies keep the helper. U=1 opc 1/5 is FCMLA. */
         unsigned U = (insn >> 29) & 1, opc = (insn >> 12) & 0xf;
         unsigned size = (insn >> 22) & 3;
+        unsigned Q = (insn >> 30) & 1, L = (insn >> 21) & 1;
         if ((opc == 0x9 || (!U && (opc == 0x1 || opc == 0x5))) &&
-            (size >= 2 || size == 0))
+            (size == 3 ? Q && !L : size != 1))
             vclass = VC_FELEM;
     } else if ((insn & 0xDF000400u) == 0x5F000000u) {
         /* AdvSIMD scalar x indexed element (bit10=0): the FP subset in S/D.
          * The half form is not implemented by the interpreter (UNDEF), and
-         * the saturating integer families keep the helper. */
+         * the saturating integer families keep the helper. A .d lane with L
+         * (bit 21) set is unallocated. */
         unsigned U = (insn >> 29) & 1, opc = (insn >> 12) & 0xf;
-        unsigned size = (insn >> 22) & 3;
-        if ((opc == 0x9 || (!U && (opc == 0x1 || opc == 0x5))) && size >= 2)
+        unsigned size = (insn >> 22) & 3, L = (insn >> 21) & 1;
+        if ((opc == 0x9 || (!U && (opc == 0x1 || opc == 0x5))) &&
+            size >= 2 && !(size == 3 && L))
             vclass = VC_FSELEM;
     } else if ((insn & 0xDF800400u) == 0x5F000400u &&
                ((insn >> 19) & 0xf) != 0) {
@@ -530,7 +541,9 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
         unsigned Q = (insn >> 30) & 1, op = (insn >> 29) & 1;
         unsigned cmode = (insn >> 12) & 0xf;
         unsigned imm8 = (((insn >> 16) & 7) << 5) | ((insn >> 5) & 31);
-        unsigned hi = (cmode >> 1) & 7, lo = cmode & 1;
+        unsigned hi = (cmode >> 1) & 7, lo = cmode & 1, o2 = (insn >> 11) & 1;
+        if (o2 ? op || cmode != 15 : op && cmode == 15 && !Q)
+            return 0;                            /* reserved: the interpreter's */
         int orr_bic = (lo == 1) && (hi <= 5);
         u64 v;
         unsigned kind;
@@ -538,7 +551,8 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
             v = fe_expand_imm(0, cmode, imm8);
             kind = op ? 2 : 1;                   /* BIC : ORR */
         } else {
-            v = fe_expand_imm(op, cmode, imm8);
+            v = o2 ? fe_rep16(fe_vfp_imm16(imm8))    /* FMOV .4H/.8H */
+                   : fe_expand_imm(op, cmode, imm8);
             if (op == 1 && hi != 7) v = ~v;
             kind = 0;                            /* plain write */
         }
@@ -553,7 +567,8 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
         /* shift immediate (28:23 = 011110, bit10 = 1, immh != 0) */
         unsigned U = (insn >> 29) & 1, opc = (insn >> 11) & 0x1f;
         unsigned immh = (insn >> 19) & 0xf;
-        if ((opc == 0x0a && !U) || opc == 0x00 || opc == 0x02)
+        if (((opc == 0x0a && !U) || opc == 0x00 || opc == 0x02) &&
+            !(immh > 7 && !((insn >> 30) & 1)))  /* .1d: reserved */
             vclass = VC_SHIFTI;                  /* +S/USRA accumulate */
         else if ((opc == 0x10 && !U && immh <= 7) ||   /* SHRN(2): narrow */
                  (opc == 0x14 && immh <= 7))           /* S/USHLL(2): widen */
@@ -616,6 +631,8 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
                                                   * (f_round is ties-away) */
                 gdst = rx(rd);
             }
+        } else if (insn >> 31) {
+            /* M set: unallocated outside the converts */
         } else if ((ftype == 0 || ftype == 1) && ((insn >> 21) & 1) == 1) {
             if (o2 == 0 && ((insn >> 12) & 1) == 1) {        /* FMOV #imm */
                 unsigned imm8 = (insn >> 13) & 0xff;
@@ -632,6 +649,7 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
             if (o2 == 0 && ((insn >> 13) & 1) == 1 &&
                 ((insn >> 12) & 1) == 0) {                   /* FCMP/FCMPE */
                 if (insn & 0x10) return 0;   /* FCMPE: any-NaN IOC -> helper */
+                if (insn & 0xC007) return 0; /* op, opcode2<2:0>: reserved */
                 vclass = VC_FCMP;
                 aux_extra = VF_SETF;
             } else if (o2 == 0 && ((insn >> 14) & 1) == 1) { /* 1-source */
@@ -670,6 +688,7 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
             if (o2 == 0 && ((insn >> 13) & 1) == 1 &&
                 ((insn >> 12) & 1) == 0) {                   /* FCMP/FCMPE */
                 if (insn & 0x10) return 0;   /* FCMPE: any-NaN IOC -> helper */
+                if (insn & 0xC007) return 0; /* op, opcode2<2:0>: reserved */
                 vclass = VC_FCMP;
                 aux_extra = VF_SETF;
             } else if (o2 == 0 && ((insn >> 14) & 1) == 1) { /* 1-source */
