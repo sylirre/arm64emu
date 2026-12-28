@@ -3955,32 +3955,20 @@ static const u8 aes_inv_sbox[256] = {
 static const u8 aes_shift[16]     = { 0,5,10,15,4,9,14,3,8,13,2,7,12,1,6,11 };
 static const u8 aes_inv_shift[16] = { 0,13,10,7,4,1,14,11,8,5,2,15,12,9,6,3 };
 
-static u8 aes_gfmul(u8 a, u8 b) {            /* GF(2^8) multiply, poly 0x11b */
-    u8 p = 0;
-    for (int i = 0; i < 8; i++) {
-        if (b & 1) p ^= a;
-        u8 hi = a & 0x80;
-        a = (u8)(a << 1);
-        if (hi) a ^= 0x1b;
-        b >>= 1;
-    }
-    return p;
+/* Each byte of w times 2 in GF(2^8), modulo 0x11b. */
+static inline u32 aes_x2(u32 w) {
+    return (w & 0x7f7f7f7fu) << 1 ^ (w >> 7 & 0x01010101u) * 0x1b;
 }
+/* MixColumns / InvMixColumns, a column's four bytes at once. Byte i of a column
+ * becomes 2*a[i] ^ 3*a[i+1] ^ a[i+2] ^ a[i+3], indices modulo 4: twice
+ * (a[i] ^ a[i+1]), and the other three as they are; ror32(w, 8) has a[i+1]
+ * where w has a[i]. The inverse is the same after a[i] ^= 4*(a[i] ^ a[i+2]). */
 static void aes_mixcols(const V128 *in, V128 *out, int inv) {
     for (int col = 0; col < 4; col++) {
-        const u8 *a = &in->b[col*4];
-        u8 *o = &out->b[col*4];
-        if (!inv) {
-            o[0] = aes_gfmul(a[0],2) ^ aes_gfmul(a[1],3) ^ a[2] ^ a[3];
-            o[1] = a[0] ^ aes_gfmul(a[1],2) ^ aes_gfmul(a[2],3) ^ a[3];
-            o[2] = a[0] ^ a[1] ^ aes_gfmul(a[2],2) ^ aes_gfmul(a[3],3);
-            o[3] = aes_gfmul(a[0],3) ^ a[1] ^ a[2] ^ aes_gfmul(a[3],2);
-        } else {
-            o[0] = aes_gfmul(a[0],14) ^ aes_gfmul(a[1],11) ^ aes_gfmul(a[2],13) ^ aes_gfmul(a[3],9);
-            o[1] = aes_gfmul(a[0],9)  ^ aes_gfmul(a[1],14) ^ aes_gfmul(a[2],11) ^ aes_gfmul(a[3],13);
-            o[2] = aes_gfmul(a[0],13) ^ aes_gfmul(a[1],9)  ^ aes_gfmul(a[2],14) ^ aes_gfmul(a[3],11);
-            o[3] = aes_gfmul(a[0],11) ^ aes_gfmul(a[1],13) ^ aes_gfmul(a[2],9)  ^ aes_gfmul(a[3],14);
-        }
+        u32 w = in->s[col];
+        if (inv) w ^= aes_x2(aes_x2(w ^ ror32(w, 16)));
+        out->s[col] = aes_x2(w ^ ror32(w, 8)) ^
+                      ror32(w, 8) ^ ror32(w, 16) ^ ror32(w, 24);
     }
 }
 
