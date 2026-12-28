@@ -2238,6 +2238,7 @@ u32 jit_fe_block(CPU *c, u64 pc, IRBlock *ir, u32 max_insns) {
             ir_put(ir, IRO_JMP, 0, 0, 0, 0, 0, p, 0);
             break;
         }
+        ir->words[guest_n] = insn;
         if ((insn & 0xffffffe0u) == 0xd50b7520u) {   /* IC IVAU, Xt */
             ir_put(ir, IRO_CALL1, 1 /* IC variant */, 0, 0, 0, 0, p, insn);
             guest_n++;

@@ -441,6 +441,7 @@ _Static_assert(IR_MAX_OPS > 2 * (IR_MAX_OPS_PER_INSN + 1),
                "IR budget must fit several worst-case instructions");
 
 typedef struct IRBlock {
+    u32  words[JIT_MAX_BLOCK_INSNS];     /* the instructions, as they were read */
     IROp ops[IR_MAX_OPS];
     int  n;
     u32  ninsns;            /* NATIVE-retired guest insn count (icount delta

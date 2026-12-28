@@ -146,8 +146,8 @@ lib/arm64/                the AArch64 emulation both modes run (compiled once
                           the program's hooks: JitEnv, the block tables
     jit.c                 the runtime: per-CPU code cache, block tables,
                           dispatch loop, chaining, jump cache, warm-up, memory
-                          slow paths, the <prefix>JIT_* knobs (ARM64EMU_JIT_*
-                          here)
+                          slow paths, dropping what was rewritten, the
+                          <prefix>JIT_* knobs (ARM64EMU_JIT_* here)
     ir.h                  the IR: op set, virtual registers, block layout
     frontend.c            basic-block discovery + PDEnt -> IR translation
                           (guest-shaped concerns are all resolved here)

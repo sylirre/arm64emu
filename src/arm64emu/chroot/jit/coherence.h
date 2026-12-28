@@ -13,9 +13,9 @@
 extern const JitCoherence jit_va_coherence;
 
 /* A guest range was unmapped/remapped/reprotected, or guest IC IVAU hit it:
- * drop the calling thread's translations for the affected pages and
- * interrupt other threads (they conservatively flush at their next
- * safepoint). */
+ * drop the calling thread's translations of the code in it, and have other
+ * threads drop theirs at their next safepoint. After the change is made, for a
+ * thread that translates code there meanwhile. */
 void jit_invalidate_range(u64 addr, u64 len);
 
 /* Any PTE mutation happened (mem.c as_gen_bump): make every thread leave

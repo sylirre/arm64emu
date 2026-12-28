@@ -21,8 +21,10 @@
  *  - Invalidation goes by page key (JBlock.page): the physical page in a
  *    full system, where stores and DMA name memory physically, the virtual
  *    page in user mode, where munmap, mprotect and IC IVAU name it. The
- *    program drops a page's blocks when it learns the page changed
- *    (jit_drop_page); a block dropping itself from a helper runs its stale
+ *    program drops the blocks made of a range's code when it learns that it
+ *    changed (jit_drop_range): the page is what they are found by, the range
+ *    what decides, so a line rewritten in a page of functions costs the ones
+ *    in it. A block dropping itself from a call to the runtime runs its stale
  *    tail to the block's end (code memory is bump-allocated, never reused
  *    before a full flush) -- architecturally permitted without IC IVAU+ISB,
  *    and bounded at JIT_MAX_BLOCK_INSNS.
@@ -546,19 +548,21 @@ static JBlock *jit_lookup(JitEnv *env, u64 tag, const u8 *host_page) {
 }
 
 /* ---- SMC thrash guard (by page key) ---- */
-static void thrash_bump(JitEnv *env, u64 page) {
-    unsigned s = (unsigned)(page >> 12) & (JIT_THRASH_SLOTS - 1);
-    if (env->thrash[s].page != page) {
-        env->thrash[s].page = page;
-        env->thrash[s].count = 1;
-    } else if (env->thrash[s].count < 0xffffffu) {
-        env->thrash[s].count++;
-    }
+static inline struct JThrash *thrash_of(JitEnv *env, u64 page) {
+    return &env->thrash[(page >> 12) & (JIT_THRASH_SLOTS - 1)];
 }
-static int thrash_hot(JitEnv *env, u64 page) {
-    unsigned s = (unsigned)(page >> 12) & (JIT_THRASH_SLOTS - 1);
-    return env->thrash[s].page == page &&
-           env->thrash[s].count >= JIT_THRASH_LIMIT;
+static void thrash_bump(JitEnv *env, u64 page) {
+    struct JThrash *t = thrash_of(env, page);
+    const u64 now = env->c->icount;
+    if (t->page != page || now - t->at > JIT_THRASH_WINDOW) t->count = 0;
+    t->page = page;
+    t->at = now;
+    t->count++;
+}
+static inline int thrash_hot(JitEnv *env, u64 page) {
+    const struct JThrash *t = thrash_of(env, page);
+    return t->page == page && t->count >= JIT_THRASH_LIMIT &&
+           env->c->icount - t->at <= JIT_THRASH_WINDOW;
 }
 
 /* Remove b from the hash table, unpatch every chained direct jump INTO it
@@ -584,43 +588,32 @@ static void jit_unlink_block(JitEnv *env, JBlock *b) {
     b->in_head = ~0u;
     u32 jci = jcache_index(b->pc);
     if (env->jcache[jci].code == b->code) jcache_empty(env, jci);
-    if (env->c->eng.heat) *heat_of(env->c, b->pc) = 0;     /* other code now */
 }
 
-static void drop_page(JitEnv *env, u64 page) {
-    JBlock **pp = &env->pages[(u32)(page >> 12) & (JIT_PAGE_TBL - 1)];
-    while (*pp) {
-        JBlock *b = *pp;
-        if (b->page == page) {
+void jit_drop_range(CPU *c, u64 addr, u64 len) {
+    JitEnv *env = c->eng.jit;
+    if (!env || !env->active || !len) return;
+    const u64 last = addr + (len - 1), first = addr >> 12;
+    /* Page by page, or once through all there are. */
+    u64 n = (last >> 12) - first + 1, rewritten = ~0ULL;
+    if (n > JIT_PAGE_TBL) n = JIT_PAGE_TBL;
+    for (u64 i = 0; i < n; i++) {
+        JBlock **pp = &env->pages[(first + i) & (JIT_PAGE_TBL - 1)];
+        while (*pp) {
+            JBlock *b = *pp;
+            const u64 at = b->page | (b->pc & 0xfff);
+            if (at > last || at + 4 * (u64)b->ninsns <= addr) {
+                pp = &b->page_next;
+                continue;
+            }
             *pp = b->page_next;
             jit_unlink_block(env, b);
-        } else {
-            pp = &b->page_next;
+            if (c->eng.heat) *heat_of(c, b->pc) = 0;     /* other code now */
+            if (b->page != rewritten) {
+                rewritten = b->page;
+                thrash_bump(env, b->page);
+            }
         }
-    }
-}
-
-void jit_drop_page(CPU *c, u64 page) {
-    JitEnv *env = c->eng.jit;
-    if (!env || !env->active) return;
-    drop_page(env, page);
-    thrash_bump(env, page);             /* count rewrites for the guard */
-}
-
-/* By the bounded block arena: a range too wide to visit page by page (a huge
- * munmap) must not flush unrelated hot code. Re-processing an already-
- * dropped block is idempotent (off the hash, no incoming edges). */
-void jit_drop_range(CPU *c, u64 first, u64 npages) {
-    JitEnv *env = c->eng.jit;
-    if (!env || !env->active) return;
-    u64 end = first + (npages << 12);
-    for (u32 bi = 0; bi < env->nblocks; bi++) {
-        JBlock *b = &env->arena[bi];
-        if (b->page < first || b->page >= end) continue;
-        JBlock **pp = &env->pages[(u32)(b->page >> 12) & (JIT_PAGE_TBL - 1)];
-        while (*pp && *pp != b) pp = &(*pp)->page_next;
-        if (*pp) *pp = b->page_next;
-        jit_unlink_block(env, b);
     }
 }
 
@@ -700,8 +693,8 @@ u32 jit_exec1(CPU *c, u64 pc, u32 insn) {
     return c->pc != pc + 4;
 }
 
-/* IC IVAU, Xt: executing it has the program drop what the line's page holds
- * (sysreg.c). Always ends the block: the page may be the running block's own,
+/* IC IVAU, Xt: executing it has the program drop what was made of the line
+ * (sysreg.c). Always ends the block: the line may be the running block's own,
  * and everything after this point in it was fetched before the rewrite. */
 u32 jit_exec1_ic(CPU *c, u64 pc, u32 insn) {
     jit_exec1(c, pc, insn);
@@ -795,6 +788,7 @@ static JBlock *jit_translate(JitEnv *env, CPU *c, u64 pc, u64 tag,
         if (!env->ir) { jit_disable(); return NULL; }
     }
     u32 max_insns = JIT_MAX_BLOCK_INSNS;
+    int reads = 0;
 retry:
     if (env->nblocks >= JIT_MAX_BLOCKS ||
         env->nedges + 2 > 2 * JIT_MAX_BLOCKS ||
@@ -817,12 +811,14 @@ retry:
     b->ninsns = n;
     b->code = e.rx;
 
-    u32 fixups_before = env->nfixups;
-    if (be_emit_block(&e, env, b, env->ir) < 0) {
-        /* Discard the abandoned attempt's fixups along with its code, or the
-         * table would stop being sorted by offset and the binary search in
-         * jit_fault_fixup would go wrong. */
-        env->nfixups = fixups_before;
+    /* Its fixups count once it is installed: an attempt given up below, or that
+     * a host bus error in the comparison takes this thread out of, leaves none
+     * behind. The table is sorted by offset (jit_fault_fixup). */
+    const u32 nfixups = env->nfixups;
+    const int emitted = be_emit_block(&e, env, b, env->ir);
+    const u32 nfixups_with = env->nfixups;
+    env->nfixups = nfixups;
+    if (emitted < 0) {
         if (max_insns > 1 && n > 1) {   /* pathological block: shrink, retry */
             max_insns = n / 2;
             goto retry;
@@ -832,13 +828,27 @@ retry:
         return NULL;
     }
 
+    c->eng.ops->jit->translated(c, b);
+    if (c->eng.smp) {
+        /* Another thread may have rewritten the code since it was read, and
+         * told everyone who had a translation of it, which this one was not
+         * yet. Then either it finds what `translated` has just noted, or its
+         * write is seen here. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (UNLIKELY(memcmp(host_page + (pc & 0xfff), env->ir->words, 4 * n))) {
+            if (++reads < 4) goto retry;
+            cpu_step(c);                /* rewritten all the time: not now */
+            return NULL;
+        }
+    }
+
+    env->nfixups = nfixups_with;
     env->nblocks++;
     b->hash_next = env->hash[hash_tag(tag)];
     env->hash[hash_tag(tag)] = b;
     JBlock **ph = &env->pages[(u32)(page >> 12) & (JIT_PAGE_TBL - 1)];
     b->page_next = *ph;
     *ph = b;
-    c->eng.ops->jit->translated(c, b);
 
     be_flush_icache(b->code, env->ptr, (size_t)(e.rw - env->ptr));
     const char *dump = jdump_prefix();

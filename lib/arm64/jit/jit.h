@@ -74,14 +74,14 @@ static inline u64 jit_deadline(const CPU *c, u64 want, u64 limit) {
  * asking the program to resync (JitCoherence.resync). Async-signal-safe, and
  * callable from any thread. */
 void jit_interrupt(CPU *c);
-/* Drop the CPU's translations on one page (by the key JBlock.page goes by:
- * physical in a full system, virtual in user mode), counting the rewrite for
- * the thrash guard; or on npages pages from `first` without counting, by a
- * walk of the block arena that is bounded however wide the range. Safe from
- * a helper inside generated code: a dropped block's code stays allocated
- * until the next flush, so a block dropping itself still runs its tail. */
-void jit_drop_page(CPU *c, u64 page);
-void jit_drop_range(CPU *c, u64 first, u64 npages);
+/* Drop the CPU's translations of code in [addr, addr + len), and no other: a
+ * block is as long as the instructions it was made of. By the addresses
+ * JBlock.page goes by, physical in a full system and virtual in user mode.
+ * What it drops is a rewrite to the thrash guard; it is quick where there is
+ * nothing to drop, and bounded however wide the range. Safe from a helper
+ * inside generated code: a dropped block's code stays allocated until the next
+ * flush, so a block dropping itself still runs its tail. */
+void jit_drop_range(CPU *c, u64 addr, u64 len);
 /* Drop every translation and what the thrash guard has learned. Never from
  * inside generated code: the code memory is reused at once. */
 void jit_flush(CPU *c);
@@ -126,15 +126,18 @@ typedef struct JitCoherence {
     int  (*attach)(CPU *c, struct JitEnv *env);
     /* (optional) ...and is about to be released (jit_cpu_release). */
     void (*detach)(CPU *c, struct JitEnv *env);
-    /* A block was translated: from now on a write to its page must reach
-     * jit_drop_page. */
+    /* A block was translated, and is about to be used: from now on a write
+     * to its code must reach jit_drop_range. Where guest threads run
+     * concurrently (c->eng.smp) the runtime then reads the code again: one
+     * written before this said so may have looked here in vain. */
     void (*translated)(CPU *c, const struct JBlock *b);
     /* The guest ran IC IVAU for the line at `va` (Xt, as the guest gave
      * it). */
     void (*ic_ivau)(CPU *c, u64 va);
     /* (optional) env->interrupt was raised: resync what generated code
-     * reads behind the interpreter's back before another block runs.
-     * Nonzero: drop every translation first. */
+     * reads behind the interpreter's back, and drop what other threads have
+     * invalidated, before another block runs. Nonzero: drop every
+     * translation. */
     int  (*resync)(CPU *c, struct JitEnv *env);
     /* (optional) Brackets the life of a descriptor the runtime opens for
      * itself (the W^X fallback's memfd, closed again once mapped): enter 1,

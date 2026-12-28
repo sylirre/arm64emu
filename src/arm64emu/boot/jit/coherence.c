@@ -110,7 +110,7 @@ void jit_invalidate_phys_range(Machine *m, u64 pa, u64 len) {
          * writes -- walk their (near-always empty) page chain directly. */
         u64 pfn;
         if (bitmap_pfn(m, pg, &pfn) && !bitmap_test(m, pg)) continue;
-        jit_drop_page(c, pg);
+        jit_drop_range(c, pg, GUEST_PAGE_SIZE);
         bitmap_clear(m, pg);
     }
 }

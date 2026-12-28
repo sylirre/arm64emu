@@ -938,7 +938,7 @@ lib/arm64/        the AArch64 emulation both modes run:
   pdwarm.c        the same built once more for the JIT, counting what it runs:
                   code is translated once it has been come to often enough
   jit/            the JIT: jit.c (the runtime: per-CPU code cache, block
-                  chaining, jump cache, invalidation by page, W^X/memfd
+                  chaining, jump cache, invalidation by line, W^X/memfd
                   fallback), ir.h, frontend.c (per-block decode -> linear IR ->
                   liveness / flag fusion), backend_x86_64.c and backend_a64.c
                   (register-allocating single-pass emitters), backend_x86_32.c

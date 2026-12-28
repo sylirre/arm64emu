@@ -158,8 +158,10 @@ executes reaches the same hook (`sysreg_exec`). It must never
 escalate to a full flush: a boot issues one `IC IVAU` per cache line of
 every executable page it faults in (~278k in the reference boot), and
 full-flushing on each cost ~43% of total runtime before this was made
-precise. A page rewritten in a tight loop trips the thrash guard and
-runs interpreted until control leaves it.
+precise. A page whose translations are dropped over and over
+(`JIT_THRASH_LIMIT` times, none more than `JIT_THRASH_WINDOW` instructions
+after the last) trips the thrash guard and runs interpreted until control leaves
+it, for as long as it goes on.
 
 **Interrupts and time.** The run loop does for `jit_run` what it does for
 every engine (stop → FIQ/IRQ vs DAIF → WFI, `cpu_take_interrupt`), then

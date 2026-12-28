@@ -325,8 +325,12 @@ arriving again, which is queued once (`tests/arm64emu/chroot/fixtures/sigtramp.c
 
 **Self-modifying / remapped code.** The guest must execute `IC IVAU` before
 running written code (this CPU advertises `CTR_EL0.{DIC,IDC}=0`), so the JIT
-intercepts `IC IVAU` and invalidates the affected page's translations — the
-same architectural signal `__builtin___clear_cache` emits. Its operand is a raw
+intercepts `IC IVAU` — inline, or executed by the interpreter, which has a page
+the thrash guard gave up on and code that is cold — and drops the translations
+that have an instruction of its line in them: the same architectural signal
+`__builtin___clear_cache` emits. The rest of the page stays: a JavaScript engine
+or a JVM flushes its code pages line by line for as long as it runs, most of it
+new code beside old (`tests/arm64emu/chroot/c/ic_lines.c`). Its operand is a raw
 guest register, so it is treated like any other guest VA: the TBI0 top-byte tag
 is stripped (a tagged code pointer must still flush the page it really names),
 and an address outside the guest address space — which can hold no translation —
@@ -338,18 +342,29 @@ the file's own code for a patched private file mapping — and a kernel owes
 the guest coherence for that with no `IC IVAU` on its part, the pages being
 faulted in afresh. Left out, a block translated from the discarded code went
 on running it where the interpreter took the zeroed page's SIGILL
-(`tests/arm64emu/chroot/fixtures/madvcode.c`). A global sticky "this page ever held code"
-bitmap decides whether other threads must be interrupted. Each thread drops its own affected blocks at
-a safepoint and re-syncs its D-TLB (generated fast paths skip the interpreter's
+(`tests/arm64emu/chroot/fixtures/madvcode.c`). A global sticky map of what was
+ever translated, a bit for each 64-byte line, decides whether the other threads
+have anything to do with it. If so the range goes into a list of the newest 64
+(`g_inval`, `src/arm64emu/chroot/jit/coherence.c`), adjoining ones as one, and
+each thread drops its own blocks in those it has not seen at its next
+safepoint, or everything, where it missed more than the list has. There it
+re-syncs its D-TLB too (generated fast paths skip the interpreter's
 per-access generation check — the retired-backing quarantine in `mem.c` keeps a
-stale hit benign, exactly as for the interpreter). Dropping a block empties
-only its own indirect-branch jump-cache entry, not the whole cache, and a range
+stale hit benign, exactly as for the interpreter). Dropping a block (`jit_drop_range`) empties
+only its own indirect-branch jump-cache entry, not the whole cache, and has its
+code start over as cold; a range
 too wide to visit page-by-page (a large `munmap`) is dropped
-by walking the bounded block arena rather than flushing every translation — so a
-data-region unmap no longer evicts unrelated hot code. A page rewritten in a
-tight loop trips a **thrash guard** and is run purely interpreted, so a
+by going once through the table of pages that have blocks rather than flushing
+every translation — so a
+data-region unmap does not evict unrelated hot code. A block's words are read
+again before it is installed: one that another thread rewrote meanwhile is
+translated once more. A page whose blocks are dropped over and over in a
+short time trips a **thrash guard** and is run purely interpreted for as long as
+it goes on, so a
 self-modifying loop cannot dominate the translator (e.g. `tests/arm64emu/chroot/c/smc.c` runs
-at interpreter speed rather than retranslating every iteration).
+at interpreter speed rather than retranslating every iteration); it counts
+drops, not flushes, and forgets, so that a page code is only added to stays
+translated.
 
 The code cache itself is a bump allocator with no partial eviction: an arena,
 edge-pool, or cache overflow flushes all translations at once (`jit_flush_all`),

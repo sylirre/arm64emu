@@ -14,8 +14,9 @@
 #include "jit.h"
 
 /* Basic-block budget: capped length (JIT_MAX_BLOCK_INSNS, jit.h), and a
- * translation never crosses a 4 KB guest page boundary (invalidation is
- * page-granular). JIT_INSN_MAX_BYTES is
+ * translation never crosses a 4 KB guest page boundary: a block is of one
+ * page, which is what it is looked up and found for invalidation by.
+ * JIT_INSN_MAX_BYTES is
  * the worst-case emitted host bytes per guest instruction across backends;
  * translate() reserves the full budget up front so emission cannot overrun.
  * An ILP32 backend legalizes every 64-bit guest op into 32-bit register pairs
@@ -225,12 +226,15 @@ typedef struct JitEnv {
     int jdump_code_fd, jdump_map_fd;
 
     /* Self-modifying-code thrash guard: a direct-mapped count of how often
-     * each page key has been invalidated. A page rewritten in a tight loop
-     * (each rewrite = drop + retranslate) is run purely interpreted instead,
-     * so retranslation storms can't dominate. */
+     * translated code on a page was rewritten, each time within WINDOW guest
+     * instructions of the last (`at`, the CPU's icount). A page rewritten in a
+     * tight loop (each rewrite = drop + retranslate) is run purely interpreted
+     * instead, until it has been left alone for as long, so retranslation
+     * storms can't dominate. */
 #define JIT_THRASH_SLOTS 64
 #define JIT_THRASH_LIMIT 32
-    struct { u64 page; u32 count; } thrash[JIT_THRASH_SLOTS];
+#define JIT_THRASH_WINDOW (4u << 20)
+    struct JThrash { u64 page, at; u32 count; } thrash[JIT_THRASH_SLOTS];
 } JitEnv;
 
 /* The AArch64 backend reaches these structs from generated code with
