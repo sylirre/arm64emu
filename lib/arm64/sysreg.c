@@ -161,7 +161,7 @@ static void sys_op(CPU *c, u32 insn, unsigned op1, unsigned CRn, unsigned CRm,
             return;
         }
         /* IC IVAU: of the JIT's concern, whichever engine executes it. */
-        if (CRm == 5 && op2 == 1 && jit_on())
+        if (CRm == 5 && op2 == 1 && jit_was_on())
             c->eng.ops->jit->ic_ivau(c, reg_x(c, Rt));
         return;   /* IC/DC clean/invalidate: no-op (flat memory) */
     }

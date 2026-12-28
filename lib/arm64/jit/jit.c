@@ -1061,7 +1061,8 @@ void jit_run(CPU *c, u64 deadline) {
          * them: a process or a thread that is soon gone never has them. */
         if (warm)
             do {
-                if (cpu_attn_pending(c) || cpu_irq_pending(c) || c->icount >= deadline)
+                if (cpu_attn_pending(c) || cpu_irq_pending(c) ||
+                    c->icount >= deadline || !jit_on())
                     return;
             } while (run_cold(c, deadline, warm));
         env = jit_env_new(c);
@@ -1070,9 +1071,9 @@ void jit_run(CPU *c, u64 deadline) {
              * way this CPU cannot run translated code safely, and the run
              * loop has no per-CPU fallback -- disable the JIT for the
              * process, as the emitter-overflow path does. */
-            fprintf(stderr, "jit: cannot set the JIT up, using the "
-                            "interpreter\n");
-            jit_disable();
+            if (jit_disable())
+                fprintf(stderr, "jit: cannot set the JIT up, using the "
+                                "interpreter\n");
             return;
         }
         __atomic_store_n(&c->eng.jit, env, __ATOMIC_RELEASE);

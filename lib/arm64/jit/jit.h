@@ -24,7 +24,7 @@
  * cannot be set up (W^X denial) or a block cannot be emitted at all.
  *
  * The program sets it before there is a second thread and may touch it
- * directly. Everything after that goes through the two accessors below: the
+ * directly. Everything after that goes through the accessors below: the
  * runtime clears it from whichever guest thread hit the problem, while every
  * other thread reads it once per run-loop iteration, and a plain int shared
  * that way is a C11 data race. Relaxed ordering is all it needs -- the flag
@@ -33,10 +33,17 @@
  * instruction a plain one compiled to, so the run loop pays nothing for it. */
 extern int g_jit;
 static inline int jit_on(void) {
-    return __atomic_load_n(&g_jit, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_jit, __ATOMIC_RELAXED) > 0;
 }
-static inline void jit_disable(void) {
-    __atomic_store_n(&g_jit, 0, __ATOMIC_RELAXED);
+/* True for the thread that turned it off, of several that come to that. */
+static inline int jit_disable(void) {
+    return __atomic_exchange_n(&g_jit, -1, __ATOMIC_RELAXED) > 0;
+}
+/* It is on, or was until a thread cleared it: another may be running what it
+ * has translated all the same, for as long as it does not come back to its run
+ * loop. What changes under translations is told by this one. */
+static inline int jit_was_on(void) {
+    return __atomic_load_n(&g_jit, __ATOMIC_RELAXED) != 0;
 }
 
 /* True if this build carries a code generator for the host architecture

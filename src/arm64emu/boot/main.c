@@ -627,7 +627,7 @@ int boot_main(int argc, char **argv)
         /* --jit / predecoded tier: one step covers up to a tick-slice of
          * instructions, so tick on every return; --no-predecode (the plain
          * interpreter) ticks every 1024 steps. */
-        if (machine_tick && (g_jit || g_pd || (++ticker & tick_mask) == 0)) machine_tick(&m);
+        if (machine_tick && (jit_on() || g_pd || (++ticker & tick_mask) == 0)) machine_tick(&m);
         /* One step of the machine: what the CPU asked for attention for is
          * all looked at here (cpu.h, "Run control") -- a stop, an interrupt
          * to take (which is the step), a halt to wait out below -- so the

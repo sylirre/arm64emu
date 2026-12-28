@@ -124,7 +124,7 @@ static void va_detach(CPU *c, JitEnv *env) {
 }
 
 void jit_notify_mapping_change(void) {
-    if (!jit_on()) return;
+    if (!jit_was_on()) return;
     as_lock();
     for (int i = 0; i < g_jit_envs_n; i++)
         __atomic_store_n(&g_jit_envs[i]->interrupt, 1, __ATOMIC_RELEASE);
@@ -259,7 +259,7 @@ const JitCoherence jit_va_coherence = {
 /* ---- coherence entry points ---- */
 
 void jit_invalidate_range(u64 addr, u64 len) {
-    if (!jit_on() || !len) return;
+    if (!jit_was_on() || !len) return;
     /* IC IVAU hands this an arbitrary guest register value, so the range is
      * not known to be a valid guest VA. Anything at or above GUEST_TASK_SIZE
      * is unmappable by construction and can hold no translation, while the
@@ -277,7 +277,7 @@ void jit_invalidate_range(u64 addr, u64 len) {
 }
 
 void jit_execve_flush(void) {
-    if (!jit_on()) return;
+    if (!jit_was_on()) return;
     CPU *c = as_cpu_current();
     if (c) jit_flush(c);
     inval_publish(c, 0, INV_ALL);

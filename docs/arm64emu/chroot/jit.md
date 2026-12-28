@@ -416,9 +416,14 @@ the same pages; the descriptor is closed as soon as both are mapped — guest fd
 == host fd, so one the emulator kept would be a number the guest sees). If
 neither works — `memfd_create` may itself be seccomp-blocked
 on old Android, which the process-lifetime SIGSYS net turns into `-ENOSYS` —
-`--jit` warns once and the interpreter runs. Any new raw syscall here is subject
-to the same Android Oreo allow-list audit as the rest of the tree; `make test-arm64emu-chroot-seccomp` gates it. On AArch64 hosts every emitted or patched range is
-flushed with `__builtin___clear_cache` (both views when dual-mapped).
+`--jit` warns once and the interpreter runs. So it does where 256 threads have
+translations and one more is to have its own. The others go on in theirs until
+they next come back to the run loop, which can be never, and are told of every
+change underneath until then (`jit_was_on`, `tests/arm64emu/chroot/c/manythreads.c`).
+Any new raw syscall here is subject to the same Android Oreo allow-list audit as
+the rest of the tree; `make test-arm64emu-chroot-seccomp` gates it. On AArch64
+hosts every emitted or patched range is flushed with `__builtin___clear_cache`
+(both views when dual-mapped).
 
 ## Testing
 
