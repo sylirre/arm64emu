@@ -145,9 +145,10 @@ lib/arm64/                the AArch64 emulation both modes run (compiled once
     jit_priv.h            internals shared by the runtime, the backends and
                           the program's hooks: JitEnv, the block tables
     jit.c                 the runtime: per-CPU code cache, block tables,
-                          dispatch loop, chaining, jump cache, warm-up, memory
-                          slow paths, dropping what was rewritten, the
-                          <prefix>JIT_* knobs (ARM64EMU_JIT_* here)
+                          dispatch loop, chaining, jump cache, warm-up, what
+                          generated code leaves to it (sites), dropping what
+                          was rewritten, the <prefix>JIT_* knobs
+                          (ARM64EMU_JIT_* here)
     ir.h                  the IR: op set, virtual registers, block layout
     frontend.c            basic-block discovery + PDEnt -> IR translation
                           (guest-shaped concerns are all resolved here)
@@ -467,7 +468,8 @@ tests/arm64emu/boot/
     console_mux.c         dev harness / worked example for --console-fd and
                           --ctrl-fd: a socketpair per guest terminal, output
                           demultiplexed by tab (run by hand, needs an image)
-    fuzz_gen.c            random-block generator for run_fuzz_engines.sh
+    fuzz_gen.c            random-block generator for run_fuzz_engines.sh, and
+                          for chroot mode's suite (its item progfuzz)
     diff_qemu.sh          per-instruction PC-stream diff vs QEMU (dev oracle)
     net_smoke.sh          end-to-end usernet test (dhcp/dns/wget/fwd/upload)
   net/                    guest side of net_smoke.sh

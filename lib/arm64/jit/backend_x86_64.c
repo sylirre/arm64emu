@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright 2026 Sylirre */
 /* x86-64 code generator. Conventions in generated code:
- *   r14 = CPU*, r15 = JitEnv*        (callee-saved, survive helper calls)
+ *   r14 = CPU*, r15 = JitEnv*, rbp = the CPU's D-TLB
  *   rax/rcx/rdx/rsi                  emitter scratch, never allocated
- *                                    (rsi doubles as the mem-op VA/arg1)
  *   rbx rdi r8-r13                   allocatable pool (guest values)
+ *   rsp                              16-aligned wherever a block runs
  * Guest registers live in the CPU struct between blocks; inside a block the
  * allocator caches them in pool registers (write-back on demand or at sync
- * points: helper calls and block exits).
+ * points: interpreted instructions and block exits). What leaves an op's
+ * common case leaves the caches as they are: its site (jit_priv.h) says what
+ * is where.
  *
  * Guest NZCV: an S-op leaves its result in host EFLAGS only until the next
  * IR op; if that op consumes flags (B.cond/CSEL/CCMP or a terminal branch)
@@ -18,10 +20,12 @@
  * each exit stub recomposes NZCV before the (patchable) jump, so chained
  * blocks always see architectural state in memory.
  *
- * Code size is time: guest code is translated into some 25 times its bytes,
+ * Code size is time: guest code is translated into some 15 times its bytes,
  * and what runs of that goes through the host's instruction cache and
  * decoders. So every displacement and immediate takes its short form where it
- * fits (disp_rm, alu_ri32). */
+ * fits (disp_rm, alu_ri32), and nothing but the common case of an op is where
+ * the op is: the rest is a call behind the block's last op (emit_outs), to
+ * stubs the blocks share (be_emit_thunks). */
 #include "ir.h"
 
 #ifdef __x86_64__
@@ -36,6 +40,7 @@ enum { RAX = 0, RCX, RDX, RBX, RSP_, RBP, RSI, RDI,
 /* allocatable pool, preference order */
 static const u8 pool[] = { RBX, RDI, R8, R9, R10, R11, R12, R13 };
 #define POOL_N ((int)sizeof pool)
+_Static_assert(sizeof pool == JIT_GPOOL, "JSite.g has an entry for each");
 
 enum { FL_MEM, FL_SUB, FL_ADD, FL_LOGIC };
 
@@ -73,6 +78,7 @@ typedef struct BE {
     u8  vh2v[16];               /* 32 = free */
     u8  vdirty[32];
     u32 vlru[16];
+    u32 nout;                   /* env->out: the branches to emit_outs */
 } BE;
 
 /* The D-TLB's index mask (mem.h): the table belongs to the CPU this cache
@@ -117,6 +123,14 @@ static void op0f_rr(Emit *e, int w, u8 opc, int reg, int rm) {
     e8(e, 0x0F); e8(e, opc);
     e8(e, (u8)(0xC0 | ((reg & 7) << 3) | (rm & 7)));
 }
+/* movsx, movsxd: reg = the low 8, 16 or (w) 32 bits of rm, sign-extended */
+static void movsx_rr(Emit *e, int w, unsigned bits, int reg, int rm) {
+    const u8 r = (u8)(0x40 | (w << 3) | ((reg >> 3) << 2) | (rm >> 3));
+    if (r != 0x40 || (bits == 8 && rm >= 4)) e8(e, r);  /* SIL and not DH, say */
+    if (bits == 32) e8(e, 0x63);
+    else { e8(e, 0x0F); e8(e, bits == 8 ? 0xBE : 0xBF); }
+    e8(e, (u8)(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+}
 /* The ModRM byte of an operand [base + disp] and its displacement, a byte or
  * four. `reg` is the other operand's register or the opcode's /n. For a base
  * that needs no SIB byte: any but rsp and r12. */
@@ -129,6 +143,13 @@ static void op_rm(Emit *e, int w, u8 opc, int reg, int base, s32 disp) {
     rex(e, w, reg, 0, base);
     e8(e, opc);
     disp_rm(e, reg, base, disp);
+}
+/* The same for [base + idx + disp], any base; idx RSP_ is none. */
+static void sib_rm(Emit *e, int reg, int base, int idx, s32 disp) {
+    const u8 r = (u8)(((reg & 7) << 3) | 4), sib = (u8)(((idx & 7) << 3) | (base & 7));
+    if (!disp && (base & 7) != RBP)        { e8(e, r); e8(e, sib); }
+    else if (disp >= -128 && disp <= 127)  { e8(e, 0x40 | r); e8(e, sib); e8(e, (u8)disp); }
+    else                                   { e8(e, 0x80 | r); e8(e, sib); e32(e, (u32)disp); }
 }
 static void ld64(Emit *e, int reg, int base, s32 disp) { op_rm(e, 1, 0x8B, reg, base, disp); }
 static void st64(Emit *e, int reg, int base, s32 disp) { op_rm(e, 1, 0x89, reg, base, disp); }
@@ -181,9 +202,27 @@ static void shift_cl(Emit *e, int w, int n, int rm) {
     e8(e, (u8)(0xC0 | (n << 3) | (rm & 7)));
 }
 
+/* test, the low byte of a register against an immediate */
+static void test_b(Emit *e, int rm, u8 imm) {
+    if (rm >= RSP_) e8(e, (u8)(0x40 | (rm >> 3)));   /* dil and the like */
+    e8(e, 0xF6);
+    e8(e, (u8)(0xC0 | (rm & 7)));
+    e8(e, imm);
+}
+
 static void jmp_to(Emit *e, const u8 *target) {
     s64 rel = target - (e->rx + 5);
     e8(e, 0xE9);
+    e32(e, (u32)(s32)rel);
+}
+static void call_to(Emit *e, const u8 *target) {
+    s64 rel = target - (e->rx + 5);
+    e8(e, 0xE8);
+    e32(e, (u32)(s32)rel);
+}
+static void jcc_to(Emit *e, int cc, const u8 *target) {
+    s64 rel = target - (e->rx + 6);
+    e8(e, 0x0F); e8(e, (u8)(0x80 | cc));
     e32(e, (u32)(s32)rel);
 }
 static u8 *jcc_fwd(Emit *e, int cc) {
@@ -202,13 +241,6 @@ static void fwd_here(Emit *e, u8 *pos) {
     if (!pos || e->overflow) return;
     s32 rel = (s32)(e->rw - (pos + 4));
     memcpy(pos, &rel, 4);
-}
-
-/* Offset of the emission cursor from the code-cache base, for the bus-fault
- * fixup table (be_fixup_add, jit_priv.h): a host SIGBUS inside an inline
- * access resumes at that access's slow path. */
-static u32 cache_off(BE *be) {
-    return (u32)(be->e->rx - be->env->cache_rx);
 }
 
 /* ---- register allocator ---- */
@@ -265,31 +297,9 @@ static int ra_use(BE *be, int v) {
     return h;
 }
 
-/* Destination register; prior value irrelevant. VREG_ZERO -> rax (discard). */
-static int ra_def(BE *be, int v) {
-    if (v == VREG_ZERO) return RAX;
-    int h = be->v2h[v];
-    if (h < 0) {
-        h = ra_alloc(be);
-        be->v2h[v] = (s8)h;
-        be->h2v[h] = (u8)v;
-    }
-    be->dirty[v] = 1;
-    be->lru[h] = ++be->stamp;
-    return h;
-}
-
-/* V-register cache counterparts (defined after the SSE emitters). */
-static void vra_sync_all(BE *be);
-static void vra_inval_all(BE *be);
-static void vra_slow_store_dirty(BE *be);
-static void vra_slow_reload_all(BE *be);
-static void vra_spill(BE *be, unsigned vn);
-static void vra_flush(BE *be, unsigned vn);
-
-/* Map without defining: the register keeps (or gets) a clean state, so a
- * bail-path slow_store_dirty never stores a not-yet-written value. Used by
- * the fused memory runs to pre-map load destinations outside the branch. */
+/* A register for v, its value not loaded: whoever maps it writes it. Until it
+ * says so (dirty), the register is one whose home is up to date, or, dirty
+ * already, holds the value from before. */
 static int ra_map_clean(BE *be, int v) {
     int h = be->v2h[v];
     if (h < 0) {
@@ -301,6 +311,17 @@ static int ra_map_clean(BE *be, int v) {
     be->lru[h] = ++be->stamp;
     return h;
 }
+/* Destination register; prior value irrelevant. VREG_ZERO -> rax (discard). */
+static int ra_def(BE *be, int v) {
+    if (v == VREG_ZERO) return RAX;
+    int h = ra_map_clean(be, v);
+    be->dirty[v] = 1;
+    return h;
+}
+
+/* V-register cache counterparts (defined after the SSE emitters). */
+static void vra_sync_all(BE *be);
+static void vra_inval_all(BE *be);
 
 static void sync_all(BE *be) {                   /* flag-safe (movs only) */
     for (int v = 0; v < VREG_N; v++)
@@ -324,24 +345,67 @@ static void invalidate_all(BE *be) {
     vra_inval_all(be);
 }
 
-/* Caller-saved pool regs (rdi/r8-r11) don't survive a C call. A memory-op
- * slow path stores every dirty mapped vreg before its call (dirty bits kept:
- * the fast path never ran those stores) and reloads the caller-saved-mapped
- * ones after, so both paths converge on the same allocator state.
- * Callee-saved mappings (rbx/r12/r13) stay resident. */
-static int is_caller_saved(int h) {
-    return h == RDI || h == R8 || h == R9 || h == R10 || h == R11;
+/* ---- sites (jit_priv.h) ---- */
+
+/* Where the next byte goes, as an offset into the code cache. */
+static u32 cache_off(const BE *be) {
+    return (u32)(be->e->rx - be->env->cache_rx);
 }
-static void slow_store_dirty(BE *be) {
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0 && be->dirty[v]) v_store(be, v);
-    vra_slow_store_dirty(be);
+
+/* The guest's registers are where they are now when site s is reached. */
+#define VXPOOL_LO 5                              /* the V cache: xmm5-15 */
+_Static_assert(16 - VXPOOL_LO == JIT_VPOOL, "JSite.v has an entry for each");
+static void site_regs(const BE *be, JSite *s) {
+    for (int i = 0; i < POOL_N; i++) {
+        const unsigned v = be->h2v[pool[i]];
+        if (v != VREG_N) s->g[i] = (u8)(v | (be->dirty[v] ? JS_DIRTY : 0));
+    }
+    for (int i = 0; i < JIT_VPOOL; i++) {
+        const unsigned v = be->vh2v[VXPOOL_LO + i];
+        if (v != 32) s->v[i] = (u8)(v | (be->vdirty[v] ? JS_DIRTY : 0));
+    }
 }
-static void slow_reload_clobbered(BE *be) {
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0 && is_caller_saved(be->v2h[v]))
-            v_load_into(be, v, be->v2h[v]);
-    vra_slow_reload_all(be);                     /* xmm: all caller-saved */
+/* A site of op o that has no access of its own, and goes on from here. */
+static JSite *site_here(BE *be, int kind, const IROp *o) {
+    JSite *s = jit_site_new(be->env, kind, o);
+    site_regs(be, s);
+    s->fast = s->done = cache_off(be);
+    return s;
+}
+
+/* The branch br, taken, is for site s and `stub`. */
+static void out_add(BE *be, u8 *br, const JSite *s, const u8 *stub) {
+    be->env->out[be->nout++] =
+        (JOut){ .br = br, .stub = stub, .site = (u32)(s - be->env->sites) };
+}
+static void out_site(BE *be, u8 *br, const JSite *s) {
+    out_add(be, br, s, be->env->site_rx);
+}
+/* The miss stub for an access here: whether the V cache is in use says how
+ * much it has to save. */
+static const u8 *miss_stub(const BE *be, int store) {
+    int vec = 0;
+    for (int h = VXPOOL_LO; h < 16; h++) vec |= be->vh2v[h] != 32;
+    return be->env->miss_rx[store][vec];
+}
+
+/* Behind the last op: what the branches out of the way go to. A miss stub
+ * comes back, and the access goes on; the site stub goes where the runtime
+ * says. */
+static void emit_outs(BE *be) {
+    Emit *e = be->e;
+    const JitEnv *env = be->env;
+    for (u32 i = 0; i < be->nout && !e->overflow; i++) {
+        const JOut *o = &env->out[i];
+        fwd_here(e, o->br);
+        mov_ri(e, 0, RDX, o->site);
+        if (o->stub == env->site_rx) {
+            jmp_to(e, o->stub);
+        } else {
+            call_to(e, o->stub);
+            jmp_to(e, env->cache_rx + env->sites[o->site].fast);
+        }
+    }
 }
 
 /* ---- guest flags ---- */
@@ -550,8 +614,8 @@ static int def_alias(BE *be, int d, int a, int w) {
 }
 
 /* icount += n as one RMW add. Clobbers EFLAGS — every call site (exit
- * stubs after their recompose, fault arms after their jcc, the atomic and
- * NaN-gate fast paths after theirs) has dead host flags here. */
+ * stubs after their recompose, atomics and the NaN-gated recipes after
+ * their branches) has dead host flags here. */
 static void icount_add(BE *be, u32 n) {
     if (!n) return;
     Emit *e = be->e;
@@ -561,8 +625,13 @@ static void icount_add(BE *be, u32 n) {
     else      e32(e, n);
 }
 
-/* Exit stub: [recompose flags][icount][patch site: store pc, return eid].
+/* Exit stub: [recompose flags][icount][patch site: mov eax, eid][jmp]. Chained,
+ * the mov is a jump to the successor, as long as itself; until then the
+ * dispatcher takes the successor's pc from b->exit_pc, by the id.
  * stub_kind: FL_* to recompose from the snapshot in rax, FL_MEM = none. */
+static u32 exit_id(const JitEnv *env, const JBlock *b, int slot) {
+    return ((u32)(b - env->arena) << 1) | (u32)slot;
+}
 static void exit_stub(BE *be, int slot, u64 target_pc, int stub_kind,
                       u32 icnt) {
     Emit *e = be->e;
@@ -571,54 +640,139 @@ static void exit_stub(BE *be, int slot, u64 target_pc, int stub_kind,
     icount_add(be, icnt);
     b->exit_pc[slot] = target_pc;
     b->exit_off[slot] = (u32)(e->rx - b->code);
-    /* movabs rax, pc ; mov [r14+pc], rax  (first 5 bytes are the patch) */
-    rex(e, 1, 0, 0, RAX);
-    e8(e, 0xB8);
-    e64(e, target_pc);
-    st64(e, RAX, R14, OFF_PC);
-    u32 eid = ((u32)(b - be->env->arena) << 1) | (u32)slot;
-    mov_ri(e, 0, RAX, eid);
+    mov_ri(e, 0, RAX, exit_id(be->env, b, slot));
     jmp_to(e, be->env->epilogue_rx);
 }
 
-/* Non-chainable exit: eid = EXIT_NONE (c->pc already correct). */
-static void exit_plain(BE *be, u32 icnt) {
-    icount_add(be, icnt);
-    mov_ri(be->e, 0, RAX, JIT_EXIT_NONE);
-    jmp_to(be->e, be->env->epilogue_rx);
-}
-
-/* ---- thunks ---- */
+/* ---- thunks and stubs ---- */
 
 int be_available(void) { return 1; }
 
-void be_emit_thunks(Emit *e, JitEnv *env) {
-    env->enter = (u32 (*)(JitEnv *, const u8 *))(uintptr_t)e->rx;
-    e8(e, 0x55);                                  /* push rbp */
-    e8(e, 0x53);                                  /* push rbx */
-    e8(e, 0x41); e8(e, 0x54);                     /* push r12 */
-    e8(e, 0x41); e8(e, 0x55);                     /* push r13 */
-    e8(e, 0x41); e8(e, 0x56);                     /* push r14 */
-    e8(e, 0x41); e8(e, 0x57);                     /* push r15 */
-    e8(e, 0x48); e8(e, 0x83); e8(e, 0xEC); e8(e, 0x08);   /* sub rsp, 8 */
-    e8(e, 0x49); e8(e, 0x89); e8(e, 0xFF);        /* mov r15, rdi */
-    op_rm(e, 1, 0x8B, R14, RDI, (s32)offsetof(JitEnv, c)); /* mov r14,[rdi+c] */
-    e8(e, 0xFF); e8(e, 0xE6);                     /* jmp rsi */
-
-    env->jc_miss_rx = e->rx;                      /* falls into the epilogue */
-    mov_ri(e, 0, RAX, JIT_EXIT_NONE);
-    env->epilogue_rx = e->rx;
-    e8(e, 0x48); e8(e, 0x83); e8(e, 0xC4); e8(e, 0x08);   /* add rsp, 8 */
-    e8(e, 0x41); e8(e, 0x5F);                     /* pop r15 */
-    e8(e, 0x41); e8(e, 0x5E);                     /* pop r14 */
-    e8(e, 0x41); e8(e, 0x5D);                     /* pop r13 */
-    e8(e, 0x41); e8(e, 0x5C);                     /* pop r12 */
-    e8(e, 0x5B);                                  /* pop rbx */
-    e8(e, 0x5D);                                  /* pop rbp */
-    e8(e, 0xC3);                                  /* ret */
+static void push_r(Emit *e, int r) { rex(e, 0, 0, 0, r); e8(e, (u8)(0x50 | (r & 7))); }
+static void pop_r(Emit *e, int r)  { rex(e, 0, 0, 0, r); e8(e, (u8)(0x58 | (r & 7))); }
+static void call_env(Emit *e, size_t off) {      /* call [r15 + off] */
+    rex(e, 0, 2, 0, R15);
+    e8(e, 0xFF);
+    disp_rm(e, 2, R15, (s32)off);
+}
+/* The pools at [rsp + JRegs]; load: from there. */
+static void pool_regs(Emit *e, int load) {
+    for (int i = 0; i < JIT_GPOOL; i++) {
+        rex(e, 1, pool[i], 0, RSP_);
+        e8(e, load ? 0x8B : 0x89);
+        sib_rm(e, pool[i], RSP_, RSP_, (s32)offsetof(JRegs, g) + 8 * i);
+    }
+}
+static void vpool_regs(Emit *e, int load, s32 off) {
+    for (int i = 0; i < JIT_VPOOL; i++) {        /* movaps */
+        rex(e, 0, VXPOOL_LO + i, 0, RSP_);
+        e8(e, 0x0F); e8(e, load ? 0x28 : 0x29);
+        sib_rm(e, VXPOOL_LO + i, RSP_, RSP_, off + 16 * i);
+    }
+}
+/* Undo the call a stub was entered by, to go on elsewhere than behind it: its
+ * return address off the stack, and off the shadow stack of a process that has
+ * one, or the epilogue's ret would be taken for an attack (rdsspq leaves rax
+ * as it was where there is none, and is a no-op on the CPUs before it).
+ * Clobbers rax and EFLAGS. */
+static void drop_call(Emit *e) {
+    static const u8 rdsspq_rax[] = { 0xF3, 0x48, 0x0F, 0x1E, 0xC8 };
+    static const u8 incsspq_rax[] = { 0xF3, 0x48, 0x0F, 0xAE, 0xE8 };
+    mov_ri(e, 0, RAX, 0);
+    for (size_t i = 0; i < sizeof rdsspq_rax; i++) e8(e, rdsspq_rax[i]);
+    op_rr(e, 1, 0x85, RAX, RAX);
+    u8 *none = jcc_fwd(e, CC_E);
+    mov_ri(e, 0, RAX, 1);
+    for (size_t i = 0; i < sizeof incsspq_rax; i++) e8(e, incsspq_rax[i]);
+    fwd_here(e, none);
+    alu_ri32(e, 1, 0, RSP_, 8);
 }
 
-/* mov [rdi + disp] form used above needs RDI base: modrm rm=7 mod10, fine. */
+void be_emit_thunks(Emit *e, JitEnv *env) {
+    static const u8 saved[] = { RBP, RBX, R12, R13, R14, R15 };
+    env->enter = (u32 (*)(JitEnv *, const u8 *))(uintptr_t)e->rx;
+    for (size_t i = 0; i < sizeof saved; i++) push_r(e, saved[i]);
+    alu_ri32(e, 1, 5, RSP_, 8);
+    mov_rr(e, 1, R15, RDI);
+    ld64(e, R14, RDI, (s32)offsetof(JitEnv, c));
+    ld64(e, RBP, RDI, (s32)offsetof(JitEnv, dtlb));
+    e8(e, 0xFF); e8(e, 0xE6);                    /* jmp rsi */
+
+    env->jc_miss_rx = e->rx;                     /* rdx = the target */
+    st64(e, RDX, R14, OFF_PC);
+    const u8 *none = e->rx;                      /* falls into the epilogue */
+    mov_ri(e, 0, RAX, JIT_EXIT_NONE);
+    env->epilogue_rx = e->rx;
+    alu_ri32(e, 1, 0, RSP_, 8);
+    for (size_t i = sizeof saved; i-- > 0; ) pop_r(e, saved[i]);
+    e8(e, 0xC3);
+
+    /* esi = the site of an IRO_CALL1: nothing is in the caches there */
+    env->call1_rx = e->rx;
+    alu_ri32(e, 1, 5, RSP_, 8);
+    mov_rr(e, 1, RDI, R15);
+    call_env(e, offsetof(JitEnv, helper_call1));
+    alu_ri32(e, 1, 0, RSP_, 8);
+    op_rr(e, 0, 0x85, RAX, RAX);
+    u8 *leave = jcc_fwd(e, CC_NE);
+    e8(e, 0xC3);
+    fwd_here(e, leave);
+    drop_call(e);
+    jmp_to(e, none);
+    env->last1_rx = e->rx;
+    mov_rr(e, 1, RDI, R15);
+    call_env(e, offsetof(JitEnv, helper_call1));
+    jmp_to(e, none);
+
+    /* edx = the site; the bus-fault handler resumes ahead of that */
+    _Static_assert(sizeof(JRegs) % 16 == 0, "rsp stays aligned below it");
+    env->bus_rx = e->rx;
+    ld32(e, RDX, R15, (s32)offsetof(JitEnv, bus_site));
+    env->site_rx = e->rx;
+    alu_ri32(e, 1, 5, RSP_, sizeof(JRegs));
+    pool_regs(e, 0);
+    vpool_regs(e, 0, (s32)offsetof(JRegs, v));
+    mov_rr(e, 1, RDI, R15);
+    mov_rr(e, 0, RSI, RDX);
+    mov_rr(e, 1, RDX, RSP_);
+    call_env(e, offsetof(JitEnv, helper_site));
+    pool_regs(e, 1);
+    vpool_regs(e, 1, (s32)offsetof(JRegs, v));
+    alu_ri32(e, 1, 0, RSP_, sizeof(JRegs));
+    op_rr(e, 1, 0x85, RAX, RAX);
+    jcc_to(e, CC_E, none);
+    e8(e, 0xFF); e8(e, 0xE0);                    /* jmp rax */
+
+    /* rax = the tag, ecx = the entry's offset (emit_probe), edx = the site.
+     * Saved: what a C call may change and the block still needs. */
+    static const u8 lost[] = { RSI, RDI, R8, R9, R10, R11, RDX };
+    const u8 *no_page = e->rx;
+    drop_call(e);
+    jmp_to(e, env->site_rx);
+    for (int vec = 0; vec < 2; vec++)
+        for (int store = 0; store < 2; store++) {
+            env->miss_rx[store][vec] = e->rx;
+            for (size_t i = 0; i < sizeof lost; i++) push_r(e, lost[i]);
+            if (vec) {
+                alu_ri32(e, 1, 5, RSP_, 16 * JIT_VPOOL);
+                vpool_regs(e, 0, 0);
+            }
+            mov_rr(e, 1, RDI, R14);
+            mov_rr(e, 1, RSI, RAX);
+            mov_rr(e, 0, RDX, RCX);
+            mov_ri(e, 0, RCX, (u64)store);
+            call_env(e, offsetof(JitEnv, helper_refill));
+            if (vec) {
+                vpool_regs(e, 1, 0);
+                alu_ri32(e, 1, 0, RSP_, 16 * JIT_VPOOL);
+            }
+            for (size_t i = sizeof lost; i-- > 0; ) pop_r(e, lost[i]);
+            op_rr(e, 0, 0x85, RAX, RAX);
+            jcc_to(e, CC_E, no_page);
+            op_rm(e, 1, 0x8D, RDX, RAX, -1);     /* lea rdx, [rax - 1] */
+            e8(e, 0xC3);
+        }
+}
 
 /* ---- block body ---- */
 
@@ -675,37 +829,14 @@ static void alu_rrr_S(BE *be, int w, u8 opc_rr, int d, int a, int b) {
     op_rr(e, w, opc_rr, hb, hd);
 }
 
-/* Load a vreg's memory home into host reg `h` (scratch use around mem ops). */
-static void ld_home(BE *be, int h, int v) {
-    Emit *e = be->e;
-    if (v == VREG_ZERO) { mov_ri(e, 0, h, 0); return; }
-    s32 off = v_home(be, v);
-    if (off >= 0) ld64(e, h, R14, off);
-    else ld64(e, h, R15, v_spill(v));
-}
-
 #define OFF_V(n) ((s32)(offsetof(CPU, v) + 16 * (n)))
 
 /* lea reg, [base + disp] — general base, incl. the SIB-needing r12. */
 static void lea_rbd(Emit *e, int w, int reg, int base, s32 disp) {
     rex(e, w, reg, 0, base);
     e8(e, 0x8D);
-    if ((base & 7) == 4) {                       /* rsp/r12 base: SIB */
-        e8(e, (u8)(0x84 | ((reg & 7) << 3)));
-        e8(e, 0x24);
-        e32(e, (u32)disp);
-    } else {
-        disp_rm(e, reg, base, disp);
-    }
-}
-
-/* dst = the byte offset of va's entry in the D-TLB: its page number under the
- * mask, times the entry's 16 bytes, in one shift. */
-static void dtlb_index(BE *be, int dst, int va) {
-    Emit *e = be->e;
-    mov_rr(e, 0, dst, va);
-    shift_ri(e, 0, 5, dst, 12 - 4);
-    alu_ri32(e, 0, 4, dst, dtlb_mask(be) << 4);
+    if ((base & 7) == RSP_) sib_rm(e, reg, base, RSP_, disp);
+    else disp_rm(e, reg, base, disp);
 }
 
 /* mov [rdx], reg of size 1<<szlog, for any pool reg (REX for dil/r8b..). */
@@ -717,352 +848,194 @@ static void st_rdx_sized(Emit *e, unsigned szlog, int reg) {
     e8(e, (u8)(((reg & 7) << 3) | 2));           /* [rdx] */
 }
 
-/* Inline memory op. Fast path = probe + access only: operands and results
- * live in allocated host registers, and no guest state is written. The slow
- * branch carries the whole cost instead: it stores every dirty mapped vreg
- * (keeping the dirty bits — the fast path never ran those stores), calls the
- * helper, and reloads the caller-saved-mapped vregs so both paths converge
- * on the allocator state that emission continues with. Loads converge with
- * the (zero/sign-extended) value in rax; a single post-merge ra_def commits
- * it to the destination's register. */
-/* SP-alignment check (SCTLR_EL1.SA/SA0) for an access whose base register is SP
- * (o->a == VREG_SP). Emitted after the base host reg `ha` is materialized and
- * before the access: if SP's low 4 bits are set, call jit_sp_check, which faults
- * (and exits the block) when the check is enabled for the current EL, or returns
- * 0 to let the native access proceed. The common case (aligned SP) is a test and
- * a predicted-taken branch; the helper path mirrors the mem slow path's
- * store/reload discipline. `ha` is not clobbered (test leaves it intact). */
-static void emit_spchk(BE *be, int ha, u64 pc, u32 icnt) {
-    Emit *e = be->e;
-    materialize_flags(be);                        /* the test clobbers EFLAGS */
-    rex(e, 1, 0, 0, ha); e8(e, 0xF7);             /* test ha, 15 (F7 /0 id) */
-    e8(e, (u8)(0xC0 | (ha & 7))); e32(e, 15);
-    u8 *aligned = jcc_fwd(e, CC_E);               /* ZF=1 => aligned, proceed */
-    slow_store_dirty(be);
-    mov_rr(e, 1, RDI, R14);                        /* jit_sp_check(c, pc) */
-    mov_ri(e, 1, RSI, pc);
-    ld64(e, RAX, R15, (s32)offsetof(JitEnv, helper_spchk));
-    e8(e, 0xFF); e8(e, 0xD0);                      /* call rax */
-    op_rr(e, 0, 0x85, RAX, RAX);                   /* test eax, eax */
-    u8 *proceed = jcc_fwd(e, CC_E);                /* 0 => no fault, proceed */
-    exit_plain(be, icnt);                          /* faulted => leave the block */
-    fwd_here(e, proceed);
-    slow_reload_clobbered(be);
-    fwd_here(e, aligned);
-}
-
-static void emit_mem(BE *be, const IRBlock *ir, int i) {
-    Emit *e = be->e;
-    const IROp *o = &ir->ops[i];
-    int is_st = (o->op == IRO_ST || o->op == IRO_STV);
-    int is_v  = (o->op == IRO_LDV || o->op == IRO_STV);
-    unsigned desc = o->aux;
-    unsigned szlog = is_v ? MDESC_VSZL(desc) : o->cc;
-    unsigned sz = 1u << szlog;                   /* 1..16 bytes */
-    int need = is_st ? 2 /*PTE_W*/ : 1 /*PTE_R*/;
-
-    /* Vector mem ops work on c->v[] directly: an LDV overwrites the
-     * register (spill first so a fault still sees the old value; the
-     * mapping would then be stale — drop it), an STV reads it (make
-     * memory current, the mapping stays valid). */
-    if (o->op == IRO_LDV) vra_spill(be, MDESC_RT(desc));
-    else if (o->op == IRO_STV) vra_flush(be, MDESC_RT(desc));
-
-    materialize_flags(be);                       /* the probe needs EFLAGS */
-    int hb = -1;
-    if (o->op == IRO_ST) hb = ra_use(be, o->b);  /* store operand */
-    int ha = ra_use(be, o->a);                   /* base */
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
-
-    /* va = base + offset  -> rsi (scratch; also the slow call's arg1) */
-    if (o->imm == 0) {
-        mov_rr(e, 1, RSI, ha);
-    } else if (imm_is_s32(o->imm)) {
-        lea_rbd(e, 1, RSI, ha, (s32)o->imm);
-    } else {
-        mov_ri(e, 1, RSI, o->imm);
-        op_rr(e, 1, 0x03, RSI, ha);              /* add rsi, ha */
-    }
-
-    u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL;
-    if (UNLIKELY(be->env->slowmem)) {
-        slow0 = jmp_fwd(e);                      /* bisection: helper always */
-        goto fast;
-    }
-    /* cmp-page -> rax ; ent ptr -> rcx. The tag compare uses the LAST byte's
-     * page while the index (and the stored tag) come from the first byte's:
-     * a page-crossing access mismatches and falls to the slow helper, so no
-     * separate cross gate is needed. (TBI-tagged VAs mismatch the stripped
-     * stored tag the same way.) */
-    if (sz > 1) lea_rbd(e, 1, RAX, RSI, (s32)(sz - 1));
-    else        mov_rr(e, 1, RAX, RSI);
-    alu_ri32(e, 1, 4, RAX, 0xFFFFF000u);       /* page ADDRESS of last byte
-                                                * (imm32 sign-extends: ~0xfff) */
-    op_rm(e, 1, 0x0B, RAX, R15,                /* or rax, gen/MMU/EL0 tag bits */
-          (s32)offsetof(JitEnv, dtlb_ctxgen));
-    dtlb_index(be, RCX, RSI);
-    op_rm(e, 1, 0x03, RCX, R15, (s32)offsetof(JitEnv, dtlb));  /* add rcx,[r15+dtlb] */
-    op_rm(e, 1, 0x39, RAX, RCX, 0);            /* cmp [rcx], rax (tag) */
-    slow1 = jcc_fwd(e, CC_NE);
-    ld64(e, RDX, RCX, 8);                      /* pte -> rdx */
-    e8(e, 0xF6); e8(e, 0xC2); e8(e, (u8)need); /* test dl, need (R=1/W=2) */
-    slow2 = jcc_fwd(e, CC_E);
-    alu_ri32(e, 1, 4, RDX, 0xFFFFF000u);       /* and rdx, ~0xfff : host page */
-    mov_rr(e, 0, RAX, RSI);
-    alu_ri32(e, 0, 4, RAX, 0xfff);             /* page offset */
-    op_rr(e, 1, 0x01, RAX, RDX);               /* add rdx, rax : host ptr */
-
-fast:;
-    u32 fix_fast = cache_off(be);
-    /* ---- fast access (loads: result -> rax; ptr = rdx) ---- */
-    if (!is_v) {
-        if (is_st) {
-            st_rdx_sized(e, szlog, hb);
-        } else {
-            int sign = MDESC_SIGN(desc), is64 = MDESC_IS64(desc);
-            if (szlog == 3) {                                    /* mov rax,[rdx] */
-                e8(e, 0x48); e8(e, 0x8B); e8(e, 0x02);
-            } else if (sign && is64) {
-                if (szlog == 2) { e8(e, 0x48); e8(e, 0x63); e8(e, 0x02); }   /* movsxd rax */
-                else { e8(e, 0x48); e8(e, 0x0F); e8(e, szlog == 0 ? 0xBE : 0xBF); e8(e, 0x02); }
-            } else if (sign) {                                   /* movsx eax (zext to 64) */
-                e8(e, 0x0F); e8(e, szlog == 0 ? 0xBE : 0xBF); e8(e, 0x02);
-            } else if (szlog == 2) {                             /* mov eax,[rdx] (zext) */
-                e8(e, 0x8B); e8(e, 0x02);
-            } else {                                             /* movzx eax */
-                e8(e, 0x0F); e8(e, szlog == 0 ? 0xB6 : 0xB7); e8(e, 0x02);
-            }
-        }
-    } else {
-        unsigned vd = MDESC_RT(desc);
-        unsigned vszl = MDESC_VSZL(desc);        /* 0..4 = 1..16 bytes */
-        if (is_st) {
-            ld64(e, RAX, R14, OFF_V(vd));         /* low 8 bytes of Vd */
-            switch (vszl) {                       /* store low `bytes` */
-                case 0: e8(e, 0x88); e8(e, 0x02); break;              /* mov [rdx],al */
-                case 1: e8(e, 0x66); e8(e, 0x89); e8(e, 0x02); break; /* mov [rdx],ax */
-                case 2: e8(e, 0x89); e8(e, 0x02); break;             /* mov [rdx],eax */
-                default: e8(e, 0x48); e8(e, 0x89); e8(e, 0x02); break;/* mov [rdx],rax */
-            }
-            if (vszl == 4) {                      /* Q: high 8 bytes */
-                ld64(e, RAX, R14, OFF_V(vd) + 8);
-                e8(e, 0x48); e8(e, 0x89); e8(e, 0x42); e8(e, 0x08);
-            }
-        } else {
-            switch (vszl) {                       /* zero-extended into rax */
-                case 0: e8(e, 0x0F); e8(e, 0xB6); e8(e, 0x02); break; /* movzx eax,byte */
-                case 1: e8(e, 0x0F); e8(e, 0xB7); e8(e, 0x02); break; /* movzx eax,word */
-                case 2: e8(e, 0x8B); e8(e, 0x02); break;             /* mov eax,[rdx] */
-                default: e8(e, 0x48); e8(e, 0x8B); e8(e, 0x02); break;/* mov rax,[rdx] */
-            }
-            st64(e, RAX, R14, OFF_V(vd));
-            if (vszl == 4) {                      /* Q: second half */
-                e8(e, 0x48); e8(e, 0x8B); e8(e, 0x42); e8(e, 0x08);
-                st64(e, RAX, R14, OFF_V(vd) + 8);
-            } else {
-                mov_ri(e, 0, RAX, 0);
-                st64(e, RAX, R14, OFF_V(vd) + 8); /* clear the high half */
-            }
-        }
-    }
-    u8 *done = jmp_fwd(e);
-
-    /* ---- slow path ---- */
-    fwd_here(e, slow0);
-    fwd_here(e, slow1);
-    fwd_here(e, slow2);
-    be_fixup_add(be->env, fix_fast, cache_off(be));
-    slow_store_dirty(be);                       /* dirty bits kept: see above */
-    s32 hoff;
-    if (o->op == IRO_ST) {                      /* jit_st(c, va, val, pc, desc) */
-        mov_rr(e, 1, RDX, hb);                  /* before rdi is clobbered */
-        mov_rr(e, 1, RDI, R14);
-        mov_ri(e, 1, RCX, o->imm2pc);
-        mov_ri(e, 0, R8, desc);
-        hoff = (s32)offsetof(JitEnv, helper_st);
-    } else {                                    /* ld/ldv/stv(c, va, pc, desc) */
-        mov_rr(e, 1, RDI, R14);
-        mov_ri(e, 1, RDX, o->imm2pc);
-        mov_ri(e, 0, RCX, desc);
-        hoff = o->op == IRO_LD ? (s32)offsetof(JitEnv, helper_ld)
-             : o->op == IRO_LDV ? (s32)offsetof(JitEnv, helper_ldv)
-                                : (s32)offsetof(JitEnv, helper_stv);
-    }
-    ld64(e, RAX, R15, hoff);
-    e8(e, 0xFF); e8(e, 0xD0);                   /* call rax */
-    op_rr(e, 0, 0x85, RAX, RAX);               /* test eax,eax */
-    u8 *ok = jcc_fwd(e, CC_E);
-    exit_plain(be, o->icnt);                   /* faulted: leave the block
-                                                 * (all dirty state stored) */
-    fwd_here(e, ok);
-    slow_reload_clobbered(be);                  /* helper ate caller-saved */
-    if (o->op == IRO_LD && o->dst != VREG_ZERO)
-        ld_home(be, RAX, o->dst);               /* helper committed to home */
-    fwd_here(e, done);
-
-    /* ---- merge: commit a load to its register ---- */
-    if (o->op == IRO_LD && o->dst != VREG_ZERO) {
-        int hd = ra_def(be, o->dst);
-        mov_rr(e, 1, hd, RAX);
-    }
-    be->fl = FL_MEM;
-}
-
-/* ---- fused memory runs (probe sharing) ---- */
+/* ---- memory accesses ---- */
 
 static int fuse_enabled(void) {
     static int v = -1;
     return PROBE_ONCE(v, arm64_getenv("JIT_NOFUSE") == NULL);
 }
 
-#define FUSE_VA_SLOT ((s32)(offsetof(JitEnv, tmp_spill) + 24))
-
-/* [rdx + disp] modrm tail (disp8/32) */
-static void modrm_rdx_disp(Emit *e, int reg, s32 d) {
-    if (d >= -128 && d <= 127) {
-        e8(e, (u8)(0x42 | ((reg & 7) << 3)));
-        e8(e, (u8)d);
-    } else {
-        e8(e, (u8)(0x82 | ((reg & 7) << 3)));
-        e32(e, (u32)d);
-    }
+/* SP-alignment check (SCTLR_EL1.SA/SA0) for an access whose base register is
+ * SP, ahead of the access; ha holds it. A test and a branch not taken: with
+ * any of the low four bits set, whether the check is on is the runtime's to
+ * see (jit_sp_check), which faults or has the access go on. None where the
+ * front end found this SP checked already (spok). */
+static void emit_spchk(BE *be, const IROp *o, int ha) {
+    if (!be->spchk || o->a != VREG_SP || o->spok) return;
+    materialize_flags(be);
+    test_b(be->e, ha, 15);
+    u8 *br = jcc_fwd(be->e, CC_NE);
+    out_site(be, br, site_here(be, JS_SPCHK, o));
 }
-static void st_rdx_disp(Emit *e, unsigned szlog, int reg, s32 d) {
+
+/* The inline D-TLB probe (mem.h) for `span` bytes at ha + off. The tag it asks
+ * for is the first byte's, the entry it asks the last byte's: across a page
+ * boundary that is the next page's, which has another. Returns the branch for
+ * another tag, the miss stub's, taken with the tag in rax and the entry's
+ * offset in rcx. Otherwise, as when the stub returns, rdx is the entry's
+ * DTLB_ADD: [rdx + ha + off] is the first byte. */
+static u8 *emit_probe(BE *be, int ha, s32 off, u32 span, int store) {
+    Emit *e = be->e;
+    const u32 last = (u32)off + span - 1;
+    if (off)  lea_rbd(e, 1, RAX, ha, off);
+    else      mov_rr(e, 1, RAX, ha);
+    if (last) lea_rbd(e, 0, RCX, ha, (s32)last);
+    else      mov_rr(e, 0, RCX, ha);
+    if (be->sys) {
+        alu_ri32(e, 1, 4, RAX, 0xFFFFF000u);     /* and rax, ~0xfff */
+        op_rm(e, 1, 0x0B, RAX, R15, (s32)offsetof(JitEnv, dtlb_ctxgen));
+    } else {
+        alu_ri32(e, 1, 1, RAX, 0xFFF);           /* or: tagctx (cpu.h) */
+    }
+    shift_ri(e, 0, 5, RCX, 12 - 5);              /* page number times 32 */
+    alu_ri32(e, 0, 4, RCX, dtlb_mask(be) << 5);
+    rex(e, 1, RAX, RCX, RBP);                    /* cmp rax, [rbp + rcx + tag] */
+    e8(e, 0x3B);
+    sib_rm(e, RAX, RBP, RCX, 8 * (store ? DTLB_W : DTLB_R));
+    u8 *br = jcc_fwd(e, CC_NE);
+    rex(e, 1, RDX, RCX, RBP);                    /* mov rdx, [rbp + rcx + add] */
+    e8(e, 0x8B);
+    sib_rm(e, RDX, RBP, RCX, 8 * DTLB_ADD);
+    return br;
+}
+
+/* reg = IRO_LD o's bytes at [rdx + ha + d], extended as its descriptor says */
+static void ld_host(Emit *e, const IROp *o, int reg, int ha, s32 d) {
+    const unsigned szlog = o->cc;
+    const int sx = MDESC_SIGN(o->aux), w = szlog == 3 || (sx && MDESC_IS64(o->aux));
+    rex(e, w, reg, ha, RDX);
+    if (szlog < 2) {                             /* movzx, movsx */
+        e8(e, 0x0F);
+        e8(e, (u8)((sx ? 0xBE : 0xB6) | szlog));
+    } else {
+        e8(e, szlog == 2 && w ? 0x63 : 0x8B);    /* movsxd, mov */
+    }
+    sib_rm(e, reg, RDX, ha, d);
+}
+static void st_host(Emit *e, unsigned szlog, int reg, int ha, s32 d) {
     if (szlog == 1) e8(e, 0x66);
-    u8 r = (u8)(0x40 | ((szlog == 3) << 3) | (((reg >> 3) & 1) << 2));
-    if (r != 0x40 || (szlog == 0 && reg >= 4)) e8(e, r);
+    const u8 r = (u8)(0x40 | ((szlog == 3) << 3) | ((reg >> 3) << 2) | ((ha >> 3) << 1));
+    if (r != 0x40 || (szlog == 0 && reg >= RSP_)) e8(e, r);
     e8(e, szlog == 0 ? 0x88 : 0x89);
-    modrm_rdx_disp(e, reg, d);
+    sib_rm(e, reg, RDX, ha, d);
 }
-static void ld_rdx_disp(Emit *e, const IROp *p, int reg, s32 d) {
-    unsigned szlog = p->cc;
-    int sign = MDESC_SIGN(p->aux), is64 = MDESC_IS64(p->aux);
-    if (szlog == 3) {
-        rex(e, 1, reg, 0, RDX); e8(e, 0x8B);
-    } else if (sign && is64) {
-        rex(e, 1, reg, 0, RDX);
-        if (szlog == 2) e8(e, 0x63);                     /* movsxd */
-        else { e8(e, 0x0F); e8(e, szlog == 0 ? 0xBE : 0xBF); }
-    } else if (sign) {
-        rex(e, 0, reg, 0, RDX);
-        e8(e, 0x0F); e8(e, szlog == 0 ? 0xBE : 0xBF);    /* movsx r32 */
-    } else if (szlog == 2) {
-        rex(e, 0, reg, 0, RDX); e8(e, 0x8B);
-    } else {
-        rex(e, 0, reg, 0, RDX);
-        e8(e, 0x0F); e8(e, szlog == 0 ? 0xB6 : 0xB7);    /* movzx */
+/* The same for a vector register's low bytes, a load clearing the rest. */
+static void sse_host(Emit *e, u8 pfx, u8 opc, int x, int ha, s32 d) {
+    if (pfx) e8(e, pfx);
+    rex(e, 0, x, ha, RDX);
+    e8(e, 0x0F); e8(e, opc);
+    sib_rm(e, x, RDX, ha, d);
+}
+static void movd_x_eax(Emit *e, int x, int from_x) {
+    e8(e, 0x66);
+    rex(e, 0, x, 0, RAX);
+    e8(e, 0x0F); e8(e, from_x ? 0x7E : 0x6E);
+    e8(e, (u8)(0xC0 | ((x & 7) << 3) | RAX));
+}
+static void ldv_host(Emit *e, const IROp *o, int x, int ha, s32 d) {
+    switch (o->cc) {
+        case 4: sse_host(e, 0, 0x10, x, ha, d); break;       /* movups */
+        case 3: sse_host(e, 0xF3, 0x7E, x, ha, d); break;    /* movq */
+        case 2: sse_host(e, 0xF3, 0x10, x, ha, d); break;    /* movss */
+        default:                                             /* movzx eax */
+            rex(e, 0, RAX, ha, RDX);
+            e8(e, 0x0F); e8(e, (u8)(0xB6 | o->cc));
+            sib_rm(e, RAX, RDX, ha, d);
+            movd_x_eax(e, x, 0);
+            break;
     }
-    modrm_rdx_disp(e, reg, d);
+}
+static void stv_host(Emit *e, const IROp *o, int x, int ha, s32 d) {
+    switch (o->cc) {
+        case 4: sse_host(e, 0, 0x11, x, ha, d); break;
+        case 3: sse_host(e, 0x66, 0xD6, x, ha, d); break;
+        case 2: sse_host(e, 0xF3, 0x11, x, ha, d); break;
+        default:
+            movd_x_eax(e, x, 1);
+            st_host(e, o->cc, RAX, ha, d);
+            break;
+    }
 }
 
-/* k same-base constant-offset accesses behind ONE span-checked probe
- * (LDP/STP shapes, DC ZVA's eight stores, prologue spill runs). The bail
- * path (miss / span page-cross / TBI / perm — or ARM64EMU_JIT_SLOWMEM) re-runs
- * every access through its helper in program order, each with its own
- * baked pc and fault exit, so a fault at access j leaves accesses < j
- * committed and j's destination unwritten, exactly like the interpreter.
- * va0 survives the helper calls in a JitEnv spill slot. */
-static void emit_mem_run(BE *be, const IRBlock *ir, int i, int k) {
+static int vra_enabled(void);
+static int vra_use(BE *be, unsigned vn);
+static int vra_map_clean(BE *be, unsigned vn);
+static void vld_q(BE *be, int hx, unsigned vn);
+static void vst_q(BE *be, int hx, unsigned vn);
+
+/* The k accesses ops[i..i+k): one, or a run off one base (jit_mem_run_len:
+ * LDP and STP, DC ZVA's stores, a prologue's), behind one probe for all the
+ * bytes they span. Each goes straight between its register and guest memory;
+ * what a load writes has its register from before the probe, so that the site,
+ * which reads registers back from where the runtime put them, and the common
+ * case end alike.
+ *
+ * A site re-runs its accesses from the first, each with its own pc. After a
+ * host fault at a later load of a run that repeats loads already made, whose
+ * registers' values from before are gone; it only shows if the first then
+ * faults as well, its page gone too since. */
+static void emit_mem(BE *be, const IRBlock *ir, int i, int k) {
     Emit *e = be->e;
     const IROp *o = &ir->ops[i];
-    int is_st = (o->op == IRO_ST);
-    int need = is_st ? 2 : 1;
-    int hb[8], hd[8];
+    const int store = o->op == IRO_ST || o->op == IRO_STV;
+    const int vec = o->op == IRO_LDV || o->op == IRO_STV;
+    int h[8];
 
-    s64 lo = (s64)o->imm, hi = lo + (s64)(1u << o->cc);
-    for (int t = 1; t < k; t++) {
-        s64 plo = (s64)ir->ops[i + t].imm;
-        s64 phi = plo + (s64)(1u << ir->ops[i + t].cc);
-        if (plo < lo) lo = plo;
-        if (phi > hi) hi = phi;
+    s64 lo = (s64)o->imm, hi = lo;
+    for (int t = 0; t < k; t++) {
+        const s64 first = (s64)o[t].imm, end = first + (s64)(1u << o[t].cc);
+        if (first < lo) lo = first;
+        if (end > hi) hi = end;
     }
 
     materialize_flags(be);                       /* the probe needs EFLAGS */
     int ha = ra_use(be, o->a);
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
+    emit_spchk(be, o, ha);
     for (int t = 0; t < k; t++) {
-        const IROp *p = &ir->ops[i + t];
-        if (is_st) hb[t] = ra_use(be, p->b);
-        else hd[t] = (p->dst == VREG_ZERO) ? -1 : ra_map_clean(be, p->dst);
+        const unsigned vt = MDESC_RT(o[t].aux);
+        if (vec) h[t] = !vra_enabled() ? 0 : store ? vra_use(be, vt)
+                                                   : vra_map_clean(be, vt);
+        else if (store) h[t] = ra_use(be, o[t].b);
+        else h[t] = o[t].dst == VREG_ZERO ? RAX : ra_map_clean(be, o[t].dst);
     }
+    JSite *s = jit_site_mem(be->env, o, k);
+    site_regs(be, s);
 
-    /* rsi = va0 = base + lo */
-    if (lo == 0) mov_rr(e, 1, RSI, ha);
-    else if (lo >= INT32_MIN && lo <= INT32_MAX) lea_rbd(e, 1, RSI, ha, (s32)lo);
-    else { mov_ri(e, 1, RSI, (u64)lo); op_rr(e, 1, 0x03, RSI, ha); }
-
-    u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL;
+    s64 bias = 0;
+    if (lo != (s32)lo || hi != (s32)hi) {        /* more than a displacement */
+        mov_ri(e, 1, RSI, (u64)lo);
+        op_rr(e, 1, 0x03, RSI, ha);
+        ha = RSI;
+        bias = lo;
+    }
     if (UNLIKELY(be->env->slowmem)) {
-        slow0 = jmp_fwd(e);
-        goto fast;
-    }
-    /* the probe compares the SPAN's last byte's page against the tag
-     * stored for va0's page: any crossing of the whole run mismatches */
-    lea_rbd(e, 1, RAX, RSI, (s32)(hi - lo - 1));
-    alu_ri32(e, 1, 4, RAX, 0xFFFFF000u);         /* page address (~0xfff) */
-    op_rm(e, 1, 0x0B, RAX, R15,
-          (s32)offsetof(JitEnv, dtlb_ctxgen));   /* | gen/MMU/EL0 bits */
-    dtlb_index(be, RCX, RSI);
-    op_rm(e, 1, 0x03, RCX, R15, (s32)offsetof(JitEnv, dtlb));
-    op_rm(e, 1, 0x39, RAX, RCX, 0);
-    slow1 = jcc_fwd(e, CC_NE);
-    ld64(e, RDX, RCX, 8);
-    e8(e, 0xF6); e8(e, 0xC2); e8(e, (u8)need);
-    slow2 = jcc_fwd(e, CC_E);
-    alu_ri32(e, 1, 4, RDX, 0xFFFFF000u);         /* host page (~0xfff) */
-    mov_rr(e, 0, RAX, RSI);
-    alu_ri32(e, 0, 4, RAX, 0xfff);
-    op_rr(e, 1, 0x01, RAX, RDX);                 /* rdx = host ptr of va0 */
-
-fast:;
-    u32 fix_fast = cache_off(be);
-    for (int t = 0; t < k; t++) {
-        const IROp *p = &ir->ops[i + t];
-        s32 d = (s32)((s64)p->imm - lo);
-        if (is_st) st_rdx_disp(e, (unsigned)p->cc, hb[t], d);
-        else       ld_rdx_disp(e, p, hd[t] < 0 ? RAX : hd[t], d);
-    }
-    u8 *done = jmp_fwd(e);
-
-    /* ---- bail: the helpers, in program order ---- */
-    fwd_here(e, slow0);
-    fwd_here(e, slow1);
-    fwd_here(e, slow2);
-    be_fixup_add(be->env, fix_fast, cache_off(be));
-    slow_store_dirty(be);
-    st64(e, RSI, R15, FUSE_VA_SLOT);
-    for (int t = 0; t < k; t++) {
-        const IROp *p = &ir->ops[i + t];
-        s32 d = (s32)((s64)p->imm - lo);
-        ld64(e, RSI, R15, FUSE_VA_SLOT);
-        if (d) lea_rbd(e, 1, RSI, RSI, d);
-        mov_rr(e, 1, RDI, R14);
-        if (is_st) {
-            ld_home(be, RDX, p->b);              /* homes are current */
-            mov_ri(e, 1, RCX, p->imm2pc);
-            mov_ri(e, 0, R8, p->aux);
-        } else {
-            mov_ri(e, 1, RDX, p->imm2pc);
-            mov_ri(e, 0, RCX, p->aux);
+        out_site(be, jmp_fwd(e), s);
+        s->fast = s->done = cache_off(be);
+    } else {
+        u8 *br = emit_probe(be, ha, (s32)(lo - bias), (u32)(hi - lo), store);
+        out_add(be, br, s, miss_stub(be, store));
+        s->fast = cache_off(be);
+        for (int t = 0; t < k; t++) {
+            const s32 d = (s32)((s64)o[t].imm - bias);
+            const unsigned vt = MDESC_RT(o[t].aux);
+            if (!vec && store) {
+                st_host(e, o[t].cc, h[t], ha, d);
+            } else if (!vec) {
+                ld_host(e, &o[t], h[t], ha, d);
+            } else if (store) {
+                if (!vra_enabled()) vld_q(be, 0, vt);
+                stv_host(e, &o[t], h[t], ha, d);
+            } else {
+                ldv_host(e, &o[t], h[t], ha, d);
+                if (!vra_enabled()) vst_q(be, 0, vt);
+            }
         }
-        ld64(e, RAX, R15, is_st ? (s32)offsetof(JitEnv, helper_st)
-                                : (s32)offsetof(JitEnv, helper_ld));
-        e8(e, 0xFF); e8(e, 0xD0);
-        op_rr(e, 0, 0x85, RAX, RAX);
-        u8 *okk = jcc_fwd(e, CC_E);
-        exit_plain(be, p->icnt);
-        fwd_here(e, okk);
+        s->done = cache_off(be);
     }
-    slow_reload_clobbered(be);
-    if (!is_st)
-        for (int t = 0; t < k; t++)              /* helpers committed home */
-            if (hd[t] >= 0) v_load_into(be, ir->ops[i + t].dst, hd[t]);
-    fwd_here(e, done);
-
-    if (!is_st)
-        for (int t = 0; t < k; t++)
-            if (hd[t] >= 0) be->dirty[ir->ops[i + t].dst] = 1;
-    be->fl = FL_MEM;
+    for (int t = 0; t < k && !store; t++) {
+        if (!vec) be->dirty[o[t].dst] = o[t].dst != VREG_ZERO;
+        else if (vra_enabled()) be->vdirty[MDESC_RT(o[t].aux)] = 1;
+    }
 }
 
 /* ---- inline vector / scalar FP (IRO_VOP; exec_fpsimd.c is the reference:
@@ -1312,12 +1285,8 @@ static void emit_const128(BE *be, u64 lo, u64 hi, int xreg) {
  * from the cached register, or the old movdqu from c->v[] under
  * <prefix>JIT_NOVRA) and commit full-vector results with vop_dst; lane/GPR-
  * crossing recipes instead spill the named registers and run their
- * memory-based code unchanged. All xmm registers are caller-saved, so
- * helper-calling slow paths store the dirty set before the call (dirty
- * bits kept) and reload every mapped register after, converging with the
- * fast path exactly like the GPR scheme. */
-#define VXPOOL_LO 5
-
+ * memory-based code unchanged. What a recipe leaves in xmm5-15 of its own is
+ * another guest register's value lost. */
 static int vra_enabled(void) {
     static int v = -1;
     return PROBE_ONCE(v, arm64_getenv("JIT_NOVRA") == NULL);
@@ -1354,25 +1323,30 @@ static int vra_use(BE *be, unsigned vn) {
     be->vlru[h] = ++be->stamp;
     return h;
 }
-static int vra_def(BE *be, unsigned vn) {
+static int vra_map_clean(BE *be, unsigned vn) {  /* ra_map_clean's counterpart */
     int h = be->vv2h[vn];
     if (h < 0) {
         h = vra_alloc(be);
         be->vv2h[vn] = (s8)h;
         be->vh2v[h] = (u8)vn;
+        be->vdirty[vn] = 0;
     }
-    be->vdirty[vn] = 1;
     be->vlru[h] = ++be->stamp;
     return h;
 }
-/* memory made current; mapping kept (STV reads c->v[] on its fast path) */
+static int vra_def(BE *be, unsigned vn) {
+    int h = vra_map_clean(be, vn);
+    be->vdirty[vn] = 1;
+    return h;
+}
+/* memory made current; mapping kept */
 static void vra_flush(BE *be, unsigned vn) {
     if (be->vv2h[vn] >= 0 && be->vdirty[vn]) {
         vst_q(be, be->vv2h[vn], vn);
         be->vdirty[vn] = 0;
     }
 }
-/* memory made current and the mapping dropped (legacy recipes / LDV) */
+/* memory made current and the mapping dropped (the memory-based recipes) */
 static void vra_spill(BE *be, unsigned vn) {
     int h = be->vv2h[vn];
     if (h < 0) return;
@@ -1392,19 +1366,20 @@ static void vra_inval_all(BE *be) {
             be->vdirty[v] = 0;
         }
 }
-static void vra_slow_store_dirty(BE *be) {
-    for (unsigned v = 0; v < 32; v++)
-        if (be->vv2h[v] >= 0 && be->vdirty[v]) vst_q(be, be->vv2h[v], v);
-}
-static void vra_slow_reload_all(BE *be) {
-    for (unsigned v = 0; v < 32; v++)
-        if (be->vv2h[v] >= 0) vld_q(be, be->vv2h[v], v);
-}
-
 /* Recipe operand fetch: xscratch = guest Vn. */
 static void vop_src(BE *be, int xscratch, unsigned vn) {
     if (!vra_enabled()) { vld_q(be, xscratch, vn); return; }
     sse_rr(be->e, 0x66, 0x6F, xscratch, vra_use(be, vn));
+}
+/* The same for an FP operation on every lane of xscratch, which a 64-bit form
+ * (!q) has half of: the other half then is the same lanes over again, whose
+ * exceptions are the same ones. What the register holds there would raise its
+ * own, and a zero would for a division. */
+static void vop_src_fp(BE *be, int xscratch, unsigned vn, int q) {
+    if (q) { vop_src(be, xscratch, vn); return; }
+    const int h = vra_enabled() ? vra_use(be, vn) : xscratch;
+    if (h == xscratch) vld_q(be, xscratch, vn);
+    sse_rr(be->e, 0x66, 0x70, xscratch, h); e8(be->e, 0x44);    /* pshufd */
 }
 /* Recipe result commit: Vd = xscratch; !q zero-extends first (the scalar /
  * 64-bit forms' architectural clear-high). */
@@ -1439,6 +1414,9 @@ int be_vop_ok(unsigned vclass, u32 insn) {
         case VC_FCMP: case VC_FCCMP:             /* half needs F16C to widen */
             return (((insn >> 22) & 3) == 3) ? cpu_has_f16c() : 1;
         case VC_FCVTH:                           /* FP16 converts: need F16C */
+            /* which has none to a half but from a single: a double would be
+             * rounded twice (FCVT Hd, Dn: 1.0 + 2^-11 + 2^-40) */
+            if (((insn >> 28) & 1) && size == 1 && ((insn >> 15) & 0x3f) == 7) return 0;
             return cpu_has_f16c();
         case VC_H1:                              /* scalar half 1-src: F16C */
             return cpu_has_f16c();
@@ -1591,43 +1569,37 @@ int be_vop_ok(unsigned vclass, u32 insn) {
     }
 }
 
-/* NaN-result fallback for the self-counting scalar-FP classes (VC_F2 arith,
- * VC_F3): discard the inline result and re-run the insn via jit_exec1
- * (which handles icount and events). Mirrors emit_atomic's slow path; the
- * fast path stored its result and bumped icount before jumping over this. */
-/* res_scratch >= 0: a cached (V-allocated) NaN-gated class converges with
- * its result in that scratch register — the slow arm reloads it from the
- * interpreter's committed c->v[rd] so the post-merge vop_dst commits the
- * same value on both paths. slow2 is an optional second entry (a pre-op
- * gate like the FRINTX/I rounding-mode check). */
-static void vop_slowpath2(BE *be, const IROp *o, u8 *slow, u8 *slow2,
-                          int res_scratch) {
-    Emit *e = be->e;
-    u8 *done = jmp_fwd(e);
-    fwd_here(e, slow);
-    fwd_here(e, slow2);
-    slow_store_dirty(be);
-    mov_rr(e, 1, RDI, R14);                      /* jit_exec1(c, pc, insn) */
-    rex(e, 1, 0, 0, RSI); e8(e, (u8)(0xB8 | RSI)); e64(e, o->imm2pc);
-    mov_ri(e, 0, RDX, (u32)o->imm);
-    ld64(e, RAX, R15, (s32)offsetof(JitEnv, helper_exec1));
-    e8(e, 0xFF); e8(e, 0xD0);
-    op_rr(e, 0, 0x85, RAX, RAX);
-    u8 *ok = jcc_fwd(e, CC_E);
-    exit_plain(be, o->icnt);
-    fwd_here(e, ok);
-    slow_reload_clobbered(be);
-    if (res_scratch >= 0)
-        vld_q(be, res_scratch, (u32)o->imm & 31);
-    fwd_here(e, done);
+/* The end of a recipe that is not right for every operand: where `br` was
+ * taken, before anything of the result was committed -- a NaN, whose bits
+ * depend on what the interpreter's own compiler made of the operation -- the
+ * instruction is run there (jit_exec1, which counts it; the recipe has counted
+ * itself, ir.h, vop_self_counted), and the block goes on from here. br2 is an
+ * optional second branch. The caches are the same at the branches as here:
+ * between them a recipe maps nothing. */
+static void vop_gate2(BE *be, const IROp *o, u8 *br, u8 *br2) {
+    const JSite *s = site_here(be, JS_INSN, o);
+    out_site(be, br, s);
+    if (br2) out_site(be, br2, s);
 }
-static void vop_slowpath(BE *be, const IROp *o, u8 *slow, int res_scratch) {
-    vop_slowpath2(be, o, slow, NULL, res_scratch);
+static void vop_gate(BE *be, const IROp *o, u8 *br) { vop_gate2(be, o, br, NULL); }
+/* The same for a recipe with its result in xscratch, for the V cache: vd has
+ * its register from before the branches (vop_map), and the result is moved
+ * there ahead of where the two ways meet. */
+static void vop_map(BE *be, unsigned vd) {
+    if (vra_enabled()) vra_map_clean(be, vd);
+}
+static void vop_gate_dst(BE *be, const IROp *o, u8 *br, u8 *br2, int xscratch,
+                         unsigned vd, int q) {
+    JSite *s = site_here(be, JS_INSN, o);
+    out_site(be, br, s);
+    if (br2) out_site(be, br2, s);
+    vop_dst(be, xscratch, vd, q);
+    s->fast = s->done = cache_off(be);
 }
 
 /* FRINTX/FRINTI gate: the interpreter honors guest FPCR.RMode in software
  * while the inline roundss below hardwires round-to-nearest (MXCSR never
- * changes). A nonzero RMode takes the helper. Clobbers eax and EFLAGS. */
+ * changes). A nonzero RMode is the interpreter's. Clobbers eax and EFLAGS. */
 static u8 *rmode_gate(BE *be) {
     Emit *e = be->e;
     ld32(e, RAX, R14, (s32)offsetof(CPU, fpcr));
@@ -2352,7 +2324,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             }
             /* A NaN result means NaN inputs or an invalid op — cases where
              * the bits depend on gcc's operand order in the interpreter.
-             * Discard and re-run the insn there (vop_slowpath). */
+             * Discard and re-run the insn there (vop_gate). */
             u8 *slow = NULL;
             if (arith) {
                 sse_rr(e, dbl ? 0x66 : 0, 0x2E, 0, 0);   /* ucomis x0, x0 */
@@ -2367,7 +2339,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             }
             st64(e, RAX, R14, OFF_V(rd));
             st_imm_r14(e, OFF_V(rd) + 8, 0);
-            if (slow) vop_slowpath(be, o, slow, -1);
+            if (slow) vop_gate(be, o, slow);
             break;
         }
         case VC_F1: {                            /* FMOV/FABS/FNEG/FSQRT */
@@ -2405,13 +2377,13 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             }
             st64(e, RAX, R14, OFF_V(rd));
             st_imm_r14(e, OFF_V(rd) + 8, 0);
-            /* FSQRT is the gated arm, so it is the self-counted one (ir.h):
-             * count it here on the fast path, because the slow arm's
-             * jit_exec1 counts it and ninsns no longer does. FABS/FNEG/FMOV
-             * never gate and stay in the block's ninsns. */
+            /* FSQRT is the gated one, and so the self-counted one (ir.h):
+             * count it here, since jit_exec1 counts what goes there and
+             * ninsns does not have it. FABS/FNEG/FMOV never gate and stay in
+             * the block's ninsns. */
             if (slow) {
                 icount_add(be, 1);
-                vop_slowpath(be, o, slow, -1);
+                vop_gate(be, o, slow);
             }
             break;
         }
@@ -2489,12 +2461,12 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             u8 pfx = sz ? 0x66 : 0;              /* pd : ps */
             int res = 0;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            vop_src_fp(be, 0, rn, (int)Q);
+            vop_src_fp(be, 1, rm, (int)Q);
             if (opc3 == 0x19) {                  /* FMLA / FMLS: FMA3 fused —
                                                   * be_vop_ok declined us if
                                                   * the host has none */
-                vop_src(be, 2, rd);              /* Vd is the accumulator */
+                vop_src_fp(be, 2, rd, (int)Q);   /* Vd is the accumulator */
                 fma231_rr(e, a23 ? 0xBC : 0xB8, (int)sz, 2, 0, 1);
                 res = 2;
             } else if (opc3 == 0x1a && U && !a23) { /* FADDP (a23 set is FABD):
@@ -2527,18 +2499,15 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
                 sse_shift_i(e, sz ? 0x73 : 0x72, 2, 1, 1);   /* abs mask */
                 sse_rr(e, 0x66, 0xDB, 0, 1);     /* pand */
             }
+            vop_map(be, rd);
             sse_rr(e, 0x66, 0x6F, 1, res);       /* copy for the NaN check */
             sse_rr(e, pfx, 0xC2, 1, 1);          /* cmpps/pd unord */
             e8(e, 3);
             sse_rr(e, pfx, 0x50, RAX, 1);        /* movmskps/pd eax */
-            if (!sz && !Q) alu_ri32(e, 0, 4, RAX, 0x3);
             op_rr(e, 0, 0x85, RAX, RAX);
             u8 *slow = jcc_fwd(e, CC_NE);
             icount_add(be, 1);
-            /* both arms converge with the result in `res` (the slow arm
-             * reloads the interpreter's commit); one post-merge vop_dst */
-            vop_slowpath(be, o, slow, res);
-            vop_dst(be, res, rd, (int)Q);
+            vop_gate_dst(be, o, slow, NULL, res, rd, (int)Q);
             break;
         }
         case VC_VFCM: {
@@ -2549,8 +2518,8 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             unsigned opc3 = (insn >> 11) & 0x1f, U = (insn >> 29) & 1;
             u8 pfx = sz ? 0x66 : 0;
             int res;
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            vop_src_fp(be, 0, rn, (int)Q);
+            vop_src_fp(be, 1, rm, (int)Q);
             if (opc3 == 0x1d) {                  /* FACGE/FACGT: abs first */
                 sse_rr(e, 0x66, 0x76, 2, 2);
                 sse_shift_i(e, sz ? 0x73 : 0x72, 2, 2, 1);
@@ -2591,7 +2560,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             movq_rax_x(e, dbl, 2);
             st64(e, RAX, R14, OFF_V(rd));
             st_imm_r14(e, OFF_V(rd) + 8, 0);
-            vop_slowpath(be, o, slow, -1);
+            vop_gate(be, o, slow);
             break;
         }
         case VC_VMISCF: {
@@ -2608,8 +2577,9 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             u8 *slow2 = NULL;
             int res = 0, gated = 1;
             materialize_flags(be);
+            vop_src_fp(be, 0, rn, (int)Q);
+            vop_map(be, rd);                     /* before the first branch */
             if (key == 0x59 || key == 0x79) slow2 = rmode_gate(be);
-            vop_src(be, 0, rn);
             switch (key) {
                 case 0x2f:                       /* FABS: clear sign bits */
                     sse_rr(e, 0x66, 0x76, 1, 1);
@@ -2659,12 +2629,10 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             sse_rr(e, 0x66, 0x6F, 1, res);       /* copy for the NaN check */
             sse_rr(e, pfx, 0xC2, 1, 1); e8(e, 3);
             sse_rr(e, pfx, 0x50, RAX, 1);        /* movmskps/pd */
-            if (!sz && !Q) alu_ri32(e, 0, 4, RAX, 0x3);
             op_rr(e, 0, 0x85, RAX, RAX);
             u8 *slow = jcc_fwd(e, CC_NE);
             icount_add(be, 1);
-            vop_slowpath2(be, o, slow, slow2, res);
-            vop_dst(be, res, rd, (int)Q);
+            vop_gate_dst(be, o, slow, slow2, res, rd, (int)Q);
             break;
         }
         case VC_FRINTS: {
@@ -2689,7 +2657,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             movq_rax_x(e, dbl, 0);
             st64(e, RAX, R14, OFF_V(rd));
             st_imm_r14(e, OFF_V(rd) + 8, 0);
-            vop_slowpath2(be, o, slow, slow2, -1);
+            vop_gate2(be, o, slow, slow2);
             break;
         }
         case VC_FPAIRS: {
@@ -2720,7 +2688,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             movq_rax_x(e, (int)sz, 0);
             st64(e, RAX, R14, OFF_V(rd));
             st_imm_r14(e, OFF_V(rd) + 8, 0);
-            vop_slowpath(be, o, slow, -1);
+            vop_gate(be, o, slow);
             break;
         }
         case VC_FSELEM: {
@@ -2749,7 +2717,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             movq_rax_x(e, dbl, res);
             st64(e, RAX, R14, OFF_V(rd));
             st_imm_r14(e, OFF_V(rd) + 8, 0);
-            vop_slowpath(be, o, slow, -1);
+            vop_gate(be, o, slow);
             break;
         }
         case VC_FELEM: {
@@ -2764,26 +2732,25 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             u8 pfx = dbl ? 0x66 : 0;
             int res = 0;
             materialize_flags(be);
-            vop_src(be, 0, rn);
+            vop_src_fp(be, 0, rn, (int)Q);
             vop_src(be, 1, rm);
             sse_rr(e, 0x66, 0x70, 1, 1);                 /* broadcast elem */
             e8(e, dbl ? (idx ? 0xEE : 0x44) : (u8)(idx * 0x55));
             if (eopc == 0x9) {                           /* FMUL */
                 sse_rr(e, pfx, 0x59, 0, 1);
             } else {                                     /* FMLA / FMLS */
-                vop_src(be, 2, rd);
+                vop_src_fp(be, 2, rd, (int)Q);
                 fma231_rr(e, eopc == 0x5 ? 0xBC : 0xB8, dbl, 2, 0, 1);
                 res = 2;
             }
+            vop_map(be, rd);
             sse_rr(e, 0x66, 0x6F, 1, res);               /* NaN check copy */
             sse_rr(e, pfx, 0xC2, 1, 1); e8(e, 3);
             sse_rr(e, pfx, 0x50, RAX, 1);
-            if (!dbl && !Q) alu_ri32(e, 0, 4, RAX, 0x3);
             op_rr(e, 0, 0x85, RAX, RAX);
             u8 *slow = jcc_fwd(e, CC_NE);
             icount_add(be, 1);
-            vop_slowpath(be, o, slow, res);
-            vop_dst(be, res, rd, (int)Q);
+            vop_gate_dst(be, o, slow, NULL, res, rd, (int)Q);
             break;
         }
         case VC_VH3: {   /* vector half three-same arith (self-counting, NaN-
@@ -2814,9 +2781,8 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
                            sse_rr(e, 0, 0x54, 1, 3); }
             }
             sse_rr(e, 0x66, 0x6F, 4, 0);             /* NaN check copy */
-            sse_rr(e, 0, 0xC2, 4, 4); e8(e, 3);      /* cmpps unord */
-            if (Q) { sse_rr(e, 0x66, 0x6F, 5, 1); sse_rr(e, 0, 0xC2, 5, 5); e8(e, 3);
-                     sse_rr(e, 0x66, 0xEB, 4, 5); }  /* por lo|hi */
+            sse_rr(e, 0, 0xC2, 4, Q ? 1 : 0); e8(e, 3);   /* cmpps unord: of
+                                                      * either half's lanes */
             sse_rr(e, 0, 0x50, RAX, 4);
             op_rr(e, 0, 0x85, RAX, RAX);
             u8 *slow = jcc_fwd(e, CC_NE);
@@ -2824,10 +2790,10 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             vcvtps2ph_r(e, 4, 0, 0);                 /* narrow lo -> 4 halves */
             movq_rax_x(e, 1, 4);
             st64(e, RAX, R14, OFF_V(rd));
-            if (Q) { vcvtps2ph_r(e, 5, 1, 0); movq_rax_x(e, 1, 5);
+            if (Q) { vcvtps2ph_r(e, 4, 1, 0); movq_rax_x(e, 1, 4);
                      st64(e, RAX, R14, OFF_V(rd) + 8); }
             else st_imm_r14(e, OFF_V(rd) + 8, 0);
-            vop_slowpath(be, o, slow, -1);
+            vop_gate(be, o, slow);
             break;
         }
         case VC_VHCM: {   /* vector half three-same compares -> per-lane mask */
@@ -2837,9 +2803,9 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             vcvtph2ps_m(e, 2, OFF_V(rm));
             if (Q) { vcvtph2ps_m(e, 1, OFF_V(rn) + 8); vcvtph2ps_m(e, 3, OFF_V(rm) + 8); }
             if (absf) {                              /* clear sign of all lanes */
-                sse_rr(e, 0x66, 0x76, 6, 6); sse_shift_i(e, 0x72, 2, 6, 1);
-                sse_rr(e, 0, 0x54, 0, 6); sse_rr(e, 0, 0x54, 2, 6);
-                if (Q) { sse_rr(e, 0, 0x54, 1, 6); sse_rr(e, 0, 0x54, 3, 6); }
+                sse_rr(e, 0x66, 0x76, 4, 4); sse_shift_i(e, 0x72, 2, 4, 1);
+                sse_rr(e, 0, 0x54, 0, 4); sse_rr(e, 0, 0x54, 2, 4);
+                if (Q) { sse_rr(e, 0, 0x54, 1, 4); sse_rr(e, 0, 0x54, 3, 4); }
             }
             int lo, hi;
             if (!U) {                                /* FCMEQ: n==m */
@@ -2910,18 +2876,16 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             if (key == 0x7f) {                       /* FSQRT */
                 sse_rr(e, 0, 0x51, 0, 0); if (Q) sse_rr(e, 0, 0x51, 1, 1);
             }
-            sse_rr(e, 0x66, 0x6F, 4, 0); sse_rr(e, 0, 0xC2, 4, 4); e8(e, 3);
-            if (Q) { sse_rr(e, 0x66, 0x6F, 5, 1); sse_rr(e, 0, 0xC2, 5, 5); e8(e, 3);
-                     sse_rr(e, 0x66, 0xEB, 4, 5); }
+            sse_rr(e, 0x66, 0x6F, 4, 0); sse_rr(e, 0, 0xC2, 4, Q ? 1 : 0); e8(e, 3);
             sse_rr(e, 0, 0x50, RAX, 4); op_rr(e, 0, 0x85, RAX, RAX);
             u8 *slow = jcc_fwd(e, CC_NE);
             icount_add(be, 1);
             vcvtps2ph_r(e, 4, 0, 0); movq_rax_x(e, 1, 4);
             st64(e, RAX, R14, OFF_V(rd));
-            if (Q) { vcvtps2ph_r(e, 5, 1, 0); movq_rax_x(e, 1, 5);
+            if (Q) { vcvtps2ph_r(e, 4, 1, 0); movq_rax_x(e, 1, 4);
                      st64(e, RAX, R14, OFF_V(rd) + 8); }
             else st_imm_r14(e, OFF_V(rd) + 8, 0);
-            vop_slowpath(be, o, slow, -1);
+            vop_gate(be, o, slow);
             break;
         }
         case VC_H1: {   /* scalar half 1-source (self-counting). Compute in
@@ -2961,7 +2925,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             alu_ri32(e, 0, 4, RAX, 0xffff);
             st64(e, RAX, R14, OFF_V(rd));
             st_imm_r14(e, OFF_V(rd) + 8, 0);
-            vop_slowpath(be, o, slow, -1);
+            vop_gate(be, o, slow);
             break;
         }
         case VC_H2: {   /* scalar half 2-source arith (self-counting, NaN-gated).
@@ -2994,7 +2958,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             if (opc == 0x8) alu_ri32(e, 0, 6, RAX, 0x8000);  /* FNMUL: flip sign */
             st64(e, RAX, R14, OFF_V(rd));
             st_imm_r14(e, OFF_V(rd) + 8, 0);
-            vop_slowpath(be, o, slow, -1);
+            vop_gate(be, o, slow);
             break;
         }
         /* VC_H3 (half FMADD) is declined by be_vop_ok on x86 (keeps the
@@ -3024,7 +2988,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             materialize_flags(be);                   /* ucomis / cmpps below */
             u8 *slow;
             if (scalar) {
-                unsigned ftype = (insn >> 22) & 3, opc = (insn >> 15) & 0x3f;
+                unsigned opc = (insn >> 15) & 0x3f;
                 if (opc == 0x4 || opc == 0x5) {      /* h -> s / d (widen) */
                     int dbl = (opc == 0x5);
                     vcvtph2ps_lane0(e, 0, OFF_V(rn)); /* xmm0 lane0 = widen(h0) */
@@ -3035,13 +2999,10 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
                     movq_rax_x(e, dbl, 0);
                     st64(e, RAX, R14, OFF_V(rd));
                     st_imm_r14(e, OFF_V(rd) + 8, 0);
-                } else {                             /* opc 0x7: s/d -> h (narrow) */
-                    int dbl = (ftype == 1);
-                    u8 pfx = dbl ? 0xF2 : 0xF3;
-                    sse_mem(e, pfx, 0x10, 0, OFF_V(rn));      /* movss/sd = src */
-                    sse_rr(e, dbl ? 0x66 : 0, 0x2E, 0, 0);    /* NaN? on source */
+                } else {                             /* opc 0x7: s -> h (narrow) */
+                    sse_mem(e, 0xF3, 0x10, 0, OFF_V(rn));     /* movss = src */
+                    sse_rr(e, 0, 0x2E, 0, 0);                 /* NaN? on source */
                     slow = jcc_fwd(e, CC_P);
-                    if (dbl) sse_rr(e, 0xF2, 0x5A, 0, 0);     /* cvtsd2ss */
                     vcvtps2ph_r(e, 1, 0, 0);                  /* xmm1 low16 = half */
                     icount_add(be, 1);
                     movq_rax_x(e, 0, 1);                       /* movd eax */
@@ -3078,7 +3039,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
                     }
                 }
             }
-            vop_slowpath(be, o, slow, -1);
+            vop_gate(be, o, slow);
             break;
         }
         case VC_CVTIF: {                         /* SCVTF/UCVTF: C casts */
@@ -3305,7 +3266,7 @@ static void emit_atomic_up(BE *be, const IRBlock *ir, int i) {
     int ha = ra_use(be, o->a);                   /* base = monitor address */
     /* Before the monitor is consulted: a monitor miss skips the stores, so
      * putting the SP check on them would let a misaligned SP through. */
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
+    emit_spchk(be, o, ha);
     ld32(e, RAX, R14, (s32)offsetof(CPU, excl_valid));
     op_rr(e, 0, 0x85, RAX, RAX);                 /* test eax,eax */
     be->at_f0 = jcc_fwd(e, CC_E);
@@ -3318,25 +3279,15 @@ static void emit_atomic_up(BE *be, const IRBlock *ir, int i) {
 /* IRO_ALIGN (one CPU): the alignment an exclusive, ordered or atomic access
  * must have, ahead of the probed ops it lowers to; an SP base takes the
  * SP-alignment check first. Misaligned, the interpreter runs the whole
- * instruction (jit_exec1), raising the alignment fault, and the block ends
- * whatever it did: the inline ops after this one must not run. The common
- * case is a test and a predicted-taken branch. */
+ * instruction, raising the alignment fault, and the block ends whatever it
+ * did (JSite.ends): the inline ops after this one must not run. */
 static void emit_align(BE *be, const IROp *o) {
-    Emit *e = be->e;
     materialize_flags(be);                        /* the test clobbers EFLAGS */
     int ha = ra_use(be, o->a);
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
-    rex(e, 1, 0, 0, ha); e8(e, 0xF7);             /* test ha, mask (F7 /0 id) */
-    e8(e, (u8)(0xC0 | (ha & 7))); e32(e, o->aux);
-    u8 *aligned = jcc_fwd(e, CC_E);               /* ZF=1 => aligned, proceed */
-    slow_store_dirty(be);
-    mov_rr(e, 1, RDI, R14);                       /* jit_exec1(c, pc, insn) */
-    rex(e, 1, 0, 0, RSI); e8(e, (u8)(0xB8 | RSI)); e64(e, o->imm2pc);
-    mov_ri(e, 0, RDX, (u32)o->imm);
-    ld64(e, RAX, R15, (s32)offsetof(JitEnv, helper_exec1));
-    e8(e, 0xFF); e8(e, 0xD0);                     /* call rax */
-    exit_plain(be, o->icnt);
-    fwd_here(e, aligned);
+    emit_spchk(be, o, ha);
+    test_b(be->e, ha, (u8)o->aux);
+    u8 *br = jcc_fwd(be->e, CC_NE);
+    out_site(be, br, site_here(be, JS_INSN, o));
 }
 
 static void emit_atomic_end(BE *be, const IROp *o) {
@@ -3418,74 +3369,50 @@ static void mov_zext_rax(Emit *e, unsigned szlog, int src) {
     e8(e, szlog == 0 ? 0xB6 : 0xB7);
     e8(e, (u8)(0xC0 | (RAX << 3) | (src & 7)));
 }
-static void jcc_to(Emit *e, int cc, const u8 *target) {
-    s64 rel = target - (e->rx + 6);
-    e8(e, 0x0F); e8(e, (u8)(0x80 | cc));
-    e32(e, (u32)(s32)rel);
-}
-
 #define OFF_EXCL_VALID ((s32)offsetof(CPU, excl_valid))
 #define OFF_EXCL_ADDR  ((s32)offsetof(CPU, excl_addr))
 #define OFF_EXCL_SIZE  ((s32)offsetof(CPU, excl_size))
 #define OFF_EXCL_VAL   ((s32)offsetof(CPU, excl_val))
 
-/* One IRO_ATOMIC. Fast path: align gate + D-TLB probe (write perm for
- * anything that may store) + host lock-prefixed op; the loaded/old value
- * converges in rax exactly like emit_mem's loads. Any miss/misalign re-runs
- * the instruction via jit_exec1 (which also handles the alignment fault and
- * counts the insn; the fast path bumps icount inline instead — IRO_ATOMIC
- * is not in ninsns). */
+/* One IRO_ATOMIC: the alignment test, the probe (for a write, where the
+ * instruction may store), and one host atomic operation, the loaded or old
+ * value or the status in rax until it is in dst's register. Misaligned, or
+ * anything but a D-TLB miss, the interpreter runs the instruction, and counts
+ * it: it is not in ninsns, the inline operation counts itself, last, so that
+ * one a host fault broke off has not. */
 static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
     Emit *e = be->e;
     const IROp *o = &ir->ops[i];
     unsigned kind = AT_KIND(o->aux), szlog = AT_SZL(o->aux);
     unsigned sz = 1u << szlog;
-    int is_load_kind = (kind == AT_LDX || kind == AT_LDAR);
-    int need = is_load_kind ? 1 /*PTE_R*/ : 2 /*PTE_W*/;
-    int uses_b = !(kind == AT_LDX || kind == AT_LDAR);
+    const int load = kind == AT_LDX || kind == AT_LDAR;
 
     materialize_flags(be);
-    int hb = uses_b ? ra_use(be, o->b) : -1;
-    int hs = (kind == AT_CAS) ? ra_use(be, o->cc) : -1;
-    int ha = ra_use(be, o->a);
-    /* Ahead of the probe and the alignment gate: an SP base takes the
-     * SP-alignment check first, as in the interpreter. */
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
-    mov_rr(e, 1, RSI, ha);                       /* va (no offset forms) */
-
-    u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL, *slow3 = NULL;
+    int hb = load ? -1 : ra_use(be, o->b);
+    int hs = kind == AT_CAS ? ra_use(be, o->cc) : -1;
+    int ha = ra_use(be, o->a);                   /* no offset forms */
+    emit_spchk(be, o, ha);
+    int hd = o->dst == VREG_ZERO ? -1 : ra_map_clean(be, o->dst);
+    JSite *s = site_here(be, JS_INSN, o);
+    if (hd >= 0) be->dirty[o->dst] = 1;          /* behind the site, whichever way */
     if (UNLIKELY(be->env->slowmem)) {
-        slow0 = jmp_fwd(e);
-    } else {
-        if (sz > 1) {                            /* alignment gate */
-            e8(e, 0x40); e8(e, 0xF6); e8(e, 0xC6); e8(e, (u8)(sz - 1));
-            slow1 = jcc_fwd(e, CC_NE);           /* test sil, sz-1 ; jnz */
-        }
-        mov_rr(e, 1, RAX, RSI);                  /* aligned: never crosses */
-        alu_ri32(e, 1, 4, RAX, 0xFFFFF000u);     /* page address */
-        op_rm(e, 1, 0x0B, RAX, R15,              /* | the tag's low bits */
-              (s32)offsetof(JitEnv, dtlb_ctxgen));
-        dtlb_index(be, RCX, RSI);
-        op_rm(e, 1, 0x03, RCX, R15, (s32)offsetof(JitEnv, dtlb));
-        op_rm(e, 1, 0x39, RAX, RCX, 0);
-        slow2 = jcc_fwd(e, CC_NE);
-        ld64(e, RDX, RCX, 8);
-        e8(e, 0xF6); e8(e, 0xC2); e8(e, (u8)need);
-        slow3 = jcc_fwd(e, CC_E);
-        alu_ri32(e, 1, 4, RDX, 0xFFFFF000u);     /* host page */
-        mov_rr(e, 0, RAX, RSI);
-        alu_ri32(e, 0, 4, RAX, 0xfff);
-        op_rr(e, 1, 0x01, RAX, RDX);             /* rdx = host ptr */
+        out_site(be, jmp_fwd(e), s);
+        s->fast = s->done = cache_off(be);
+        return;
     }
-
-    /* fast path retires unconditionally from here */
-    u32 fix_fast = cache_off(be);
-    icount_add(be, 1);
+    if (sz > 1) {
+        test_b(e, ha, (u8)(sz - 1));
+        out_site(be, jcc_fwd(e, CC_NE), s);
+    }
+    u8 *br = emit_probe(be, ha, 0, 1, !load);    /* aligned: in one page */
+    out_add(be, br, s, miss_stub(be, !load));
+    s->fast = cache_off(be);
+    op_rr(e, 1, 0x01, ha, RDX);                  /* rdx = the host address */
 
     switch (kind) {
         case AT_LDX:
             ld_zext_rdx(e, szlog);
-            st64(e, RSI, R14, OFF_EXCL_ADDR);
+            st64(e, ha, R14, OFF_EXCL_ADDR);
             st_imm_r14(e, OFF_EXCL_SIZE, sz);
             st64(e, RAX, R14, OFF_EXCL_VAL);
             st_imm32_r14(e, OFF_EXCL_VALID, 1);
@@ -3496,7 +3423,7 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
             e8(e, 0);                            /* cmp dword [r14+..], 0 */
             u8 *f1 = jcc_fwd(e, CC_E);
             ld64(e, RAX, R14, OFF_EXCL_ADDR);
-            op_rr(e, 1, 0x39, RSI, RAX);         /* cmp rax, rsi */
+            op_rr(e, 1, 0x39, ha, RAX);          /* cmp rax, ha */
             u8 *f2 = jcc_fwd(e, CC_NE);
             ld64(e, RAX, R14, OFF_EXCL_SIZE);
             alu_ri32(e, 1, 7, RAX, sz);          /* cmp rax, sz */
@@ -3575,7 +3502,7 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
             ld_zext_rdx(e, szlog);               /* rax = expected (zext) */
             const u8 *loop = e->rx;
             if (sgn) {
-                mov_sext_r(e, szlog, RSI, RAX);  /* va in rsi is dead here */
+                mov_sext_r(e, szlog, RSI, RAX);
                 mov_sext_r(e, szlog, RCX, hb);
                 op_rr(e, 1, 0x39, RCX, RSI);     /* cmp rsi, rcx */
             } else {
@@ -3594,34 +3521,9 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
             mem_op_rdx(e, szlog, 1, 0xB1, hb);
             break;                               /* old in rax (still zext) */
     }
-    u8 *done = jmp_fwd(e);
-
-    /* ---- slow path: re-run the insn in the interpreter ---- */
-    fwd_here(e, slow0);
-    fwd_here(e, slow1);
-    fwd_here(e, slow2);
-    fwd_here(e, slow3);
-    be_fixup_add(be->env, fix_fast, cache_off(be));
-    slow_store_dirty(be);
-    mov_rr(e, 1, RDI, R14);                      /* jit_exec1(c, pc, insn) */
-    rex(e, 1, 0, 0, RSI); e8(e, (u8)(0xB8 | RSI)); e64(e, o->imm2pc);
-    mov_ri(e, 0, RDX, (u32)o->imm);
-    ld64(e, RAX, R15, (s32)offsetof(JitEnv, helper_exec1));
-    e8(e, 0xFF); e8(e, 0xD0);
-    op_rr(e, 0, 0x85, RAX, RAX);
-    u8 *ok = jcc_fwd(e, CC_E);
-    exit_plain(be, o->icnt);
-    fwd_here(e, ok);
-    slow_reload_clobbered(be);
-    if (o->dst != VREG_ZERO)
-        ld_home(be, RAX, o->dst);                /* exec_a64 committed it */
-    fwd_here(e, done);
-
-    if (o->dst != VREG_ZERO) {
-        int hd = ra_def(be, o->dst);
-        mov_rr(e, 1, hd, RAX);
-    }
-    be->fl = FL_MEM;
+    if (hd >= 0) mov_rr(e, 1, hd, RAX);
+    icount_add(be, 1);
+    s->done = cache_off(be);
 }
 
 static void emit_atomic(BE *be, const IRBlock *ir, int i) {
@@ -3652,11 +3554,10 @@ int be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
     b->in_head = ~0u;
 
     /* safepoint: the hot entry is just cmp+jcc; the exit body sits after
-     * the block's last op (cold, out of the decoder's way). c->pc must be
-     * restored to the block's start on that path: a direct chain jump into
-     * this block bypassed the predecessor's exit-stub pc write, so c->pc
-     * is stale on entry — emu_loop needs the true resume pc to deliver
-     * the pending signal / dispatch correctly. */
+     * the block's last op (cold, out of the decoder's way). It says which
+     * block it left at the entry of, for the dispatcher to set c->pc, which
+     * no jump from block to block does: the run loop delivers the pending
+     * signal, or resumes, at that pc. */
     op_rm(e, 0, 0x83, 7, R15, (s32)offsetof(JitEnv, interrupt));
     e8(e, 0x00);                                  /* the imm8 of 83 /7 */
     u8 *cold = jcc_fwd(e, CC_NE), *cold2 = NULL;
@@ -3674,11 +3575,11 @@ int be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
         i += emit_op(&be, ir, i);
 
     if (e->overflow) return -1;
+    emit_outs(&be);
     fwd_here(e, cold);
     if (cold2) fwd_here(e, cold2);
-    mov_ri(e, 1, RAX, b->pc);
-    st64(e, RAX, R14, OFF_PC);
-    exit_plain(&be, 0);
+    mov_ri(e, 0, RAX, JIT_EXIT_ENTRY | (u32)(b - env->arena));
+    jmp_to(e, env->epilogue_rx);
     return e->overflow ? -1 : 0;
 }
 
@@ -3687,18 +3588,10 @@ static void emit_call1(BE *be, const IROp *o) {
     sync_all(be);
     materialize_flags(be);
     invalidate_all(be);
-    mov_rr(e, 1, RDI, R14);                       /* arg0 = CPU* */
-    rex(e, 1, 0, 0, RSI); e8(e, 0xB8 | RSI); e64(e, o->imm);   /* movabs rsi */
-    mov_ri(e, 0, RDX, o->aux);                    /* insn word */
-    ld64(e, RAX, R15,
-         o->w ? (s32)offsetof(JitEnv, helper_exec1_ic)
-              : (s32)offsetof(JitEnv, helper_exec1));
-    e8(e, 0xFF); e8(e, 0xD0);                     /* call rax */
-    op_rr(e, 0, 0x85, RAX, RAX);                  /* test eax, eax */
-    u8 *cont = jcc_fwd(e, CC_E);
-    exit_plain(be, o->icnt);
-    fwd_here(e, cont);
-    be->fl = FL_MEM;
+    const JSite *s = site_here(be, JS_CALL, o);
+    mov_ri(e, 0, RSI, (u64)(s - be->env->sites));
+    if (o->w) jmp_to(e, be->env->last1_rx);
+    else      call_to(e, be->env->call1_rx);
 }
 
 /* Emits ir->ops[i]; returns how many IR ops were consumed (terminal
@@ -3915,6 +3808,11 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             if (o->imm) shift_ri(e, w, n[o->op - IRO_LSLI], hd,
                                  (unsigned)o->imm);
             else if (!w) mov_rr(e, 0, hd, hd);    /* no operation: extend */
+            break;
+        }
+        case IRO_SXT: {
+            int ha = ra_use(be, o->a);
+            movsx_rr(e, w, (unsigned)o->imm, ra_def(be, o->dst), ha);
             break;
         }
         case IRO_LSLV: case IRO_LSRV: case IRO_ASRV: case IRO_RORV: {
@@ -4233,41 +4131,37 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             sync_exit(be);
             materialize_flags(be);
             int ha = ra_use(be, o->a);
-            mov_rr(e, 1, RAX, ha);
-            st64(e, RAX, R14, OFF_PC);
+            const s32 jc = (s32)offsetof(JitEnv, jcache);
+            int key = RDX;
             icount_add(be, o->icnt);
-            /* rcx = &env->jcache[(pc >> 2) & mask], the scaling by the entry's
-             * 16 bytes and the pc's >> 2 in one shift */
-            mov_rr(e, 0, RCX, RAX);
+            mov_rr(e, 1, RDX, ha);                /* what jc_miss_rx stores */
+            /* rcx = the offset of jcache[(pc >> 2) & mask], the scaling by the
+             * entry's 16 bytes and the pc's >> 2 in one shift */
+            mov_rr(e, 0, RCX, RDX);
             shift_ri(e, 0, 4, RCX, 4 - 2);
             alu_ri32(e, 0, 4, RCX, (JIT_JC_SIZE - 1) << 4);
-            rex(e, 1, RCX, RCX, R15);             /* lea rcx, [r15+rcx+off] */
-            e8(e, 0x8D);
-            e8(e, (u8)(0x84 | ((RCX & 7) << 3)));
-            e8(e, (u8)(((RCX & 7) << 3) | (R15 & 7)));
-            e32(e, (u32)offsetof(JitEnv, jcache));
             if (be->sys) {
-                /* rax = key = (pc << 3) | env->ctx (pc is already stored to
-                 * c->pc above, so rax is free to clobber; must match
-                 * jit_tag); in user mode the key is the pc */
+                /* the key is (pc << 3) | env->ctx, as jit_tag has it; in user
+                 * mode it is the pc */
+                key = RAX;
+                mov_rr(e, 1, RAX, RDX);
                 shift_ri(e, 1, 4, RAX, 3);
                 op_rm(e, 1, 0x0B, RAX, R15, (s32)offsetof(JitEnv, ctx));
             }
-            op_rm(e, 1, 0x3B, RAX, RCX, 0);       /* cmp rax, [rcx] */
+            rex(e, 1, key, RCX, R15);             /* cmp key, [r15+rcx+jcache] */
+            e8(e, 0x3B);
+            sib_rm(e, key, R15, RCX, jc);
             jcc_to(e, CC_NE, be->env->jc_miss_rx);
-            ld64(e, RCX, RCX, 8);
-            e8(e, 0xFF); e8(e, 0xE1);             /* jmp rcx */
+            rex(e, 0, 0, RCX, R15);               /* jmp [r15+rcx+jcache+8] */
+            e8(e, 0xFF);
+            sib_rm(e, 4, R15, RCX, jc + (s32)offsetof(struct JCEnt, code));
             break;
         }
-        case IRO_LD: case IRO_ST: {
+        case IRO_LD: case IRO_ST: case IRO_LDV: case IRO_STV: {
             int k = fuse_enabled() ? jit_mem_run_len(ir, i) : 1;
-            if (k >= 2) { emit_mem_run(be, ir, i, k); return k; }
-            emit_mem(be, ir, i);
-            break;
+            emit_mem(be, ir, i, k);
+            return k;
         }
-        case IRO_LDV: case IRO_STV:
-            emit_mem(be, ir, i);
-            break;
         case IRO_ATOMIC:
             emit_atomic(be, ir, i);
             break;
@@ -4322,9 +4216,9 @@ void be_patch_chain(JitEnv *env, JBlock *b, int slot, const u8 *target_rx) {
 
 void be_unpatch_chain(JitEnv *env, JBlock *b, int slot) {
     u8 *site_rw = env->cache_rw + (b->code - env->cache_rx) + b->exit_off[slot];
-    site_rw[0] = 0x48;                            /* movabs rax, exit_pc */
-    site_rw[1] = 0xB8;
-    memcpy(site_rw + 2, &b->exit_pc[slot], 8);
+    const u32 eid = exit_id(env, b, slot);
+    site_rw[0] = 0xB8;                            /* mov eax, eid */
+    memcpy(site_rw + 1, &eid, 4);
     b->patched[slot] = 0;
 }
 

@@ -60,15 +60,15 @@ static void lp_record(u64 va, unsigned blk_shift) {
  * full memset of the 4096-entry TLB was ~14% of boot time. */
 static void mmu_tlb_flush_all(CPU *c) {
     CpuEngine *e = &c->eng;
-    ++g_tlb_gen;
-    if ((g_tlb_gen & 0x3ff) == 0) {
+    if ((++g_tlb_gen & 0x3ff) == 0) {
         /* The D-TLB tag holds only 10 generation bits: purge on slice wrap so
          * an entry from 1024 flushes ago cannot alias the new generation. */
         memset(e->dtlb, 0, (size_t)(e->dtlb_mask + 1) * sizeof *e->dtlb);
-        if (g_tlb_gen == 0) {           /* full u32 wrap: purge the TLB too */
+        if (g_tlb_gen == 0)             /* full u32 wrap: purge the TLB too */
             memset(tlb, 0, sizeof(tlb));
-            g_tlb_gen = 1;
-        }
+        /* And go on to the next: with these ten bits zero, page 0's tag at
+         * EL1 with the MMU off would be 0, a cleared entry's. */
+        ++g_tlb_gen;
     }
     e->genbits = (u64)(g_tlb_gen & 0x3ff) << 2;   /* the tags fills now carry */
     cpu_refresh_dtlb_ctx(c);     /* ...and an SCTLR_EL1 write's M bit */
@@ -81,11 +81,9 @@ static void mmu_tlb_flush_page(CPU *c, u64 va) {
     if ((VA_NOTAG(va) & lp_mask) == lp_base) { mmu_tlb_flush_all(c); return; }
     /* One direct-mapped slot per structure can hold this page: clear by index,
      * no tag compare (a TBI-tagged fill of the same page carries a different
-     * tag; evicting an unrelated collider is just a refill). A zeroed D-TLB
-     * entry has no R/W bits, so it can never fast-path. */
+     * tag; evicting an unrelated collider is just a refill). */
     tlb[tlb_idx(va)].valid = 0;
-    DTlbEnt *de = dtlb_ent(c, va);
-    de->tag = 0; de->pte = 0;
+    *dtlb_ent(c, va) = (DTlbEnt){ { 0 } };
     c->eng.fetch[0].host = c->eng.fetch[1].host = NULL;
     c->eng.code_epoch++;
 }
@@ -210,9 +208,11 @@ static unsigned walk(CPU *c, u64 va, u64 *pa_page, u8 *ap, u8 *uxn, u8 *pxn,
     return FSC_TRANS_L3;
 }
 
-bool mmu_translate(CPU *c, u64 va, AccType acc, u64 *pa_out) {
+/* The physical address of va for an access `acc` at the current privilege,
+ * through the TLB. Returns the fault status, 0 for none; raises nothing. */
+static unsigned mmu_lookup(CPU *c, u64 va, AccType acc, u64 *pa_out) {
     /* MMU off -> identity map. SCTLR_EL1.M is bit 0. */
-    if ((c->sctlr[1] & 1) == 0) { *pa_out = va; return true; }
+    if ((c->sctlr[1] & 1) == 0) { *pa_out = va; return 0; }
 
     unsigned i = tlb_idx(va);
     TLBEntry *e = &tlb[i];
@@ -225,7 +225,7 @@ bool mmu_translate(CPU *c, u64 va, AccType acc, u64 *pa_out) {
         && e->el0 == el0
         && perm_ok_el(acc, e->ap, e->uxn, e->pxn, el0)) {
         *pa_out = e->pa_page | (va & 0xfff);
-        return true;
+        return 0;
     }
 
     /* Either a TLB miss, or a hit whose cached permissions deny this access.
@@ -241,22 +241,27 @@ bool mmu_translate(CPU *c, u64 va, AccType acc, u64 *pa_out) {
     u64 pa_page; u8 ap, uxn, pxn;
     unsigned blk_shift = 0;
     unsigned fsc = walk(c, va, &pa_page, &ap, &uxn, &pxn, NULL, NULL, &blk_shift);
-    if (fsc) { raise_abort(c, va, acc, fsc); return false; }
+    if (fsc) return fsc;
     if (blk_shift) lp_record(va, blk_shift);   /* caching a block fragment */
 
     e->valid = 1; e->gen = g_tlb_gen; e->va_page = page; e->pa_page = pa_page;
     e->ap = ap; e->uxn = uxn; e->pxn = pxn; e->el0 = el0;
 
-    if (!perm_ok_el(acc, ap, uxn, pxn, el0)) { raise_abort(c, va, acc, FSC_PERM_L3); return false; }
+    if (!perm_ok_el(acc, ap, uxn, pxn, el0)) return FSC_PERM_L3;
     *pa_out = pa_page | (va & 0xfff);
-    return true;
+    return 0;
+}
+
+bool mmu_translate(CPU *c, u64 va, AccType acc, u64 *pa_out) {
+    unsigned fsc = mmu_lookup(c, va, acc, pa_out);
+    return !fsc || raise_abort(c, va, acc, fsc);
 }
 
 /* ---------- typed accesses ---------- */
 
 /* Insert a D-TLB entry for a RAM page the slow path just accessed. Fill-on-
  * slow-path-only is load-bearing: a write that misses (or hits an entry
- * without W) always reaches mmu_translate, whose deny-triggered re-walk
+ * without W) always reaches mmu_lookup, whose deny-triggered re-walk
  * observes in-place RO->RW descriptor upgrades (the COW contract above), and
  * the refill then grants W. Watchpoint runs keep every access on the slow
  * path so the ARM64EMU_WATCH/ARM64EMU_VAW hooks in mem_write/phys_write still see them. */
@@ -265,20 +270,24 @@ static void dtlb_fill(CPU *c, u64 va, u64 pa) {
     Machine *m = c->m;
     u64 pa_page = pa & ~0xfffULL;
     if (pa_page < m->ram_base || pa_page - m->ram_base >= m->ram_size) return;
-    u64 r = DTLB_R, w = DTLB_W;
+    bool r = true, w = true;
     if (c->sctlr[1] & 1) {
         TLBEntry *t = &tlb[tlb_idx(va)];   /* just filled/validated for va */
         if (t->va_page != (va & ~0xfffULL) || t->el0 != acc_el0(c)) return;
-        r = perm_ok(c, ACC_READ,  t->ap, t->uxn, t->pxn) ? DTLB_R : 0;
-        w = perm_ok(c, ACC_WRITE, t->ap, t->uxn, t->pxn) ? DTLB_W : 0;
+        r = perm_ok(c, ACC_READ,  t->ap, t->uxn, t->pxn);
+        w = perm_ok(c, ACC_WRITE, t->ap, t->uxn, t->pxn);
     }
     if (g_jit_code_bitmap && w) {
         u64 pfn = (pa_page - m->ram_base) >> 12;
-        if (g_jit_code_bitmap[pfn >> 3] & (1u << (pfn & 7))) w = 0;
+        if (g_jit_code_bitmap[pfn >> 3] & (1u << (pfn & 7))) w = false;
     }
     DTlbEnt *de = dtlb_ent(c, va);
-    de->tag = dtlb_tag(c, va);
-    de->pte = (u64)(uintptr_t)(m->ram + (pa_page - m->ram_base)) | r | w;
+    const u64 tag = dtlb_tag(c, va);
+    de->w[DTLB_R] = r ? tag : 0;
+    de->w[DTLB_W] = w ? tag : 0;
+    de->w[DTLB_X] = 0;                  /* fetches have a cache of their own */
+    de->w[DTLB_ADD] = (u64)(uintptr_t)(m->ram + (pa_page - m->ram_base))
+                      - (va & ~0xfffULL);
 }
 
 static bool mmu_read_slow(CPU *c, u64 va, unsigned size, u64 *out) {
@@ -450,6 +459,15 @@ static void *mmu_host_ptr_slow(CPU *c, u64 va, unsigned size, AccType acc) {
     return NULL;
 }
 
+/* dtlb_fill caches what it may: not a device's page, nor, for a store, one
+ * that holds translated code. */
+static void *mmu_dtlb_refill(CPU *c, u64 va, AccType acc) {
+    u64 pa;
+    if (mmu_lookup(c, va, acc, &pa)) return NULL;
+    dtlb_fill(c, va, pa);
+    return dtlb_hit(c, va, 1, acc == ACC_WRITE ? DTLB_W : DTLB_R);
+}
+
 /* What the shared core asks of this machine (cpu.h, CpuOps). */
 static const CpuOps system_ops = {
     .exception_take = exception_vector,
@@ -459,6 +477,7 @@ static const CpuOps system_ops = {
     .write128_slow  = mmu_write128_slow,
     .ifetch_slow    = mmu_ifetch_slow,
     .host_ptr_slow  = mmu_host_ptr_slow,
+    .dtlb_refill    = mmu_dtlb_refill,
     .tlb_flush_all  = mmu_tlb_flush_all,
     .tlb_flush_page = mmu_tlb_flush_page,
     .at_s1          = mmu_at_s1,

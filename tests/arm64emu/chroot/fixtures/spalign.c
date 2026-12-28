@@ -10,7 +10,9 @@
  * marker, then runs the one access at a global label. It runs 200 times with
  * off = 0 first, so the access is in translated and predecoded code, then with
  * off = 8; then 10 times aligned again and a second time misaligned, from code
- * that has already faulted once. The handler checks the frame against what
+ * that has already faulted once. In the step cases SP is aligned for an access
+ * just before that one, for a translator that has seen it to be and needs to
+ * notice the step away. The handler checks the frame against what
  * the kernel gives: the PC of the access, SP as it was before it (no
  * writeback), si_addr = that SP, the marker set before the access committed,
  * its own stack 16-byte aligned, and arm64_notify_die's fault record:
@@ -73,6 +75,13 @@ CASE(stlr,     "", "stlr x1, [sp]")
 CASE(ldadd,    "", "ldadd x1, x2, [sp]")
 CASE(cas,      "", "cas x1, x2, [sp]")
 CASE(ldapur,   "", "ldapur x1, [sp, #8]")
+/* Fault: aligned an instruction ago (not with off = 0, where it would not be). */
+CASE(stepimm,  "    cbz x0, 1f\n    add sp, sp, #8\n    ldr x2, [sp]\n"
+               "    sub sp, sp, #8\n1:\n", "ldr x1, [sp, #8]")
+CASE(steppost, "    cbz x0, 1f\n    add sp, sp, #8\n    ldr x2, [sp], #-8\n1:\n",
+               "str x1, [sp, #8]")
+CASE(stepreg,  "    cbz x0, 1f\n    mov x3, sp\n    add sp, sp, #8\n    ldr x2, [sp]\n"
+               "    mov sp, x3\n1:\n", "ldp x1, x2, [sp]")
 /* No fault: prefetches, another base, an aligned SP (rounded down by the setup)
  * at an unaligned address. */
 CASE(prfm,     "", "prfm pldl1keep, [sp]")
@@ -89,6 +98,7 @@ static const struct Case cases[] = {
     E(ldrreg), E(ldp), E(stppre), E(ldppost), E(run),
     E(ldrq), E(strd), E(ldrqpre), E(ldpq), E(stpd), E(ld1), E(st1lane),
     E(ldxr), E(ldar), E(stlr), E(ldadd), E(cas), E(ldapur),
+    E(stepimm), E(steppost), E(stepreg),
     E(prfm), E(prfmreg), E(prfum), E(xbase), E(unalva),
 };
 

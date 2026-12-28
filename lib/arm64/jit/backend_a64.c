@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright 2026 Sylirre */
 /* AArch64 code generator (same-ISA host). Conventions in generated code:
- *   x27 = JitEnv*, x28 = CPU*        (callee-saved, survive helper calls)
- *   x16/x17                          emitter scratch (IP0/IP1)
+ *   x27 = JitEnv*, x28 = CPU*, x29 = the CPU's D-TLB
+ *   x0-x4, x16, x17                  emitter scratch, never allocated
  *   x19-x26, x9-x15                  allocatable pool (guest values)
+ *   x18                              the platform's, never touched
+ * Nothing but the common case of an op is where the op is: the rest is behind
+ * the block's last op (emit_outs), in stubs the blocks share (be_emit_thunks),
+ * and leaves the register caches as they are (jit_priv.h, "sites").
  *
  * Guest NZCV maps 1:1 onto host NZCV: S-ops emit native ADDS/SUBS/ANDS and
  * consumers use native B.cond/CSEL/CCMP. Because MRS reads NZCV without
@@ -33,6 +37,8 @@ enum { FL_MEM, FL_HOST };
 static const u8 pool[] = { 19, 20, 21, 22, 23, 24, 25, 26,
                            9, 10, 11, 12, 13, 14, 15 };
 #define POOL_N ((int)sizeof pool)
+_Static_assert(sizeof pool == JIT_GPOOL, "JSite.g has an entry for each");
+#define XZR 31u                 /* as a data-processing or stored register */
 #define HREG_N 32
 
 #define OFF_X(n)   ((s32)(offsetof(CPU, x) + 8 * (n)))
@@ -65,6 +71,7 @@ typedef struct BE {
     u8  vh2v[32];               /* 32 = free */
     u8  vdirty[32];
     u32 vlru[32];
+    u32 nout;                   /* env->out: the branches to emit_outs */
 } BE;
 
 /* The D-TLB's index width (mem.h): the table belongs to the CPU this cache
@@ -99,11 +106,6 @@ static u8 *bcond_fwd(Emit *e, unsigned cond) {
     ei(e, 0x54000000u | cond);
     return p;
 }
-static u8 *tbz_fwd(Emit *e, unsigned rt, unsigned bit) {   /* bit < 32 */
-    u8 *p = e->rw;
-    ei(e, 0x36000000u | (bit << 19) | rt);
-    return p;
-}
 static void fwd_here(Emit *e, u8 *p) {
     if (!p || e->overflow) return;
     u32 insn;
@@ -127,6 +129,10 @@ static u32 enc_ldstp64(int load, int mode, unsigned rt, unsigned rt2,
     u32 base = mode == 1 ? 0xA9800000u : mode == 2 ? 0xA8800000u : 0xA9000000u;
     return base | (load ? 0x00400000u : 0) | ((((u32)(imm_bytes / 8)) & 0x7f) << 15) |
            (rt2 << 10) | (rn << 5) | rt;
+}
+static u32 enc_ldstpq(int load, unsigned qt, unsigned qt2, unsigned rn, unsigned off) {
+    return 0xAD000000u | ((u32)load << 22) | ((off / 16) << 15) | (qt2 << 10) |
+           (rn << 5) | qt;
 }
 static u32 enc_ldr(unsigned size, unsigned rt, unsigned rn, unsigned off) {
     return (size == 3 ? 0xF9400000u : 0xB9400000u) | ((off >> size) << 10) |
@@ -157,8 +163,42 @@ static u32 enc_blr(unsigned rn) { return 0xD63F0000u | (rn << 5); }
 static u32 enc_b(s64 off) { return 0x14000000u | (((u32)(off >> 2)) & 0x03FFFFFFu); }
 
 static void b_to(Emit *e, const u8 *target) { ei(e, enc_b(target - e->rx)); }
+static void bl_to(Emit *e, const u8 *target) { ei(e, 0x80000000u | enc_b(target - e->rx)); }
+static void cbz_to(Emit *e, int w, unsigned rt, const u8 *target) {
+    ei(e, ((u32)w << 31) | 0x34000000u |
+          ((((u32)((target - e->rx) >> 2)) & 0x7FFFFu) << 5) | rt);
+}
+static void cbnz_to(Emit *e, int w, unsigned rt, const u8 *target) {
+    ei(e, ((u32)w << 31) | 0x35000000u |
+          ((((u32)((target - e->rx) >> 2)) & 0x7FFFFu) << 5) | rt);
+}
 
-/* Load an arbitrary 64-bit immediate into rd (2-5 insns, movz/movn based). */
+/* v as a bitmask immediate, N:immr:imms where the instructions have them: a
+ * rotated run of ones, repeated over the register. What an immediate of the
+ * guest's own logical instructions always is. False for any other. */
+static int enc_bitmask(int w, u64 v, u32 *field) {
+    if (!w) v = (u32)v | v << 32;
+    if (!v || !~v) return 0;
+    unsigned size = 64;                           /* of what repeats */
+    while (size > 2) {
+        const unsigned half = size / 2;
+        if (((v >> half) ^ v) & ((1ULL << half) - 1)) break;
+        size = half;
+    }
+    const u64 mask = ~0ULL >> (64 - size);
+    v &= mask;
+    const unsigned ones = (unsigned)__builtin_popcountll(v);
+    /* how far a run at the bottom is rotated right to give v */
+    const unsigned immr = v & 1 ? ones - (unsigned)__builtin_ctzll(~v)
+                                : size - (unsigned)__builtin_ctzll(v);
+    const u64 run = (1ULL << ones) - 1;
+    if ((immr ? (run >> immr | run << (size - immr)) & mask : run) != v) return 0;
+    *field = ((u32)(size == 64) << 22) | (immr << 16) |
+             ((((0u - size * 2) & 0x3f) | (ones - 1)) << 10);
+    return 1;
+}
+
+/* Load an arbitrary 64-bit immediate into rd, not 31 (1-4 insns). */
 static void emit_imm64(Emit *e, unsigned rd, u64 v) {
     int neg = 0;
     u64 probe = v;
@@ -167,6 +207,11 @@ static void emit_imm64(Emit *e, unsigned rd, u64 v) {
         u64 c = (probe >> (16 * hw)) & 0xffff;
         if (c) nz++;
         if (c != 0xffff) nf++;
+    }
+    u32 field;
+    if (nz > 1 && nf > 1 && enc_bitmask(1, v, &field)) {
+        ei(e, 0xB2000000u | field | (31u << 5) | rd);   /* orr rd, xzr, #v */
+        return;
     }
     if (nf < nz) neg = 1;
     int first = 1;
@@ -196,11 +241,14 @@ static void emit_imm64(Emit *e, unsigned rd, u64 v) {
     }
     if (first) ei(e, enc_movz(1, rd, 0, 0));       /* v == 0 or all-ones */
 }
+/* The same for a small number: a site's, an exit's. */
+static void emit_imm32(Emit *e, unsigned rd, u32 v) {
+    ei(e, enc_movz(0, rd, v & 0xffff, 0));
+    if (v >> 16) ei(e, enc_movk(0, rd, v >> 16, 1));
+}
 
-/* Offset of the emission cursor from the code-cache base, for the bus-fault
- * fixup table (be_fixup_add, jit_priv.h): a host SIGBUS inside an inline
- * access resumes at that access's slow path. */
-static u32 cache_off(BE *be) {
+/* Offset of the emission cursor from the code-cache base (JSite). */
+static u32 cache_off(const BE *be) {
     return (u32)(be->e->rx - be->env->cache_rx);
 }
 
@@ -267,9 +315,9 @@ static int ra_def(BE *be, int v) {
     be->lru[h] = ++be->stamp;
     return h;
 }
-/* Map without defining: keeps (or gets) a clean state so a bail-path
- * slow_store_dirty never stores a not-yet-written value (fused mem runs
- * pre-map their load destinations outside the branch). */
+/* A register for v, its value not loaded: whoever maps it writes it. Until it
+ * says so (dirty), the register is one whose home is up to date, or, dirty
+ * already, holds the value from before. */
 static int ra_map_clean(BE *be, int v) {
     int h = be->v2h[v];
     if (h < 0) {
@@ -281,12 +329,29 @@ static int ra_map_clean(BE *be, int v) {
     be->lru[h] = ++be->stamp;
     return h;
 }
+/* Where register 31 is the zero register, not SP: that for VREG_ZERO. */
+static unsigned ra_src(BE *be, int v) {
+    return v == VREG_ZERO ? XZR : (unsigned)ra_use(be, v);
+}
+static unsigned ra_dst(BE *be, int v) {
+    return v == VREG_ZERO ? XZR : (unsigned)ra_def(be, v);
+}
 
 static void vra_sync_all(BE *be);
 static void vra_inval_all(BE *be);
 static void sync_all(BE *be) {
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0 && be->dirty[v]) { v_store(be, v); be->dirty[v] = 0; }
+    _Static_assert(offsetof(CPU, x) + 8 * 29 <= 504, "within STP's reach");
+    for (int v = 0; v < VREG_N; v++) {
+        if (be->v2h[v] < 0 || !be->dirty[v]) continue;
+        be->dirty[v] = 0;
+        if (v < 30 && be->v2h[v + 1] >= 0 && be->dirty[v + 1]) {   /* two at a time */
+            ei(be->e, enc_ldstp64(0, 0, (unsigned)be->v2h[v], (unsigned)be->v2h[v + 1],
+                                  28, OFF_X(v)));
+            be->dirty[++v] = 0;
+        } else {
+            v_store(be, v);
+        }
+    }
     vra_sync_all(be);
 }
 static void invalidate_all(BE *be) {
@@ -295,31 +360,63 @@ static void invalidate_all(BE *be) {
     vra_inval_all(be);
 }
 
-/* Caller-saved pool regs (x9-x15) don't survive a C call. A memory-op slow
- * path stores every dirty mapped vreg before its call (dirty bits kept: the
- * fast path never ran those stores) and reloads the caller-saved-mapped ones
- * after, so both paths converge on the same allocator state. The
- * callee-saved half (x19-x26) stays resident. */
-static int is_caller_saved(int h) { return h >= 9 && h <= 15; }
+/* ---- sites (jit_priv.h) ---- */
 
-/* V-register cache counterparts (defined after the q-load/store encoders). */
-static void vra_sync_all(BE *be);
-static void vra_inval_all(BE *be);
-static void vra_slow_store_dirty(BE *be);
-static void vra_slow_reload_all(BE *be);
-static void vra_spill(BE *be, unsigned vn);
-static void vra_flush(BE *be, unsigned vn);
-
-static void slow_store_dirty(BE *be) {
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0 && be->dirty[v]) v_store(be, v);
-    vra_slow_store_dirty(be);
+/* The guest's registers are where they are now when site s is reached. */
+#define VXPOOL_LO 18
+#define VXPOOL_HI 29
+_Static_assert(VXPOOL_HI + 1 - VXPOOL_LO == JIT_VPOOL, "JSite.v has an entry for each");
+static void site_regs(const BE *be, JSite *s) {
+    for (int i = 0; i < POOL_N; i++) {
+        const unsigned v = be->h2v[pool[i]];
+        if (v != VREG_N) s->g[i] = (u8)(v | (be->dirty[v] ? JS_DIRTY : 0));
+    }
+    for (int i = 0; i < JIT_VPOOL; i++) {
+        const unsigned v = be->vh2v[VXPOOL_LO + i];
+        if (v != 32) s->v[i] = (u8)(v | (be->vdirty[v] ? JS_DIRTY : 0));
+    }
 }
-static void slow_reload_clobbered(BE *be) {
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0 && is_caller_saved(be->v2h[v]))
-            v_load_into(be, v, be->v2h[v]);
-    vra_slow_reload_all(be);                     /* v18-29: caller-saved */
+/* A site of op o that has no access of its own, and goes on from here. */
+static JSite *site_here(BE *be, int kind, const IROp *o) {
+    JSite *s = jit_site_new(be->env, kind, o);
+    site_regs(be, s);
+    s->fast = s->done = cache_off(be);
+    return s;
+}
+
+/* The branch br, taken, is for site s and `stub`. */
+static void out_add(BE *be, u8 *br, const JSite *s, const u8 *stub) {
+    be->env->out[be->nout++] =
+        (JOut){ .br = br, .stub = stub, .site = (u32)(s - be->env->sites) };
+}
+static void out_site(BE *be, u8 *br, const JSite *s) {
+    out_add(be, br, s, be->env->site_rx);
+}
+/* The miss stub for an access here: whether the V cache is in use says how
+ * much it has to save. */
+static const u8 *miss_stub(const BE *be, int store) {
+    int vec = 0;
+    for (int h = VXPOOL_LO; h <= VXPOOL_HI; h++) vec |= be->vh2v[h] != 32;
+    return be->env->miss_rx[store][vec];
+}
+
+/* Behind the last op: what the branches out of the way go to. A miss stub
+ * comes back, and the access goes on; the site stub goes where the runtime
+ * says. */
+static void emit_outs(BE *be) {
+    Emit *e = be->e;
+    const JitEnv *env = be->env;
+    for (u32 i = 0; i < be->nout && !e->overflow; i++) {
+        const JOut *o = &env->out[i];
+        fwd_here(e, o->br);
+        emit_imm32(e, 2, o->site);
+        if (o->stub == env->site_rx) {
+            b_to(e, o->stub);
+        } else {
+            bl_to(e, o->stub);
+            b_to(e, env->cache_rx + env->sites[o->site].fast);
+        }
+    }
 }
 
 /* ---- flags ---- */
@@ -370,6 +467,7 @@ static int flags_next_use(const IRBlock *ir, int i) {
             case IRO_UMSUBL: case IRO_SMULH: case IRO_UMULH:
             case IRO_UDIV: case IRO_SDIV:
             case IRO_CLZ: case IRO_REV64: case IRO_REV32: case IRO_RBIT:
+            case IRO_SXT:
                 continue;                        /* NZCV-transparent */
             case IRO_VOP:
                 if (o->aux & VF_READF) return FLAGS_CONSUMED;
@@ -398,6 +496,9 @@ static void icount_add(BE *be, u32 n) {
     ei(e, enc_str(3, 16, 28, (unsigned)OFF_ICOUNT));
 }
 
+/* [icount][patch site: w0 = exit id][b epilogue]. Chained, the first of these
+ * is a branch to the successor; until then the dispatcher takes the
+ * successor's pc from b->exit_pc, by the id. */
 static void exit_stub(BE *be, int slot, u64 target_pc, u32 icnt) {
     Emit *e = be->e;
     JBlock *b = be->b;
@@ -405,19 +506,9 @@ static void exit_stub(BE *be, int slot, u64 target_pc, u32 icnt) {
     b->exit_pc[slot] = target_pc;
     b->exit_off[slot] = (u32)(e->rx - b->code);
     u8 *first = e->rw;
-    emit_imm64(e, 16, target_pc);                 /* first insn is the patch */
-    memcpy(&b->stub_word0[slot], first, 4);
-    ei(e, enc_str(3, 16, 28, (unsigned)OFF_PC));
-    u32 eid = ((u32)(b - be->env->arena) << 1) | (u32)slot;
-    ei(e, enc_movz(0, 0, eid & 0xffff, 0));
-    if (eid >> 16) ei(e, enc_movk(0, 0, eid >> 16, 1));
+    emit_imm32(e, 0, ((u32)(b - be->env->arena) << 1) | (u32)slot);
+    if (!e->overflow) memcpy(&b->stub_word0[slot], first, 4);
     b_to(e, be->env->epilogue_rx);
-}
-
-static void exit_plain(BE *be, u32 icnt) {
-    icount_add(be, icnt);
-    ei(be->e, enc_movn(0, 0, 0, 0));              /* w0 = EXIT_NONE */
-    b_to(be->e, be->env->epilogue_rx);
 }
 
 void be_patch_chain(JitEnv *env, JBlock *b, int slot, const u8 *target_rx) {
@@ -433,9 +524,28 @@ void be_unpatch_chain(JitEnv *env, JBlock *b, int slot) {
     b->patched[slot] = 0;
 }
 
-/* ---- thunks ---- */
+/* ---- thunks and stubs ---- */
 
 int be_available(void) { return 1; }
+
+static u32 enc_sub_sp(unsigned n) { return 0xD10003FFu | (n << 10); }
+static u32 enc_add_sp(unsigned n) { return 0x910003FFu | (n << 10); }
+static void call_env(Emit *e, size_t off) {
+    ei(e, enc_ldr(3, 16, 27, (unsigned)off));
+    ei(e, enc_blr(16));
+}
+/* The pools at [sp + off]; load: from there. */
+static void pool_regs(Emit *e, int load) {
+    int i = 0;
+    for (; i + 1 < JIT_GPOOL; i += 2)
+        ei(e, enc_ldstp64(load, 0, pool[i], pool[i + 1], 31,
+                          (int)offsetof(JRegs, g) + 8 * i));
+    ei(e, (load ? enc_ldr : enc_str)(3, pool[i], 31, (unsigned)offsetof(JRegs, g) + 8 * (unsigned)i));
+}
+static void vpool_regs(Emit *e, int load, unsigned off) {
+    for (unsigned i = 0; i < JIT_VPOOL; i += 2)
+        ei(e, enc_ldstpq(load, VXPOOL_LO + i, VXPOOL_LO + i + 1, 31, off + 16 * i));
+}
 
 void be_emit_thunks(Emit *e, JitEnv *env) {
     /* The allocator pool includes callee-saved x19-x26; the thunk must save
@@ -443,7 +553,6 @@ void be_emit_thunks(Emit *e, JitEnv *env) {
      * the same way). */
     env->enter = (u32 (*)(JitEnv *, const u8 *))(uintptr_t)e->rx;
     ei(e, enc_ldstp64(0, 1, 29, 30, 31, -96));    /* stp x29,x30,[sp,#-96]! */
-    ei(e, 0x910003FDu);                           /* mov x29, sp            */
     ei(e, enc_ldstp64(0, 0, 19, 20, 31, 16));
     ei(e, enc_ldstp64(0, 0, 21, 22, 31, 32));
     ei(e, enc_ldstp64(0, 0, 23, 24, 31, 48));
@@ -451,10 +560,13 @@ void be_emit_thunks(Emit *e, JitEnv *env) {
     ei(e, enc_ldstp64(0, 0, 27, 28, 31, 80));
     ei(e, enc_mov(1, 27, 0));                     /* mov x27, x0            */
     ei(e, enc_ldr(3, 28, 0, (unsigned)offsetof(JitEnv, c)));
+    ei(e, enc_ldr(3, 29, 0, (unsigned)offsetof(JitEnv, dtlb)));
     ei(e, enc_br(1));                             /* br x1                  */
 
-    env->jc_miss_rx = e->rx;                      /* falls into the epilogue */
-    ei(e, enc_movn(0, 0, 0, 0));                  /* w0 = EXIT_NONE         */
+    env->jc_miss_rx = e->rx;                      /* x1 = the target        */
+    ei(e, enc_str(3, 1, 28, (unsigned)OFF_PC));
+    const u8 *none = e->rx;                       /* falls into the epilogue */
+    ei(e, enc_movn(0, 0, 0, 0));                  /* w0 = JIT_EXIT_NONE     */
     env->epilogue_rx = e->rx;
     ei(e, enc_ldstp64(1, 0, 19, 20, 31, 16));
     ei(e, enc_ldstp64(1, 0, 21, 22, 31, 32));
@@ -463,6 +575,63 @@ void be_emit_thunks(Emit *e, JitEnv *env) {
     ei(e, enc_ldstp64(1, 0, 27, 28, 31, 80));
     ei(e, enc_ldstp64(1, 2, 29, 30, 31, 96));     /* ldp x29,x30,[sp],#96   */
     ei(e, 0xD65F03C0u);                           /* ret (w0 = exit id)     */
+
+    /* w1 = the site of an IRO_CALL1: nothing is in the caches there */
+    env->call1_rx = e->rx;
+    ei(e, enc_ldstp64(0, 1, 30, 31, 31, -16));    /* stp x30,xzr,[sp,#-16]! */
+    ei(e, enc_mov(1, 0, 27));
+    call_env(e, offsetof(JitEnv, helper_call1));
+    ei(e, enc_ldstp64(1, 2, 30, 1, 31, 16));      /* ldp x30,x1,[sp],#16    */
+    cbnz_to(e, 0, 0, none);
+    ei(e, 0xD65F03C0u);
+    env->last1_rx = e->rx;
+    ei(e, enc_mov(1, 0, 27));
+    call_env(e, offsetof(JitEnv, helper_call1));
+    b_to(e, none);
+
+    /* w2 = the site; the bus-fault handler resumes ahead of that */
+    _Static_assert(sizeof(JRegs) % 16 == 0, "sp stays aligned below it");
+    env->bus_rx = e->rx;
+    ei(e, enc_ldr(2, 2, 27, (unsigned)offsetof(JitEnv, bus_site)));
+    env->site_rx = e->rx;
+    ei(e, enc_sub_sp(sizeof(JRegs)));
+    pool_regs(e, 0);
+    vpool_regs(e, 0, (unsigned)offsetof(JRegs, v));
+    ei(e, enc_mov(1, 0, 27));
+    ei(e, enc_mov(0, 1, 2));
+    ei(e, 0x910003E2u);                           /* mov x2, sp             */
+    call_env(e, offsetof(JitEnv, helper_site));
+    pool_regs(e, 1);
+    vpool_regs(e, 1, (unsigned)offsetof(JRegs, v));
+    ei(e, enc_add_sp(sizeof(JRegs)));
+    cbz_to(e, 1, 0, none);
+    ei(e, enc_br(0));
+
+    /* x16 = the tag, x17 = the entry (emit_probe), w2 = the site; x3 is to be
+     * its DTLB_ADD. Saved: what a C call may change and the block still
+     * needs. */
+    static const u8 lost[] = { 30, 1, 2, 9, 10, 11, 12, 13, 14, 15 };
+    for (int vec = 0; vec < 2; vec++)
+        for (int store = 0; store < 2; store++) {
+            const unsigned vsize = vec ? 16 * JIT_VPOOL : 0;
+            env->miss_rx[store][vec] = e->rx;
+            ei(e, enc_sub_sp(sizeof lost * 8 + vsize));
+            if (vec) vpool_regs(e, 0, 0);
+            for (unsigned i = 0; i < sizeof lost; i += 2)
+                ei(e, enc_ldstp64(0, 0, lost[i], lost[i + 1], 31, (int)(vsize + 8 * i)));
+            ei(e, enc_mov(1, 0, 28));
+            ei(e, enc_mov(1, 1, 16));
+            ei(e, 0xCB1D0222u);                   /* sub x2, x17, x29       */
+            ei(e, enc_movz(0, 3, (unsigned)store, 0));
+            call_env(e, offsetof(JitEnv, helper_refill));
+            if (vec) vpool_regs(e, 1, 0);
+            for (unsigned i = 0; i < sizeof lost; i += 2)
+                ei(e, enc_ldstp64(1, 0, lost[i], lost[i + 1], 31, (int)(vsize + 8 * i)));
+            ei(e, enc_add_sp(sizeof lost * 8 + vsize));
+            cbz_to(e, 1, 0, env->site_rx);
+            ei(e, 0xD1000403u);                   /* sub x3, x0, #1         */
+            ei(e, 0xD65F03C0u);
+        }
 }
 
 /* ---- block body ---- */
@@ -470,19 +639,10 @@ void be_emit_thunks(Emit *e, JitEnv *env) {
 /* add/sub/logical shifted-register family, sf per w:
  *   op base | Rm<<16 | Rn<<5 | Rd */
 static void alu3(BE *be, int w, u32 base, int d, int a, int b_) {
-    int ha = ra_use(be, a);
-    int hb = ra_use(be, b_);
-    int hd = ra_def(be, d);
-    ei(be->e, ((u32)w << 31) | base | ((u32)hb << 16) | ((u32)ha << 5) |
-              (u32)hd);
-}
-
-/* Load a vreg's memory home into host reg h (scratch use around mem ops). */
-static void ld_home(BE *be, int h, int v) {
-    if (v == VREG_ZERO) { ei(be->e, enc_movz(1, (unsigned)h, 0, 0)); return; }
-    s32 off = v_home(be, v);
-    if (off >= 0) ei(be->e, enc_ldr(3, (unsigned)h, 28, (unsigned)off));
-    else ei(be->e, enc_ldr(3, (unsigned)h, 27, (unsigned)v_spill(v)));
+    unsigned ha = ra_src(be, a);
+    unsigned hb = ra_src(be, b_);
+    unsigned hd = ra_dst(be, d);
+    ei(be->e, ((u32)w << 31) | base | (hb << 16) | (ha << 5) | hd);
 }
 
 #define OFF_V(n) ((s32)(offsetof(CPU, v) + 16 * (n)))
@@ -492,14 +652,6 @@ static u32 enc_ldst0(unsigned szl, int load, unsigned rt, unsigned rn) {
     return ((u32)szl << 30) | (load ? 0x39400000u : 0x39000000u) |
            (rn << 5) | rt;
 }
-static u32 enc_ubfm(int sf, unsigned rd, unsigned rn, unsigned immr, unsigned imms) {
-    return ((u32)sf << 31) | 0x53000000u | ((u32)sf << 22) | (immr << 16) |
-           (imms << 10) | (rn << 5) | rd;
-}
-static u32 enc_sbfm(int sf, unsigned rd, unsigned rn, unsigned immr, unsigned imms) {
-    return ((u32)sf << 31) | 0x13000000u | ((u32)sf << 22) | (immr << 16) |
-           (imms << 10) | (rn << 5) | rd;
-}
 static u32 enc_bic(unsigned rd, unsigned rn, unsigned rm) {   /* Xn & ~Xm */
     return 0x8A200000u | (rm << 16) | (rn << 5) | rd;
 }
@@ -507,12 +659,6 @@ static u32 enc_bic(unsigned rd, unsigned rn, unsigned rm) {   /* Xn & ~Xm */
  * mask = ROR(ones(imms+1), immr) with N=1). */
 static u32 enc_andi64(unsigned rd, unsigned rn, unsigned immr, unsigned imms) {
     return 0x92400000u | (immr << 16) | (imms << 10) | (rn << 5) | rd;
-}
-/* size-log load/store, register offset: [Xn, Xm] (option=LSL #0). */
-static u32 enc_ldstr(unsigned szl, int load, unsigned rt, unsigned rn,
-                     unsigned rm) {
-    return ((u32)szl << 30) | (load ? 0x38606800u : 0x38206800u) |
-           (rm << 16) | (rn << 5) | rt;
 }
 static u32 enc_addr(unsigned rd, unsigned rn, unsigned rm) {  /* add Xd,Xn,Xm */
     return 0x8B000000u | (rm << 16) | (rn << 5) | rd;
@@ -526,319 +672,183 @@ static int enc_addsub_imm(Emit *e, int sub, unsigned rd, unsigned rn, u64 imm) {
     return 0;
 }
 
-/* Inline memory op (mirrors backend_x86_64.c). Fast path = probe + access
- * only: operands and results live in allocated host registers and no guest
- * state is written. The slow branch carries the whole cost: it stores every
- * dirty mapped vreg (keeping the dirty bits — the fast path never ran those
- * stores), calls the helper, and reloads the caller-saved-mapped vregs so
- * both paths converge on the allocator state emission continues with. Loads
- * converge with the extended value in x16; one post-merge ra_def commits it. */
-/* SP-alignment check (SCTLR_EL1.SA/SA0) for an access whose base is SP
- * (o->a == VREG_SP). Mirrors backend_x86_64.c emit_spchk: if SP's low 4 bits are
- * set, call jit_sp_check, which faults (and exits the block) when the check is
- * enabled for the current EL, or returns 0 to let the native access proceed. */
-static void emit_spchk(BE *be, int ha, u64 pc, u32 icnt) {
-    Emit *e = be->e;
-    materialize_flags(be);                        /* the tst sets NZCV */
-    ei(e, 0xF2400C1Fu | ((unsigned)ha << 5));      /* tst x[ha], #15 (ands xzr,..) */
-    u8 *aligned = bcond_fwd(e, 0);                 /* b.eq aligned (Z=1) */
-    slow_store_dirty(be);
-    ei(e, enc_mov(1, 0, 28));                      /* x0 = CPU* ; jit_sp_check(c, pc) */
-    emit_imm64(e, 1, pc);                          /* x1 = pc */
-    ei(e, enc_ldr(3, 16, 27, (unsigned)offsetof(JitEnv, helper_spchk)));
-    ei(e, enc_blr(16));
-    u8 *proceed = cbz_fwd(e, 0, 0);                /* cbz w0, proceed (no fault) */
-    exit_plain(be, icnt);                          /* faulted: leave the block */
-    fwd_here(e, proceed);
-    slow_reload_clobbered(be);
-    fwd_here(e, aligned);
-}
-
-static void emit_mem(BE *be, const IRBlock *ir, int i) {
-    Emit *e = be->e;
-    const IROp *o = &ir->ops[i];
-    int is_st = (o->op == IRO_ST || o->op == IRO_STV);
-    int is_v  = (o->op == IRO_LDV || o->op == IRO_STV);
-    unsigned desc = o->aux;
-    unsigned szl = is_v ? MDESC_VSZL(desc) : (unsigned)o->cc;
-    unsigned sz = 1u << szl;
-    int need = is_st ? 2 : 1;
-
-    /* Vector mem ops work on c->v[] directly: LDV overwrites the register
-     * (spill first so a fault still sees the old value, then drop the
-     * stale mapping), STV reads it (make memory current, keep it). */
-    if (o->op == IRO_LDV) vra_spill(be, MDESC_RT(desc));
-    else if (o->op == IRO_STV) vra_flush(be, MDESC_RT(desc));
-
-    materialize_flags(be);                        /* the probe needs NZCV */
-    int hb = -1;
-    if (o->op == IRO_ST) hb = ra_use(be, o->b);   /* store operand */
-    int ha = ra_use(be, o->a);                    /* base */
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
-
-    /* va = base + offset -> x1 (scratch; also the slow call's arg1) */
-    if (o->imm == 0) {
-        ei(e, enc_mov(1, 1, (unsigned)ha));
-    } else {
-        s64 off = (s64)o->imm;
-        u64 mag = off < 0 ? (u64)(-off) : (u64)off;
-        if (!enc_addsub_imm(e, off < 0, 1, (unsigned)ha, mag)) {
-            emit_imm64(e, 16, (u64)off);
-            ei(e, enc_addr(1, (unsigned)ha, 16));
-        }
-    }
-
-    u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL;
-    if (UNLIKELY(be->env->slowmem)) {
-        slow0 = b_fwd(e);                         /* bisection: helper always */
-        goto fast;
-    }
-    /* The tag compare uses the LAST byte's page while the index (and the
-     * stored tag) come from the first byte's: a page-crossing access
-     * mismatches and falls to the slow helper — no separate cross gate.
-     * (TBI-tagged VAs mismatch the stripped stored tag the same way.) */
-    if (sz > 1) {
-        enc_addsub_imm(e, 0, 16, 1, sz - 1);      /* x16 = va + sz-1 */
-        ei(e, enc_andi64(16, 16, 52, 51));        /* page ADDRESS: & ~0xfff */
-    } else {
-        ei(e, enc_andi64(16, 1, 52, 51));
-    }
-    ei(e, enc_ldr(3, 2, 27,                       /* gen/MMU/EL0 tag bits */
-                  (unsigned)offsetof(JitEnv, dtlb_ctxgen)));
-    ei(e, enc_orr(1, 16, 16, 2));
-    ei(e, enc_ubfm(1, 17, 1, 8, 63));             /* lsr x17, x1, #8 */
-    ei(e, enc_andi64(17, 17,                      /* and x17,x17,#(idxmask<<4):
-                                                   * ROR(ones(idxbits), 60) */
-                     (64 - 4) & 63,
-                     dtlb_idxbits(be) - 1));
-    ei(e, enc_ldr(3, 2, 27, (unsigned)offsetof(JitEnv, dtlb)));
-    ei(e, enc_addr(17, 2, 17));                   /* x17 = &dtlb[idx] */
-    ei(e, enc_ldr(3, 2, 17, 0));                  /* tag = ent->tag */
-    ei(e, enc_cmp(2, 16));
-    slow1 = bcond_fwd(e, 1);                      /* b.ne slow */
-    ei(e, enc_ldr(3, 2, 17, 8));                  /* pte -> x2 */
-    slow2 = tbz_fwd(e, 2, need == 2 ? 1 : 0);     /* perm bit clear -> slow */
-    ei(e, enc_andi64(2, 2, 52, 51));              /* and x2, x2, #~0xfff */
-    ei(e, enc_andi64(16, 1, 0, 11));              /* and x16, x1, #0xfff */
-
-fast:;
-    u32 fix_fast = cache_off(be);
-    /* ---- fast access (base = x2, page offset = x16; loads -> x16) ---- */
-    if (!is_v) {
-        if (is_st) {
-            ei(e, enc_ldstr(szl, 0, (unsigned)hb, 2, 16));
-        } else {
-            int sign = MDESC_SIGN(desc), is64 = MDESC_IS64(desc);
-            ei(e, enc_ldstr(szl, 1, 16, 2, 16));  /* zero-extended */
-            if (sign) ei(e, enc_sbfm(is64, 16, 16, 0, sz * 8 - 1));
-        }
-    } else {
-        unsigned vd = MDESC_RT(desc), gs = szl > 3 ? 3 : szl;
-        ei(e, enc_addr(17, 2, 16));               /* x17 = host ptr */
-        if (is_st) {
-            ei(e, enc_ldr(3, 16, 28, (unsigned)OFF_V(vd)));
-            ei(e, enc_ldst0(gs, 0, 16, 17));
-            if (szl == 4) {
-                ei(e, enc_ldr(3, 16, 28, (unsigned)OFF_V(vd) + 8));
-                ei(e, enc_str(3, 16, 17, 8));
-            }
-        } else {
-            ei(e, enc_ldst0(gs, 1, 16, 17));      /* zero-extended */
-            ei(e, enc_str(3, 16, 28, (unsigned)OFF_V(vd)));
-            if (szl == 4) {
-                ei(e, enc_ldr(3, 16, 17, 8));
-                ei(e, enc_str(3, 16, 28, (unsigned)OFF_V(vd) + 8));
-            } else {
-                ei(e, enc_movz(1, 16, 0, 0));
-                ei(e, enc_str(3, 16, 28, (unsigned)OFF_V(vd) + 8));   /* clear high */
-            }
-        }
-    }
-    u8 *done = b_fwd(e);
-
-    /* ---- slow path ---- */
-    fwd_here(e, slow0);
-    fwd_here(e, slow1);
-    fwd_here(e, slow2);
-    be_fixup_add(be->env, fix_fast, cache_off(be));
-    slow_store_dirty(be);                         /* dirty bits kept: above */
-    unsigned hoff;
-    if (o->op == IRO_ST) {
-        ei(e, enc_mov(1, 2, (unsigned)hb));       /* x2 = value (hb: pool) */
-        ei(e, enc_mov(1, 0, 28));                 /* x0 = CPU* ; x1 = va */
-        emit_imm64(e, 3, o->imm2pc);
-        ei(e, enc_movz(0, 4, desc & 0xffff, 0));
-        if (desc >> 16) ei(e, enc_movk(0, 4, desc >> 16, 1));
-        hoff = (unsigned)offsetof(JitEnv, helper_st);
-    } else {
-        ei(e, enc_mov(1, 0, 28));                 /* x0 = CPU* ; x1 = va */
-        emit_imm64(e, 2, o->imm2pc);
-        ei(e, enc_movz(0, 3, desc & 0xffff, 0));
-        if (desc >> 16) ei(e, enc_movk(0, 3, desc >> 16, 1));
-        hoff = o->op == IRO_LD ? (unsigned)offsetof(JitEnv, helper_ld)
-             : o->op == IRO_LDV ? (unsigned)offsetof(JitEnv, helper_ldv)
-                                : (unsigned)offsetof(JitEnv, helper_stv);
-    }
-    ei(e, enc_ldr(3, 16, 27, hoff));
-    ei(e, enc_blr(16));
-    u8 *ok = cbz_fwd(e, 0, 0);                    /* cbz w0, ok (no fault) */
-    exit_plain(be, o->icnt);                      /* all dirty state stored */
-    fwd_here(e, ok);
-    slow_reload_clobbered(be);                    /* helper ate x9-x15 */
-    if (o->op == IRO_LD && o->dst != VREG_ZERO)
-        ld_home(be, 16, o->dst);                  /* helper committed to home */
-    fwd_here(e, done);
-
-    /* ---- merge: commit a load to its register ---- */
-    if (o->op == IRO_LD && o->dst != VREG_ZERO) {
-        int hd = ra_def(be, o->dst);
-        ei(e, enc_mov(1, (unsigned)hd, 16));
-    }
-    be->fl = FL_MEM;
-}
-
-/* ---- fused memory runs (probe sharing; mirrors backend_x86_64.c) ---- */
+/* ---- memory accesses ---- */
 
 static int fuse_enabled(void) {
     static int v = -1;
     return PROBE_ONCE(v, arm64_getenv("JIT_NOFUSE") == NULL);
 }
 
-#define FUSE_VA_SLOT ((unsigned)(offsetof(JitEnv, tmp_spill) + 24))
+/* SP-alignment check (SCTLR_EL1.SA/SA0) for an access whose base register is
+ * SP, ahead of the access; ha holds it. A test and a branch not taken: with
+ * any of the low four bits set, whether the check is on is the runtime's to
+ * see (jit_sp_check), which faults or has the access go on. None where the
+ * front end found this SP checked already (spok). */
+static void emit_spchk(BE *be, const IROp *o, int ha) {
+    if (!be->spchk || o->a != VREG_SP || o->spok) return;
+    materialize_flags(be);                        /* the tst sets NZCV */
+    ei(be->e, 0xF2400C1Fu | ((unsigned)ha << 5)); /* tst x[ha], #15 */
+    u8 *br = bcond_fwd(be->e, 1);
+    out_site(be, br, site_here(be, JS_SPCHK, o));
+}
 
-/* k same-base constant-offset accesses behind ONE span-checked probe. The
- * bail path re-runs every access through its helper in program order, each
- * with its own baked pc and fault exit; va0 survives the calls in a JitEnv
- * spill slot. */
-static void emit_mem_run(BE *be, const IRBlock *ir, int i, int k) {
+/* The inline D-TLB probe (mem.h) for `span` bytes at base. The entry it asks
+ * is the first byte's, the tag it asks for the last byte's: across a page
+ * boundary that is the next page's, which is in another entry. Returns the
+ * branch for another tag, the miss stub's, taken with the tag in x16 and the
+ * entry in x17. Otherwise, as when the stub returns, x3 is the entry's
+ * DTLB_ADD: [x3 + base] is the first byte. */
+static u8 *emit_probe(BE *be, unsigned base, u32 span, int store) {
+    Emit *e = be->e;
+    const unsigned idxbits = dtlb_idxbits(be);
+    unsigned last = base;
+    if (span > 1) { enc_addsub_imm(e, 0, 16, base, span - 1); last = 16; }
+    if (be->sys) {
+        ei(e, enc_ldr(3, 2, 27, (unsigned)offsetof(JitEnv, dtlb_ctxgen)));
+        if (last != 16) ei(e, enc_mov(1, 16, last));
+        ei(e, 0xB3402C00u | (2u << 5) | 16);      /* bfxil x16, x2, #0, #12 */
+    } else {
+        ei(e, 0xB2402C00u | (last << 5) | 16);    /* orr x16, last, #0xfff */
+    }
+    ei(e, 0xD3400000u | (12u << 16) | ((12 + idxbits - 1) << 10) |
+          (base << 5) | 17);                      /* ubfx x17, base, #12 */
+    ei(e, 0x8B000000u | (17u << 16) | (5u << 10) | (29u << 5) | 17);
+    _Static_assert(sizeof(DTlbEnt) == 32 && DTLB_ADD == DTLB_R + 1 &&
+                   DTLB_W == DTLB_ADD + 1, "a pair of words is what is probed");
+    if (store) ei(e, enc_ldstp64(1, 0, 3, 2, 17, 8 * DTLB_ADD));
+    else       ei(e, enc_ldstp64(1, 0, 2, 3, 17, 8 * DTLB_R));
+    ei(e, enc_cmp(2, 16));
+    return bcond_fwd(e, 1);
+}
+
+/* An access's instruction: 1 << szl bytes of a general register, or of a
+ * vector register (v), its load clearing the rest. size:V:opc in place, for
+ * any of the addressing forms below. */
+static u32 mem_insn(const IROp *o) {
+    const unsigned szl = o->cc;
+    const u32 v = o->op == IRO_LDV || o->op == IRO_STV;
+    u32 opc = o->op == IRO_LD || o->op == IRO_LDV;
+    if (v && szl == 4) return (1u << 26) | ((opc | 2) << 22);
+    if (o->op == IRO_LD && MDESC_SIGN(o->aux)) opc = MDESC_IS64(o->aux) ? 2 : 3;
+    return ((u32)szl << 30) | (v << 26) | (opc << 22);
+}
+/* o's access at [base, idx] */
+static void mem_idx(Emit *e, const IROp *o, unsigned rt, unsigned base, unsigned idx) {
+    ei(e, mem_insn(o) | 0x38206800u | (idx << 16) | (base << 5) | rt);
+}
+/* o's access at [x17, #d], 0 <= d <= 4096 */
+static void mem_imm(Emit *e, const IROp *o, unsigned rt, u32 d) {
+    const unsigned szl = o->cc;
+    if (!(d & ((1u << szl) - 1)) && d >> szl < 4096) {
+        ei(e, mem_insn(o) | 0x39000000u | ((d >> szl) << 10) | (17u << 5) | rt);
+    } else if (d < 256) {
+        ei(e, mem_insn(o) | 0x38000000u | (d << 12) | (17u << 5) | rt);
+    } else {
+        enc_addsub_imm(e, 0, 16, 17, d);
+        ei(e, mem_insn(o) | 0x39000000u | (16u << 5) | rt);
+    }
+}
+/* The two accesses o[0], o[1] at [x17, #d] as one LDP or STP; 0 if they are
+ * none. Two loads of one register are none: LDP's are unpredictable. */
+static int mem_pair(Emit *e, const IROp *o, unsigned rt, unsigned rt2, u32 d) {
+    const unsigned szl = o->cc, sz = 1u << szl;
+    const int load = o->op == IRO_LD || o->op == IRO_LDV;
+    const int v = o->op == IRO_LDV || o->op == IRO_STV;
+    if (szl < 2 || o[1].cc != szl || o[1].imm != o->imm + sz || (d & (sz - 1)) ||
+        d >> szl > 63 || (load && rt == rt2) ||
+        (o->op == IRO_LD && (MDESC_SIGN(o->aux) || MDESC_SIGN(o[1].aux))))
+        return 0;
+    const u32 opc = v ? szl - 2 : szl == 3 ? 2 : 0;
+    ei(e, (opc << 30) | 0x29000000u | ((u32)v << 26) | ((u32)load << 22) |
+          ((d >> szl) << 15) | (rt2 << 10) | (17u << 5) | rt);
+    return 1;
+}
+
+static int vra_enabled(void);
+static int vra_use(BE *be, unsigned vn);
+static int vra_map_clean(BE *be, unsigned vn);
+static u32 enc_ldq(unsigned qt, unsigned rn, unsigned off);
+static u32 enc_stq(unsigned qt, unsigned rn, unsigned off);
+
+/* The k accesses ops[i..i+k): one, or a run off one base (jit_mem_run_len:
+ * LDP and STP, DC ZVA's stores, a prologue's), behind one probe for all the
+ * bytes they span. Each goes straight between its register and guest memory;
+ * what a load writes has its register from before the probe, so that the site,
+ * which reads registers back from where the runtime put them, and the common
+ * case end alike.
+ *
+ * A site re-runs its accesses from the first, each with its own pc. After a
+ * host fault at a later load of a run that repeats loads already made, whose
+ * registers' values from before are gone; it only shows if the first then
+ * faults as well, its page gone too since. */
+static void emit_mem(BE *be, const IRBlock *ir, int i, int k) {
     Emit *e = be->e;
     const IROp *o = &ir->ops[i];
-    int is_st = (o->op == IRO_ST);
-    int need = is_st ? 2 : 1;
-    int hb[8], hd[8];
+    const int store = o->op == IRO_ST || o->op == IRO_STV;
+    const int vec = o->op == IRO_LDV || o->op == IRO_STV;
+    const int vmem = vec && !vra_enabled();      /* by way of v0 and c->v[] */
+    unsigned h[8];
 
-    s64 lo = (s64)o->imm, hi = lo + (s64)(1u << o->cc);
-    for (int t = 1; t < k; t++) {
-        s64 plo = (s64)ir->ops[i + t].imm;
-        s64 phi = plo + (s64)(1u << ir->ops[i + t].cc);
-        if (plo < lo) lo = plo;
-        if (phi > hi) hi = phi;
+    s64 lo = (s64)o->imm, hi = lo;
+    for (int t = 0; t < k; t++) {
+        const s64 first = (s64)o[t].imm, end = first + (s64)(1u << o[t].cc);
+        if (first < lo) lo = first;
+        if (end > hi) hi = end;
     }
 
     materialize_flags(be);                        /* the probe needs NZCV */
-    int ha = ra_use(be, o->a);
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
+    unsigned base = (unsigned)ra_use(be, o->a);
+    emit_spchk(be, o, (int)base);
     for (int t = 0; t < k; t++) {
-        const IROp *p = &ir->ops[i + t];
-        if (is_st) hb[t] = ra_use(be, p->b);
-        else hd[t] = (p->dst == VREG_ZERO) ? -1 : ra_map_clean(be, p->dst);
+        const unsigned vt = MDESC_RT(o[t].aux);
+        if (vec) h[t] = vmem ? 0 : (unsigned)(store ? vra_use(be, vt)
+                                                    : vra_map_clean(be, vt));
+        else if (store) h[t] = ra_src(be, o[t].b);
+        else h[t] = o[t].dst == VREG_ZERO ? XZR : (unsigned)ra_map_clean(be, o[t].dst);
     }
+    JSite *s = jit_site_mem(be->env, o, k);
+    site_regs(be, s);
 
-    /* x1 = va0 = base + lo */
-    if (lo == 0) {
-        ei(e, enc_mov(1, 1, (unsigned)ha));
-    } else {
-        u64 mag = lo < 0 ? (u64)(-lo) : (u64)lo;
-        if (!enc_addsub_imm(e, lo < 0, 1, (unsigned)ha, mag)) {
+    if (lo) {                                     /* x1 = the first byte's VA */
+        if (!enc_addsub_imm(e, lo < 0, 1, base, lo < 0 ? 0 - (u64)lo : (u64)lo)) {
             emit_imm64(e, 16, (u64)lo);
-            ei(e, enc_addr(1, (unsigned)ha, 16));
+            ei(e, enc_addr(1, base, 16));
         }
+        base = 1;
     }
-
-    u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL;
     if (UNLIKELY(be->env->slowmem)) {
-        slow0 = b_fwd(e);
-        goto fast;
-    }
-    /* span-checked probe: compare the run's last byte's page against the
-     * tag stored for va0's page — any crossing of the span mismatches */
-    enc_addsub_imm(e, 0, 16, 1, (u64)(hi - lo - 1));
-    ei(e, enc_andi64(16, 16, 52, 51));            /* page address: & ~0xfff */
-    ei(e, enc_ldr(3, 2, 27,                       /* | gen/MMU/EL0 tag bits */
-                  (unsigned)offsetof(JitEnv, dtlb_ctxgen)));
-    ei(e, enc_orr(1, 16, 16, 2));
-    ei(e, enc_ubfm(1, 17, 1, 8, 63));
-    ei(e, enc_andi64(17, 17, (64 - 4) & 63,
-                     dtlb_idxbits(be) - 1));
-    ei(e, enc_ldr(3, 2, 27, (unsigned)offsetof(JitEnv, dtlb)));
-    ei(e, enc_addr(17, 2, 17));
-    ei(e, enc_ldr(3, 2, 17, 0));
-    ei(e, enc_cmp(2, 16));
-    slow1 = bcond_fwd(e, 1);
-    ei(e, enc_ldr(3, 2, 17, 8));
-    slow2 = tbz_fwd(e, 2, need == 2 ? 1 : 0);
-    ei(e, enc_andi64(2, 2, 52, 51));              /* host page: & ~0xfff */
-    ei(e, enc_andi64(16, 1, 0, 11));              /* pageoff of va0 */
-    ei(e, enc_addr(17, 2, 16));                   /* x17 = host ptr va0 */
-
-fast:;
-    u32 fix_fast = cache_off(be);
-    for (int t = 0; t < k; t++) {
-        const IROp *p = &ir->ops[i + t];
-        u64 d = (u64)((s64)p->imm - lo);
-        unsigned szl = p->cc;
-        unsigned addr = 17;
-        if (d) { enc_addsub_imm(e, 0, 16, 17, d); addr = 16; }
-        if (is_st) {
-            ei(e, enc_ldst0(szl, 0, (unsigned)hb[t], addr));
+        out_site(be, b_fwd(e), s);
+        s->fast = s->done = cache_off(be);
+    } else {
+        u8 *br = emit_probe(be, base, (u32)(hi - lo), store);
+        out_add(be, br, s, miss_stub(be, store));
+        s->fast = cache_off(be);
+        if (k == 1 && !vmem) {
+            mem_idx(e, o, h[0], 3, base);
         } else {
-            unsigned rt = hd[t] < 0 ? 16u : (unsigned)hd[t];
-            int sign = MDESC_SIGN(p->aux), is64 = MDESC_IS64(p->aux);
-            ei(e, enc_ldst0(szl, 1, rt, addr));   /* zero-extended */
-            if (sign) ei(e, enc_sbfm(is64, rt, rt, 0, (1u << szl) * 8 - 1));
+            ei(e, enc_addr(17, 3, base));
+            for (int t = 0; t < k; t++) {
+                const u32 d = (u32)((s64)o[t].imm - lo);
+                const unsigned vt = MDESC_RT(o[t].aux);
+                if (vmem && store) ei(e, enc_ldq(0, 28, (unsigned)OFF_V(vt)));
+                if (!vmem && t + 1 < k && mem_pair(e, &o[t], h[t], h[t + 1], d)) t++;
+                else mem_imm(e, &o[t], h[t], d);
+                if (vmem && !store) ei(e, enc_stq(0, 28, (unsigned)OFF_V(vt)));
+            }
         }
+        s->done = cache_off(be);
     }
-    u8 *done = b_fwd(e);
-
-    /* ---- bail: the helpers, in program order ---- */
-    fwd_here(e, slow0);
-    fwd_here(e, slow1);
-    fwd_here(e, slow2);
-    be_fixup_add(be->env, fix_fast, cache_off(be));
-    slow_store_dirty(be);
-    ei(e, enc_str(3, 1, 27, FUSE_VA_SLOT));
-    for (int t = 0; t < k; t++) {
-        const IROp *p = &ir->ops[i + t];
-        u64 d = (u64)((s64)p->imm - lo);
-        ei(e, enc_ldr(3, 1, 27, FUSE_VA_SLOT));
-        if (d) enc_addsub_imm(e, 0, 1, 1, d);
-        ei(e, enc_mov(1, 0, 28));                 /* x0 = CPU* */
-        if (is_st) {
-            ld_home(be, 2, p->b);                 /* homes are current */
-            emit_imm64(e, 3, p->imm2pc);
-            ei(e, enc_movz(0, 4, p->aux & 0xffff, 0));
-            if (p->aux >> 16) ei(e, enc_movk(0, 4, p->aux >> 16, 1));
-        } else {
-            emit_imm64(e, 2, p->imm2pc);
-            ei(e, enc_movz(0, 3, p->aux & 0xffff, 0));
-            if (p->aux >> 16) ei(e, enc_movk(0, 3, p->aux >> 16, 1));
-        }
-        ei(e, enc_ldr(3, 16, 27,
-                      is_st ? (unsigned)offsetof(JitEnv, helper_st)
-                            : (unsigned)offsetof(JitEnv, helper_ld)));
-        ei(e, enc_blr(16));
-        u8 *okk = cbz_fwd(e, 0, 0);
-        exit_plain(be, p->icnt);
-        fwd_here(e, okk);
+    for (int t = 0; t < k && !store; t++) {
+        if (!vec) be->dirty[o[t].dst] = o[t].dst != VREG_ZERO;
+        else if (!vmem) be->vdirty[MDESC_RT(o[t].aux)] = 1;
     }
-    slow_reload_clobbered(be);
-    if (!is_st)
-        for (int t = 0; t < k; t++)               /* helpers committed home */
-            if (hd[t] >= 0)
-                v_load_into(be, ir->ops[i + t].dst, hd[t]);
-    fwd_here(e, done);
-
-    if (!is_st)
-        for (int t = 0; t < k; t++)
-            if (hd[t] >= 0) be->dirty[ir->ops[i + t].dst] = 1;
-    be->fl = FL_MEM;
 }
 
 /* ---- inline vector / scalar FP (IRO_VOP; exec_fpsimd.c is the reference).
- * Same-ISA host: whitelisted classes re-emit the guest word itself with the
- * vector register fields renumbered onto host v0-v2 (loaded from / stored
- * back to c->v[]), so semantics are the guest's by construction. GPR-linked
- * forms substitute x16 into the Rn/Rd field. ---- */
+ * Same-ISA host: whitelisted classes re-emit the guest word itself with its
+ * register fields renumbered onto the host registers that hold the guest's,
+ * so semantics are the guest's by construction. A result that has to be looked
+ * at before it is the guest's (the NaN gates) is computed in v2. ---- */
 
 /* FEAT_FP16 (native half-precision arith/convert) probe. Gates the FP16
  * classes: without it, half encodings stay interpreter helpers. Both HWCAP
@@ -907,17 +917,12 @@ static u32 enc_stq(unsigned qt, unsigned rn, unsigned off) {   /* STR Qt */
 }
 
 /* ---- guest V-register cache ----
- * Block-local LRU cache of guest V registers in host v18-v29. The replay
- * path fetches operands with vop_src (a 16B register move from the cached
- * copy, or the old LDR Q under <prefix>JIT_NOVRA) and commits the replayed
- * result from v2 with vop_dst; the GPR-composed recipes (MOVI/FMOVI/
- * FMOVG) spill the named registers and run unchanged. All pool registers
- * are caller-saved, so helper-calling slow paths store the dirty set and
- * reload every mapped register (slow_store_dirty / slow_reload_clobbered
- * carry both files). */
-#define VXPOOL_LO 18
-#define VXPOOL_HI 29
-
+ * Block-local LRU cache of guest V registers in host v18-v29. Recipes read
+ * their operands where they are cached (vop_in), and write a result in its
+ * register's place (vop_out) or, once it has been looked at, move it there
+ * (vop_dst); under <prefix>JIT_NOVRA all of it goes through c->v[] and
+ * v0-v3. The GPR-composed recipes (MOVI/FMOVI/FMOVG) spill the named
+ * registers and work in memory. */
 static int vra_enabled(void) {
     static int v = -1;
     return PROBE_ONCE(v, arm64_getenv("JIT_NOVRA") == NULL);
@@ -952,14 +957,14 @@ static int vra_use(BE *be, unsigned vn) {
     be->vlru[h] = ++be->stamp;
     return h;
 }
-static int vra_def(BE *be, unsigned vn) {
+static int vra_map_clean(BE *be, unsigned vn) {  /* ra_map_clean's counterpart */
     int h = be->vv2h[vn];
     if (h < 0) {
         h = vra_alloc(be);
         be->vv2h[vn] = (s8)h;
         be->vh2v[h] = (u8)vn;
+        be->vdirty[vn] = 0;
     }
-    be->vdirty[vn] = 1;
     be->vlru[h] = ++be->stamp;
     return h;
 }
@@ -989,76 +994,62 @@ static void vra_inval_all(BE *be) {
             be->vdirty[v] = 0;
         }
 }
-static void vra_slow_store_dirty(BE *be) {
-    for (unsigned v = 0; v < 32; v++)
-        if (be->vv2h[v] >= 0 && be->vdirty[v])
-            ei(be->e, enc_stq((unsigned)be->vv2h[v], 28,
-                              (unsigned)OFF_V(v)));
+/* An operand, to be read: the host register guest Vn is in; without the cache
+ * `scratch`, loaded. */
+static unsigned vop_in(BE *be, unsigned scratch, unsigned vn) {
+    if (vra_enabled()) return (unsigned)vra_use(be, vn);
+    ei(be->e, enc_ldq(scratch, 28, (unsigned)OFF_V(vn)));
+    return scratch;
 }
-static void vra_slow_reload_all(BE *be) {
-    for (unsigned v = 0; v < 32; v++)
-        if (be->vv2h[v] >= 0)
-            ei(be->e, enc_ldq((unsigned)be->vv2h[v], 28,
-                              (unsigned)OFF_V(v)));
-}
-
-/* Replay operand fetch: host v`scratch` = guest Vn. */
+/* The same as a copy in `scratch`, for the recipe to write. */
 static void vop_src(BE *be, unsigned scratch, unsigned vn) {
-    if (!vra_enabled()) {
-        ei(be->e, enc_ldq(scratch, 28, (unsigned)OFF_V(vn)));
-        return;
-    }
-    ei(be->e, enc_vmov16(scratch, (unsigned)vra_use(be, vn)));
+    const unsigned h = vop_in(be, scratch, vn);
+    if (h != scratch) ei(be->e, enc_vmov16(scratch, h));
 }
-/* Replay result commit: guest Vd = host v`scratch` (the replay always
- * produces the full architectural Vd there). */
-static void vop_dst(BE *be, unsigned scratch, unsigned vn) {
-    if (!vra_enabled()) {
-        ei(be->e, enc_stq(scratch, 28, (unsigned)OFF_V(vn)));
-        return;
-    }
-    ei(be->e, enc_vmov16((unsigned)vra_def(be, vn), scratch));
+/* Where a recipe with its operands in hand writes guest Vd, all of it, for
+ * vop_out_done to end; keep: it changes a part of what is there. */
+static unsigned vop_out(BE *be, unsigned vd, int keep) {
+    if (!vra_enabled()) return keep ? vop_in(be, 2, vd) : 2;
+    const int h = keep ? vra_use(be, vd) : vra_map_clean(be, vd);
+    be->vdirty[vd] = 1;
+    return (unsigned)h;
+}
+static void vop_out_done(BE *be, unsigned vd) {
+    if (!vra_enabled()) ei(be->e, enc_stq(2, 28, (unsigned)OFF_V(vd)));
+}
+/* The same for a result computed in v2. */
+static void vop_dst(BE *be, unsigned vd) {
+    const unsigned h = vop_out(be, vd, 0);
+    if (h != 2) ei(be->e, enc_vmov16(h, 2));
+    vop_out_done(be, vd);
 }
 
-/* NaN-result fallback for the self-counting scalar-FP classes (VC_F2 arith,
- * VC_F3): a NaN result means NaN inputs or an invalid operation — cases
- * where the result bits depend on the compiler's operand ordering in the
- * interpreter — so discard and re-run the insn via jit_exec1 (which counts
- * the insn and handles events). Mirrors emit_atomic's slow path. */
-/* res >= 0: the slow arm converges with the interpreter's committed
- * c->v[rd] reloaded into host v`res`, so a post-merge vop_dst commits the
- * same value on both paths. slow2 is an optional second entry (a pre-op
- * gate like the FRINTX/I rounding-mode check). */
-static void vop_slowpath2(BE *be, const IROp *o, u8 *slow, u8 *slow2, int res) {
-    Emit *e = be->e;
-    u8 *done = b_fwd(e);
-    fwd_here(e, slow);
-    fwd_here(e, slow2);
-    slow_store_dirty(be);
-    ei(e, enc_mov(1, 0, 28));                    /* jit_exec1(c, pc, insn) */
-    emit_imm64(e, 1, o->imm2pc);
-    ei(e, enc_movz(0, 2, (u32)o->imm & 0xffff, 0));
-    ei(e, enc_movk(0, 2, ((u32)o->imm >> 16) & 0xffff, 1));
-    ei(e, enc_ldr(3, 16, 27, (unsigned)offsetof(JitEnv, helper_exec1)));
-    ei(e, enc_blr(16));
-    u8 *ok = cbz_fwd(e, 0, 0);
-    exit_plain(be, o->icnt);
-    fwd_here(e, ok);
-    slow_reload_clobbered(be);
-    if (res >= 0)
-        ei(e, enc_ldq((unsigned)res, 28, (unsigned)OFF_V((u32)o->imm & 31)));
-    fwd_here(e, done);
+/* The end of a recipe that is not right for every operand: where `slow` was
+ * taken, before anything of the result in v2 was committed -- a NaN, whose
+ * bits depend on what the interpreter's own compiler made of the operation --
+ * the instruction is run there (jit_exec1, which counts it; the recipe counts
+ * itself, ir.h, vop_self_counted), and the block goes on behind the commit.
+ * slow2 is an optional second branch, taken before the operation (rmode_gate).
+ * vd has its register from before either (vop_map), so that the caches are the
+ * same whichever way was taken. */
+static void vop_map(BE *be, unsigned vd) {
+    if (vra_enabled()) vra_map_clean(be, vd);
 }
-static void vop_slowpath(BE *be, const IROp *o, u8 *slow, int res) {
-    vop_slowpath2(be, o, slow, NULL, res);
+static void vop_gate(BE *be, const IROp *o, unsigned vd, u8 *slow, u8 *slow2) {
+    icount_add(be, 1);
+    JSite *s = site_here(be, JS_INSN, o);
+    out_site(be, slow, s);
+    if (slow2) out_site(be, slow2, s);
+    vop_dst(be, vd);
+    s->fast = s->done = cache_off(be);
 }
 
 #define OFF_FPCR ((s32)offsetof(CPU, fpcr))
 
 /* FRINTX/FRINTI gate: the interpreter honors guest FPCR.RMode in software
  * while native replay runs in the host's (never-changed) round-to-nearest.
- * A nonzero RMode takes the helper. Returns the branch to patch into the
- * slow path; clobbers w16/w17, leaves NZCV alone. */
+ * A nonzero RMode is the interpreter's: the branch taken there, for vop_gate.
+ * Clobbers w16/w17, leaves NZCV alone. */
 static u8 *rmode_gate(BE *be) {
     Emit *e = be->e;
     ei(e, enc_ldr(2, 16, 28, (unsigned)OFF_FPCR));
@@ -1074,15 +1065,13 @@ static u8 *rmode_gate(BE *be) {
 static void vop_nan_tail(BE *be, const IROp *o, unsigned rd, int Q,
                          u32 cmeq, u8 *slow2) {
     Emit *e = be->e;
+    vop_map(be, rd);
     ei(e, cmeq);
     ei(e, 0x9E660000u | (16u << 5) | 16);            /* fmov x16, d16 */
     if (Q) { ei(e, 0x9EAE0000u | (16u << 5) | 17);   /* fmov x17, v16.d[1] */
              ei(e, 0x8A110210u); }                   /* and x16, x16, x17 */
     ei(e, 0xB100041Fu | (16u << 5));                 /* cmn x16, #1 */
-    u8 *slow = bcond_fwd(e, 1);                      /* b.ne: NaN lane */
-    icount_add(be, 1);
-    vop_slowpath2(be, o, slow, slow2, 2);
-    vop_dst(be, 2, rd);
+    vop_gate(be, o, rd, bcond_fwd(e, 1), slow2);     /* b.ne: NaN lane */
 }
 /* FCMEQ v16, v2, v2 words for the tail: S/D by sz, and the half form. */
 #define CMEQ_SD(Q, sz) (0x0E20E400u | ((u32)(Q) << 30) | ((u32)(sz) << 22) | \
@@ -1094,11 +1083,24 @@ static void vop_nan_tail(BE *be, const IROp *o, unsigned rd, int Q,
 static void vop_nan_tail_sc(BE *be, const IROp *o, unsigned rd, u32 ftype,
                             u8 *slow2) {
     Emit *e = be->e;
+    vop_map(be, rd);
     ei(e, 0x1E202008u | (ftype << 22) | (2u << 16) | (2u << 5));
-    u8 *slow = bcond_fwd(e, 6);                      /* b.vs: NaN result */
-    icount_add(be, 1);
-    vop_slowpath2(be, o, slow, slow2, 2);
-    vop_dst(be, 2, rd);
+    vop_gate(be, o, rd, bcond_fwd(e, 6), slow2);     /* b.vs: NaN result */
+}
+
+/* The guest word, its registers those given: Rd, Rn, and Rm where it has one. */
+static u32 vop_regs2(u32 insn, unsigned d, unsigned n) {
+    return (insn & ~((0x1Fu << 5) | 0x1Fu)) | (n << 5) | d;
+}
+static u32 vop_regs3(u32 insn, unsigned d, unsigned n, unsigned m) {
+    return (vop_regs2(insn, d, n) & ~(0x1Fu << 16)) | (m << 16);
+}
+
+/* A one-source instruction whose result needs no check. */
+static void vop_replay2(BE *be, u32 insn) {
+    const unsigned rd = insn & 31, n = vop_in(be, 0, (insn >> 5) & 31);
+    ei(be->e, vop_regs2(insn, vop_out(be, rd, 0), n));
+    vop_out_done(be, rd);
 }
 
 static void emit_vop(BE *be, const IROp *o) {
@@ -1175,49 +1177,32 @@ static void emit_vop(BE *be, const IROp *o) {
             break;
         }
         case VC_VF3S: {
-            /* Vector FP three-same arithmetic, self-counting: replay onto
-             * v0/v1 (FMLA/FMLS accumulate into a preloaded v2), then check
+            /* Vector FP three-same arithmetic, self-counting: replay into v2
+             * (FMLA/FMLS accumulate into a copy of Vd there), then check
              * the result lanes for NaN — same rationale as VC_F2/F3: a NaN
              * result exposes the interpreter's compiler-chosen NaN operand
              * priority, so re-run those in the interpreter. */
             unsigned Q = (insn >> 30) & 1, sz = (insn >> 22) & 1;
             /* FMLA/FMLS (opc3 0x19) replay natively — fused, exactly the
-             * interpreter's a64_fma — with Vd preloaded as the
-             * accumulator. FADDP (U1 opc3 0x1a) is a plain replay like the
-             * rest. */
+             * interpreter's a64_fma. FADDP (U1 opc3 0x1a) is a plain replay
+             * like the rest. */
             int mla = (((insn >> 11) & 0x1f) == 0x19);
             materialize_flags(be);               /* cmn below */
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
             if (mla) vop_src(be, 2, rd);
-            ei(e, (insn & ~((0x1Fu << 5) | (0x1Fu << 16) | 0x1Fu)) |
-                  (1u << 16) | (0u << 5) | 2);
-            /* v16 = per-lane (v2 == v2): NaN lanes -> 0 */
-            ei(e, 0x0E20E400u | ((u32)Q << 30) | ((u32)sz << 22) |
-                  (2u << 16) | (2u << 5) | 16);
-            ei(e, 0x9E660000u | (16u << 5) | 16);     /* fmov x16, d16 */
-            if (Q) {
-                ei(e, 0x9EAE0000u | (16u << 5) | 17); /* fmov x17, v16.d[1] */
-                ei(e, 0x8A110210u);                   /* and x16, x16, x17 */
-            }
-            ei(e, 0xB100041Fu | (16u << 5));          /* cmn x16, #1 */
-            u8 *slow = bcond_fwd(e, 1);               /* b.ne: NaN lane */
-            icount_add(be, 1);
-            vop_slowpath(be, o, slow, 2);
-            vop_dst(be, 2, rd);
+            ei(e, vop_regs3(insn, 2, n, m));
+            vop_nan_tail(be, o, rd, (int)Q, CMEQ_SD(Q, sz), NULL);
             break;
         }
         case VC_F2: {
-            /* Scalar FP 2-source arithmetic, self-counting: replay on
-             * v0/v1 -> v2 and NaN-gate the result — the interpreter's
-             * both-NaN operand priority is a codegen artifact, so a NaN
-             * re-runs the insn there (vop_slowpath). */
+            /* Scalar FP 2-source arithmetic, self-counting: replay into v2
+             * and NaN-gate the result — the interpreter's both-NaN operand
+             * priority is a codegen artifact, so a NaN re-runs the insn
+             * there (vop_gate). */
             unsigned ft = (insn >> 22) & 1;      /* 0 = S, 1 = D */
             materialize_flags(be);               /* fcmp below */
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
-            ei(e, (insn & ~((0x1Fu << 5) | (0x1Fu << 16) | 0x1Fu)) |
-                  (1u << 16) | (0u << 5) | 2);
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
+            ei(e, vop_regs3(insn, 2, n, m));
             vop_nan_tail_sc(be, o, rd, ft, NULL);
             break;
         }
@@ -1227,14 +1212,10 @@ static void emit_vop(BE *be, const IROp *o) {
              * this host) — and NaN-gate the result for the operand-priority
              * NaN selection. */
             unsigned ft = (insn >> 22) & 1;
-            unsigned ra = (insn >> 10) & 31;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
-            vop_src(be, 3, ra);
-            ei(e, (insn & ~((0x1Fu << 16) | (0x1Fu << 10) | (0x1Fu << 5) |
-                            0x1Fu)) |
-                  (1u << 16) | (3u << 10) | (0u << 5) | 2);
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
+            unsigned a = vop_in(be, 3, (insn >> 10) & 31);
+            ei(e, (vop_regs3(insn, 2, n, m) & ~(0x1Fu << 10)) | (a << 10));
             vop_nan_tail_sc(be, o, rd, ft, NULL);
             break;
         }
@@ -1248,15 +1229,13 @@ static void emit_vop(BE *be, const IROp *o) {
             int scalar = (insn >> 28) & 1;
             u8 *slow;
             materialize_flags(be);                       /* fcmp/cmn clobber NZCV */
-            vop_src(be, 0, rn);                          /* v0 = Vn */
-            /* renumber the guest fcvt: Rn -> v0, Rd -> v2 (imm/opcode fields,
-             * incl. the two-misc Rm slot, stay put) */
-            u32 w = (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2;
+            unsigned n = vop_in(be, 0, rn);
             if (scalar) {
                 unsigned ftype = (insn >> 22) & 3, opc = (insn >> 15) & 0x3f;
                 int widen = (opc == 0x4 || opc == 0x5);
-                ei(e, w);                                /* v2 = fcvt result */
-                unsigned creg = widen ? 2u : 0u;
+                ei(e, vop_regs2(insn, 2, n));            /* v2 = fcvt result */
+                vop_map(be, rd);
+                unsigned creg = widen ? 2u : n;
                 unsigned cft  = widen ? (opc == 0x5 ? 1u : 0u) : (ftype & 1u);
                 ei(e, 0x1E202008u | (cft << 22) | (creg << 5));  /* fcmp reg,#0 */
                 slow = bcond_fwd(e, 6);                  /* b.vs: NaN */
@@ -1264,8 +1243,9 @@ static void emit_vop(BE *be, const IROp *o) {
                 unsigned Q = (insn >> 30) & 1, opc = (insn >> 12) & 0x1f;
                 int widen = (opc == 0x17);               /* FCVTL(2) */
                 if (!widen && Q) vop_src(be, 2, rd);     /* FCVTN2 keeps low 64 */
-                ei(e, w);                                /* v2 = fcvtl/fcvtn */
-                unsigned creg = widen ? 2u : 0u;         /* both are .4s (128b) */
+                ei(e, vop_regs2(insn, 2, n));            /* v2 = fcvtl/fcvtn */
+                vop_map(be, rd);
+                unsigned creg = widen ? 2u : n;          /* both are .4s (128b) */
                 /* fcmeq v16.4s, creg, creg : NaN lanes -> 0, then AND both
                  * 64-bit halves and test against all-ones. */
                 ei(e, 0x0E20E400u | (1u << 30) | (creg << 16) | (creg << 5) | 16);
@@ -1275,9 +1255,7 @@ static void emit_vop(BE *be, const IROp *o) {
                 ei(e, 0xB100041Fu | (16u << 5));         /* cmn x16, #1 */
                 slow = bcond_fwd(e, 1);                  /* b.ne: NaN lane */
             }
-            icount_add(be, 1);
-            vop_slowpath(be, o, slow, 2);
-            vop_dst(be, 2, rd);
+            vop_gate(be, o, rd, slow, NULL);
             break;
         }
         case VC_H1: {   /* scalar half 1-source (self-counting). FMOV is a bit
@@ -1287,37 +1265,23 @@ static void emit_vop(BE *be, const IROp *o) {
                          * compare. FSQRT replays native + NaN gate (interp
                          * canonicalizes). */
             unsigned opc = (insn >> 15) & 0x3f;
-            vop_src(be, 0, rn);                          /* v0 = Vn */
-            u32 w = (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2;
             if (opc <= 0x2) {                            /* FMOV/FABS/FNEG */
-                ei(e, w);                                /* fmov h2, h0 */
                 icount_add(be, 1);
-                vop_dst(be, 2, rd);
+                vop_replay2(be, insn);
                 break;
             }
             materialize_flags(be);
-            ei(e, w);                                    /* fabs/fneg/fsqrt h2,h0 */
-            ei(e, 0x1EE02008u | (2u << 5));              /* fcmp h2, #0 : NaN? */
-            u8 *slow = bcond_fwd(e, 6);                  /* b.vs */
-            icount_add(be, 1);
-            vop_slowpath(be, o, slow, 2);
-            vop_dst(be, 2, rd);
+            ei(e, vop_regs2(insn, 2, vop_in(be, 0, rn)));   /* fsqrt h2, Hn */
+            vop_nan_tail_sc(be, o, rd, 3, NULL);
             break;
         }
         case VC_H2: {   /* scalar half 2-source arith: replay native + NaN gate
                          * (single ops, so native half == the interpreter's
                          * double). FMAX/FMIN(NM) declined by be_vop_ok. */
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
-            u32 w = (insn & ~((0x1Fu << 5) | (0x1Fu << 16) | 0x1Fu)) |
-                    (1u << 16) | (0u << 5) | 2;
-            ei(e, w);                                    /* fadd/.../fnmul h2,h0,h1 */
-            ei(e, 0x1EE02008u | (2u << 5));              /* fcmp h2, #0 : NaN? */
-            u8 *slow = bcond_fwd(e, 6);
-            icount_add(be, 1);
-            vop_slowpath(be, o, slow, 2);
-            vop_dst(be, 2, rd);
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
+            ei(e, vop_regs3(insn, 2, n, m));             /* fadd/.../fnmul h2 */
+            vop_nan_tail_sc(be, o, rd, 3, NULL);
             break;
         }
         case VC_H3: {   /* half FMADD family. The interpreter computes in double
@@ -1325,23 +1289,20 @@ static void emit_vop(BE *be, const IROp *o) {
                          * would differ (a tiny addend below double's ULP), so
                          * mirror it: widen exact to double, double FMA, fcvt
                          * h,d (single narrow). NaN-gated. */
-            unsigned ra = (insn >> 10) & 31;
             int o1 = (insn >> 21) & 1, o0 = (insn >> 15) & 1;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
-            vop_src(be, 3, ra);
-            ei(e, 0x1EE2C000u | (0u << 5) | 0);          /* fcvt d0, h0 */
-            ei(e, 0x1EE2C000u | (1u << 5) | 1);          /* fcvt d1, h1 */
-            ei(e, 0x1EE2C000u | (3u << 5) | 3);          /* fcvt d3, h3 */
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
+            unsigned a = vop_in(be, 3, (insn >> 10) & 31);
+            ei(e, 0x1EE2C000u | (n << 5) | 0);           /* fcvt d0, Hn */
+            ei(e, 0x1EE2C000u | (m << 5) | 1);           /* fcvt d1, Hm */
+            ei(e, 0x1EE2C000u | (a << 5) | 3);           /* fcvt d3, Ha */
             ei(e, 0x1F400000u | ((u32)o1 << 21) | (1u << 16) |
                   ((u32)o0 << 15) | (3u << 10) | (0u << 5) | 2);  /* fmadd d2 */
+            vop_map(be, rd);
             ei(e, 0x1E602008u | (2u << 5));              /* fcmp d2, #0 : NaN? */
             u8 *slow = bcond_fwd(e, 6);
             ei(e, 0x1E63C000u | (2u << 5) | 2);          /* fcvt h2, d2 */
-            icount_add(be, 1);
-            vop_slowpath(be, o, slow, 2);
-            vop_dst(be, 2, rd);
+            vop_gate(be, o, rd, slow, NULL);
             break;
         }
         case VC_VH3: case VC_VHMULX: {  /* vector half three-same arith / FMULX:
@@ -1349,26 +1310,20 @@ static void emit_vop(BE *be, const IROp *o) {
                           * 0*inf->2 special case) match the interpreter. */
             unsigned Q = (insn >> 30) & 1;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
-            u32 w = (insn & ~((0x1Fu << 5) | (0x1Fu << 16) | 0x1Fu)) |
-                    (1u << 16) | (0u << 5) | 2;
-            ei(e, w);                                    /* v2 = fadd/.../fmulx */
-            ei(e, 0x0E402400u | ((u32)Q << 30) | (2u << 16) | (2u << 5) | 16);
-            ei(e, 0x9E660000u | (16u << 5) | 16);        /* fmov x16, d16 */
-            if (Q) { ei(e, 0x9EAE0000u | (16u << 5) | 17); ei(e, 0x8A110210u); }
-            ei(e, 0xB100041Fu | (16u << 5));             /* cmn x16, #1 */
-            u8 *slow = bcond_fwd(e, 1);                  /* b.ne: NaN lane */
-            icount_add(be, 1);
-            vop_slowpath(be, o, slow, 2);
-            vop_dst(be, 2, rd);
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
+            ei(e, vop_regs3(insn, 2, n, m));             /* v2 = fadd/.../fmulx */
+            vop_nan_tail(be, o, rd, (int)Q, CMEQ_H(Q), NULL);
             break;
         }
-        case VC_VH2M: {   /* vector half two-reg misc: FABS/FNEG/FSQRT/FRINT*
-                           * (replay + NaN gate; FRINTX/I also gate on
-                           * FPCR.RMode == RN, see rmode_gate) or FCMxx#0
-                           * (replay, mask, no gate). */
-            unsigned Q = (insn >> 30) & 1;
+        case VC_VH2M: case VC_VMISCF: {
+            /* Vector two-misc FP, half, and S/D: FABS/FNEG/FSQRT/FRINT*, the
+             * converts and estimates (replay + NaN gate; FRINTX/I also gate
+             * on FPCR.RMode == RN, see rmode_gate) or FCMxx #0 (replay, a
+             * mask: NaN -> false on both engines, IOC via host flags). The
+             * gate: the interpreter computes the single forms through double,
+             * quieting SNaNs the native op preserves, and the estimates
+             * canonicalize. */
+            unsigned Q = (insn >> 30) & 1, sz = (insn >> 22) & 1;
             unsigned key = (((insn >> 29) & 1) << 6) | (((insn >> 23) & 1) << 5) |
                            ((insn >> 12) & 0x1f);
             int is_cmp = (key == 0x2c || key == 0x6c || key == 0x2d ||
@@ -1377,18 +1332,18 @@ static void emit_vop(BE *be, const IROp *o) {
              * the gate's own compare must not run on them either. */
             int ungated = is_cmp || key == 0x2f || key == 0x6f;
             u8 *slow2 = NULL;
-            vop_src(be, 0, rn);
-            u32 w = (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2;
-            if (ungated) {                               /* mask / sign bit */
-                ei(e, w);                                /* v2 = fcmxx v0,#0 */
+            if (ungated) {
                 icount_add(be, 1);
-                vop_dst(be, 2, rd);
+                vop_replay2(be, insn);
                 break;
             }
             materialize_flags(be);
+            unsigned n = vop_in(be, 0, rn);
+            vop_map(be, rd);                             /* before the first branch */
             if (key == 0x59 || key == 0x79) slow2 = rmode_gate(be);
-            ei(e, w);                                    /* v2 = replayed op */
-            vop_nan_tail(be, o, rd, (int)Q, CMEQ_H(Q), slow2);
+            ei(e, vop_regs2(insn, 2, n));                /* v2 = replayed op */
+            vop_nan_tail(be, o, rd, (int)Q,
+                         vclass == VC_VH2M ? CMEQ_H(Q) : CMEQ_SD(Q, sz), slow2);
             break;
         }
         case VC_VHEST: {  /* vector half FRECPE/FRSQRTE: replay native estimate
@@ -1397,51 +1352,22 @@ static void emit_vop(BE *be, const IROp *o) {
                            * estimates are the architected table). */
             unsigned Q = (insn >> 30) & 1;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            ei(e, (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2);
+            ei(e, vop_regs2(insn, 2, vop_in(be, 0, rn)));
             vop_nan_tail(be, o, rd, (int)Q, CMEQ_H(Q), NULL);
-            break;
-        }
-        case VC_VMISCF: {
-            /* Vector two-misc FP (S/D page): replay. The compares need no
-             * gate (NaN -> false on both engines, IOC via host flags); the
-             * rest are NaN-gated — the interpreter computes the single forms
-             * through double, quieting SNaNs the native op preserves, and
-             * the estimates canonicalize, so a NaN result re-runs there.
-             * FRINTX/I additionally bail unless FPCR.RMode is RN. */
-            unsigned Q = (insn >> 30) & 1, sz = (insn >> 22) & 1;
-            unsigned key = (((insn >> 29) & 1) << 6) | (((insn >> 23) & 1) << 5) |
-                           ((insn >> 12) & 0x1f);
-            int is_cmp = (key == 0x2c || key == 0x6c || key == 0x2d ||
-                          key == 0x6d || key == 0x2e);
-            /* ... and FABS/FNEG, which are the sign bit and raise nothing. */
-            int ungated = is_cmp || key == 0x2f || key == 0x6f;
-            u8 *slow2 = NULL;
-            vop_src(be, 0, rn);
-            u32 w = (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2;
-            if (ungated) {
-                ei(e, w);                                /* v2 = fcmxx / fabs / fneg */
-                icount_add(be, 1);
-                vop_dst(be, 2, rd);
-                break;
-            }
-            materialize_flags(be);
-            if (key == 0x59 || key == 0x79) slow2 = rmode_gate(be);
-            ei(e, w);                                    /* v2 = replayed op */
-            vop_nan_tail(be, o, rd, (int)Q, CMEQ_SD(Q, sz), slow2);
             break;
         }
         case VC_FRINTS: {
             /* Scalar FRINT: native replay (every mode exists as an
              * instruction); NaN-gated, and the FPCR.RMode-driven modes (X/I)
-             * take the helper when the guest mode is not RN. */
+             * are the interpreter's when the guest mode is not RN. */
             unsigned ftype = (insn >> 22) & 3;
             unsigned opc = (insn >> 15) & 0x3f;
             u8 *slow2 = NULL;
             materialize_flags(be);
-            vop_src(be, 0, rn);
+            unsigned n = vop_in(be, 0, rn);
+            vop_map(be, rd);                             /* before the first branch */
             if (opc == 0xe || opc == 0xf) slow2 = rmode_gate(be);
-            ei(e, (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2);
+            ei(e, vop_regs2(insn, 2, n));
             vop_nan_tail_sc(be, o, rd, ftype, slow2);
             break;
         }
@@ -1453,10 +1379,8 @@ static void emit_vop(BE *be, const IROp *o) {
              * result gate covers it. */
             unsigned Q = (insn >> 30) & 1, sz = (insn >> 22) & 1;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
-            ei(e, (insn & ~((0x1Fu << 5) | (0x1Fu << 16) | 0x1Fu)) |
-                  (1u << 16) | (0u << 5) | 2);
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
+            ei(e, vop_regs3(insn, 2, n, m));
             vop_nan_tail(be, o, rd, (int)Q, CMEQ_SD(Q, sz), NULL);
             break;
         }
@@ -1466,51 +1390,48 @@ static void emit_vop(BE *be, const IROp *o) {
             unsigned sz = (insn >> 22) & 1;
             unsigned opc3s = (insn >> 11) & 0x1f;
             int is_cmp = (opc3s == 0x1c || opc3s == 0x1d);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
-            u32 w = (insn & ~((0x1Fu << 5) | (0x1Fu << 16) | 0x1Fu)) |
-                    (1u << 16) | (0u << 5) | 2;
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
             if (is_cmp) {
-                ei(e, w);
+                ei(e, vop_regs3(insn, vop_out(be, rd, 0), n, m));
+                vop_out_done(be, rd);
                 icount_add(be, 1);
-                vop_dst(be, 2, rd);
                 break;
             }
             materialize_flags(be);
-            ei(e, w);
+            ei(e, vop_regs3(insn, 2, n, m));
             vop_nan_tail_sc(be, o, rd, sz, NULL);
             break;
         }
         case VC_FPAIRS: {
             /* Scalar pairwise: ADDP.d (integer, exact) / FADDP (NaN-gated). */
             unsigned U = (insn >> 29) & 1, sz = (insn >> 22) & 1;
-            vop_src(be, 0, rn);
-            u32 w = (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2;
             if (!U) {                                    /* ADDP.d */
-                ei(e, w);
                 icount_add(be, 1);
-                vop_dst(be, 2, rd);
+                vop_replay2(be, insn);
                 break;
             }
             materialize_flags(be);
-            ei(e, w);
+            ei(e, vop_regs2(insn, 2, vop_in(be, 0, rn)));
             vop_nan_tail_sc(be, o, rd, sz, NULL);
             break;
         }
         case VC_FELEM: {
             /* Vector FP by-element: replay. The half form's Vm field is
-             * only 4 bits (bit 20 carries part of the index) — preserve it.
-             * Vd is the accumulator for FMLA/FMLS. */
+             * only 4 bits (bit 20 carries part of the index), so its Vm goes
+             * into v1. Vd is the accumulator for FMLA/FMLS. */
             unsigned Q = (insn >> 30) & 1, size = (insn >> 22) & 3;
             unsigned opce = (insn >> 12) & 0xf;
-            unsigned rmm = (size == 0) ? ((insn >> 16) & 0xf) : rm;
-            u32 rmmask = (size == 0) ? (0xFu << 16) : (0x1Fu << 16);
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rmm);
+            unsigned n = vop_in(be, 0, rn);
+            u32 w;
+            if (size == 0) {
+                vop_src(be, 1, (insn >> 16) & 0xf);
+                w = (vop_regs2(insn, 2, n) & ~(0xFu << 16)) | (1u << 16);
+            } else {
+                w = vop_regs3(insn, 2, n, vop_in(be, 1, rm));
+            }
             if (opce == 0x1 || opce == 0x5) vop_src(be, 2, rd);
-            ei(e, (insn & ~(rmmask | (0x1Fu << 5) | 0x1Fu)) |
-                  (1u << 16) | (0u << 5) | 2);
+            ei(e, w);
             vop_nan_tail(be, o, rd, (int)Q,
                          (size == 0) ? CMEQ_H(Q) : CMEQ_SD(Q, size & 1),
                          NULL);
@@ -1522,11 +1443,9 @@ static void emit_vop(BE *be, const IROp *o) {
             unsigned size = (insn >> 22) & 3;
             unsigned opce = (insn >> 12) & 0xf;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
             if (opce == 0x1 || opce == 0x5) vop_src(be, 2, rd);
-            ei(e, (insn & ~((0x1Fu << 16) | (0x1Fu << 5) | 0x1Fu)) |
-                  (1u << 16) | (0u << 5) | 2);
+            ei(e, vop_regs3(insn, 2, n, m));
             vop_nan_tail_sc(be, o, rd, size & 1, NULL);
             break;
         }
@@ -1540,33 +1459,32 @@ static void emit_vop(BE *be, const IROp *o) {
             unsigned ft = half ? 3u : (((insn >> 22) & 1) ? 1u : 0u);
             unsigned opcm = (insn >> 12) & 0x1f;
             materialize_flags(be);
-            vop_src(be, 0, rn);
+            unsigned n = vop_in(be, 0, rn);
             if (opcm == 0x1f) {                          /* FRECPX */
                 /* NaN iff (operand << (1|17)) unsigned-> above the shifted
                  * exponent mask: S 0xff000000, D 0xffe0000000000000, H
                  * 0xf8000000 (half read via the S view, garbage shifted out). */
+                vop_map(be, rd);
                 if (ft == 1) {
-                    ei(e, 0x9E660000u | (0u << 5) | 16);         /* fmov x16, d0 */
+                    ei(e, 0x9E660000u | (n << 5) | 16);          /* fmov x16, Dn */
                     ei(e, 0xD3400000u | (63u << 16) | (62u << 10) |
                           (16u << 5) | 16);                      /* lsl x16, #1 */
                     ei(e, enc_movz(1, 17, 0xffe0, 3));           /* x17 = mask */
                     ei(e, 0xEB11021Fu);                          /* cmp x16, x17 */
                 } else {
                     unsigned sh = (ft == 3) ? 17u : 1u;
-                    ei(e, 0x1E260000u | (0u << 5) | 16);         /* fmov w16, s0 */
+                    ei(e, 0x1E260000u | (n << 5) | 16);          /* fmov w16, Sn */
                     ei(e, 0x53000000u | ((32u - sh) << 16) |
                           ((31u - sh) << 10) | (16u << 5) | 16); /* lsl w16, #sh */
                     ei(e, enc_movz(0, 17, (ft == 3) ? 0xf800 : 0xff00, 1));
                     ei(e, 0x6B11021Fu);                          /* cmp w16, w17 */
                 }
                 u8 *slow = bcond_fwd(e, 8);                      /* b.hi: NaN */
-                ei(e, (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2);
-                icount_add(be, 1);
-                vop_slowpath2(be, o, slow, NULL, 2);
-                vop_dst(be, 2, rd);
+                ei(e, vop_regs2(insn, 2, n));
+                vop_gate(be, o, rd, slow, NULL);
                 break;
             }
-            ei(e, (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2);
+            ei(e, vop_regs2(insn, 2, n));
             vop_nan_tail_sc(be, o, rd, ft, NULL);
             break;
         }
@@ -1579,11 +1497,9 @@ static void emit_vop(BE *be, const IROp *o) {
             unsigned keyh = (((insn >> 29) & 1) << 4) | (((insn >> 23) & 1) << 3) |
                             ((insn >> 11) & 7);
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            unsigned n = vop_in(be, 0, rn), m = vop_in(be, 1, rm);
             if (keyh == 0x01 || keyh == 0x09) vop_src(be, 2, rd);
-            ei(e, (insn & ~((0x1Fu << 5) | (0x1Fu << 16) | 0x1Fu)) |
-                  (1u << 16) | (0u << 5) | 2);
+            ei(e, vop_regs3(insn, 2, n, m));
             vop_nan_tail(be, o, rd, (int)Q, CMEQ_H(Q), NULL);
             break;
         }
@@ -1591,14 +1507,11 @@ static void emit_vop(BE *be, const IROp *o) {
             /* VC_F1's FSQRT is self-counted (ir.h): the x86 backend has to
              * NaN-gate it, so the frontend keeps it out of ninsns for every
              * host. This backend replays the guest fsqrt natively and needs
-             * no gate, but it still owes the inline count. x16 is the only
-             * register icount_add touches and nothing below has claimed it
-             * yet. VC_F1 is the sole self-counted class reaching `default`;
-             * the rest have their own cases above, which count there. */
+             * no gate, but it still owes the inline count. VC_F1 is the sole
+             * self-counted class reaching `default`; the rest have their own
+             * cases above, which count there. */
             if (vop_self_counted(vclass, insn)) icount_add(be, 1);
-            /* Renumber-and-replay. Vector sources -> v0 (Rn), v1 (Rm);
-             * Vd preloaded into the result reg v2 for the read-modify
-             * forms (BSL/BIT/BIF, INS). GPR-linked forms use x16. */
+            /* Renumber-and-replay, on the registers themselves. */
             unsigned opc3 = (insn >> 11) & 0x1f;
             int has_rm = (vclass == VC_BITW || vclass == VC_ADDSUB ||
                           vclass == VC_CM3 || vclass == VC_MINMAX ||
@@ -1628,53 +1541,30 @@ static void emit_vop(BE *be, const IROp *o) {
                            !((insn >> 29) & 1) &&
                            (((insn >> 11) & 0xf) == 5 ||   /* SMOV */
                             ((insn >> 11) & 0xf) == 7));   /* UMOV */
-            (void)opc3;
 
             if (vclass == VC_FCSEL) flags_to_host(be);
             if (vclass == VC_FCCMP) flags_to_host(be);   /* reads + writes */
             if (vclass == VC_FCMP) materialize_flags(be);   /* fcmp clobbers */
-            u32 w = insn & ~0x1Fu;               /* clear Rd */
-            if (gpr_dst) {
-                if (o->dst == VREG_ZERO) break;
-                vop_src(be, 0, rn);
-                w = (w & ~(0x1Fu << 5)) | (0u << 5) | 16;    /* Rn=v0, Rd=x16 */
-                ei(e, w);
-                int hd = ra_def(be, o->dst);
-                ei(e, enc_mov(1, (unsigned)hd, 16));
+            if (gpr_dst) {                       /* into XZR as well: a convert
+                                                  * has its flags to raise */
+                unsigned n = vop_in(be, 0, rn);
+                ei(e, vop_regs2(insn, ra_dst(be, o->dst), n));
                 break;
             }
-            if (gpr_src) {
-                int hsrc = ra_use(be, o->a);
-                ei(e, enc_mov(1, 16, (unsigned)hsrc));
-                w = (w & ~(0x1Fu << 5)) | (16u << 5) | 2;    /* Rn=x16, Rd=v2 */
-                if (reads_rd)                    /* INS (general) */
-                    vop_src(be, 2, rd);
-                ei(e, w);
-                vop_dst(be, 2, rd);
-                break;
-            }
-            /* vector-only (or FCMP, which writes NZCV instead of Vd) */
-            vop_src(be, 0, rn);
-            if (has_rm) vop_src(be, 1, rm);
-            if (reads_rd) vop_src(be, 2, rd);
-            w = (w & ~((0x1Fu << 5) | (0x1Fu << 16))) | (0u << 5) | 2;
-            if (has_rm) w |= 1u << 16;
-            else        w |= (insn & (0x1Fu << 16));   /* keep imm fields */
-            if (vclass == VC_SHIFTI || vclass == VC_SSHIFTI)
-                /* bits 22:16 are immh:immb */
-                w = (insn & ~((0x1Fu << 5) | 0x1Fu)) | (0u << 5) | 2;
+            /* Rn; and where there is no Rm, its field is an immediate's */
+            unsigned n = gpr_src ? ra_src(be, o->a) : vop_in(be, 0, rn);
+            u32 w = has_rm ? vop_regs3(insn, 0, n, vop_in(be, 1, rm))
+                           : vop_regs2(insn, 0, n);
             if (vclass == VC_FCMP || vclass == VC_FCCMP) {
-                w = (insn & ~((0x1Fu << 5) | (0x1Fu << 16))) | (0u << 5);
-                if (vclass == VC_FCCMP || !((insn >> 3) & 1))
-                    w |= 1u << 16;               /* Rm=v1 */
-                ei(e, w);                        /* host NZCV = result */
+                ei(e, w | rd);                   /* host NZCV = result; the low
+                                                  * bits are none of a register */
                 ei(e, 0xD53B4200u | 16);         /* mrs x16, nzcv */
                 ei(e, enc_str(2, 16, 28, (unsigned)OFF_NZCV));
                 be->fl = FL_MEM;
                 break;
             }
-            ei(e, w);
-            vop_dst(be, 2, rd);
+            ei(e, w | vop_out(be, rd, reads_rd));
+            vop_out_done(be, rd);
             break;
         }
     }
@@ -1708,7 +1598,7 @@ static void emit_atomic_up(BE *be, const IRBlock *ir, int i) {
     int ha = ra_use(be, o->a);                   /* base = monitor address */
     /* Before the monitor is consulted: a monitor miss skips the stores, so
      * putting the SP check on them would let a misaligned SP through. */
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
+    emit_spchk(be, o, ha);
     ei(e, enc_ldr(2, 16, 28, (unsigned)offsetof(CPU, excl_valid)));
     ei(e, 0x7100001Fu | (16u << 5));             /* cmp w16, #0 */
     be->at_f0 = bcond_fwd(e, 0);                 /* b.eq fail */
@@ -1718,27 +1608,20 @@ static void emit_atomic_up(BE *be, const IRBlock *ir, int i) {
     be->fl = FL_MEM;
 }
 
-/* IRO_ALIGN (one CPU; mirrors backend_x86_64.c emit_align): tst against the
- * mask, and misaligned, jit_exec1 raises the alignment fault and the block
- * ends. The mask is 1, 3, 7 or 15, a logical immediate of 1 to 4 ones. */
+/* IRO_ALIGN (one CPU): the alignment an exclusive, ordered or atomic access
+ * must have, ahead of the probed ops it lowers to; an SP base takes the
+ * SP-alignment check first. Misaligned, the interpreter runs the whole
+ * instruction, raising the alignment fault, and the block ends whatever it
+ * did (JSite.ends): the inline ops after this one must not run. The mask is
+ * 1, 3, 7 or 15. */
 static void emit_align(BE *be, const IROp *o) {
-    Emit *e = be->e;
     materialize_flags(be);                        /* the tst sets NZCV */
     int ha = ra_use(be, o->a);
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
-    unsigned ones = (unsigned)__builtin_popcount(o->aux);
-    ei(e, 0xF240001Fu | ((ones - 1) << 10) |      /* tst x[ha], #mask */
-          ((unsigned)ha << 5));
-    u8 *aligned = bcond_fwd(e, 0);                /* b.eq aligned (Z=1) */
-    slow_store_dirty(be);
-    ei(e, enc_mov(1, 0, 28));                     /* jit_exec1(c, pc, insn) */
-    emit_imm64(e, 1, o->imm2pc);
-    ei(e, enc_movz(0, 2, (u32)o->imm & 0xffff, 0));
-    ei(e, enc_movk(0, 2, ((u32)o->imm >> 16) & 0xffff, 1));
-    ei(e, enc_ldr(3, 16, 27, (unsigned)offsetof(JitEnv, helper_exec1)));
-    ei(e, enc_blr(16));
-    exit_plain(be, o->icnt);
-    fwd_here(e, aligned);
+    emit_spchk(be, o, ha);
+    ei(be->e, 0xF240001Fu | ((unsigned)(__builtin_popcount(o->aux) - 1) << 10) |
+              ((unsigned)ha << 5));               /* tst x[ha], #mask */
+    u8 *br = bcond_fwd(be->e, 1);
+    out_site(be, br, site_here(be, JS_INSN, o));
 }
 
 static void emit_atomic_end(BE *be, const IROp *o) {
@@ -1775,11 +1658,6 @@ static void emit_atomic_end(BE *be, const IROp *o) {
 }
 
 /* -- guest threads running concurrently: a host-atomic op -- */
-static void cbnz_to(Emit *e, int w, unsigned rt, const u8 *target) {
-    s64 off = target - e->rx;
-    ei(e, ((u32)w << 31) | 0x35000000u |
-          ((((u32)(off >> 2)) & 0x7FFFFu) << 5) | rt);
-}
 /* exclusives/ordered encodings, size-suffixed, [Xn] addressing */
 static u32 enc_ldaxr(unsigned szl, unsigned rt, unsigned rn) {
     return ((u32)szl << 30) | 0x085FFC00u | (rn << 5) | rt;
@@ -1802,61 +1680,45 @@ static u32 enc_eor(unsigned rd, unsigned rn, unsigned rm) {   /* 64-bit */
 #define OFF_EXCL_SIZE  ((unsigned)offsetof(CPU, excl_size))
 #define OFF_EXCL_VAL   ((unsigned)offsetof(CPU, excl_val))
 
-/* One IRO_ATOMIC (mirrors backend_x86_64.c). Fast path: align gate + probe
- * + ldaxr/stlxr sequence; result converges in x16. Slow path re-runs the
- * insn via jit_exec1 (self-counting; the fast path bumps icount inline). */
+/* One IRO_ATOMIC: the alignment test, the probe (for a write, where the
+ * instruction may store), and one host atomic operation, the loaded or old
+ * value or the status in x16 until it is in dst's register. Misaligned, or
+ * anything but a D-TLB miss, the interpreter runs the instruction, and counts
+ * it: it is not in ninsns, the inline operation counts itself, last, so that
+ * one a host fault broke off has not. */
 static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
     Emit *e = be->e;
     const IROp *o = &ir->ops[i];
     unsigned kind = AT_KIND(o->aux), szl = AT_SZL(o->aux);
     unsigned sz = 1u << szl;
-    int is_load_kind = (kind == AT_LDX || kind == AT_LDAR);
-    int need = is_load_kind ? 1 : 2;
-    int uses_b = !(kind == AT_LDX || kind == AT_LDAR);
+    const int load = kind == AT_LDX || kind == AT_LDAR;
 
     materialize_flags(be);
-    int hb = uses_b ? ra_use(be, o->b) : -1;
-    int hs = (kind == AT_CAS) ? ra_use(be, o->cc) : -1;
+    unsigned hb = load ? XZR : ra_src(be, o->b);
+    unsigned hs = kind == AT_CAS ? ra_src(be, o->cc) : XZR;
     int ha = ra_use(be, o->a);
-    /* Ahead of the probe and the alignment gate: an SP base takes the
-     * SP-alignment check first, as in the interpreter. */
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, ha, o->imm2pc, o->icnt);
-    ei(e, enc_mov(1, 1, (unsigned)ha));           /* x1 = va */
-
-    u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL, *slow3 = NULL;
+    emit_spchk(be, o, ha);
+    int hd = o->dst == VREG_ZERO ? -1 : ra_map_clean(be, o->dst);
+    JSite *s = site_here(be, JS_INSN, o);
+    if (hd >= 0) be->dirty[o->dst] = 1;           /* behind the site, whichever way */
     if (UNLIKELY(be->env->slowmem)) {
-        slow0 = b_fwd(e);
-    } else {
-        if (sz > 1) {                             /* alignment gate */
-            ei(e, enc_andi64(16, 1, 0, szl - 1)); /* and x16, x1, #sz-1 */
-            slow1 = cbnz_fwd(e, 1, 16);
-        }
-        ei(e, enc_andi64(16, 1, 52, 51));         /* page address (aligned: no cross) */
-        ei(e, enc_ldr(3, 2, 27,                   /* | the tag's low bits */
-                      (unsigned)offsetof(JitEnv, dtlb_ctxgen)));
-        ei(e, enc_orr(1, 16, 16, 2));
-        ei(e, enc_ubfm(1, 17, 1, 8, 63));
-        ei(e, enc_andi64(17, 17, (64 - 4) & 63,
-                         dtlb_idxbits(be) - 1));
-        ei(e, enc_ldr(3, 2, 27, (unsigned)offsetof(JitEnv, dtlb)));
-        ei(e, enc_addr(17, 2, 17));
-        ei(e, enc_ldr(3, 2, 17, 0));
-        ei(e, enc_cmp(2, 16));
-        slow2 = bcond_fwd(e, 1);                  /* b.ne slow */
-        ei(e, enc_ldr(3, 2, 17, 8));
-        slow3 = tbz_fwd(e, 2, need == 2 ? 1 : 0);
-        ei(e, enc_andi64(2, 2, 52, 51));          /* host page: & ~0xfff */
-        ei(e, enc_andi64(16, 1, 0, 11));          /* page offset */
-        ei(e, enc_addr(17, 2, 16));               /* x17 = host ptr */
+        out_site(be, b_fwd(e), s);
+        s->fast = s->done = cache_off(be);
+        return;
     }
-
-    u32 fix_fast = cache_off(be);
-    icount_add(be, 1);                            /* retires from here (x16) */
+    if (sz > 1) {
+        ei(e, 0xF240001Fu | ((szl - 1) << 10) | ((unsigned)ha << 5));   /* tst */
+        out_site(be, bcond_fwd(e, 1), s);
+    }
+    u8 *br = emit_probe(be, (unsigned)ha, 1, !load);   /* aligned: in one page */
+    out_add(be, br, s, miss_stub(be, !load));
+    s->fast = cache_off(be);
+    ei(e, enc_addr(17, 3, (unsigned)ha));         /* x17 = the host address */
 
     switch (kind) {
         case AT_LDX:
             ei(e, enc_ldst0(szl, 1, 16, 17));     /* zero-extended load */
-            ei(e, enc_str(3, 1, 28, OFF_EXCL_ADDR));
+            ei(e, enc_str(3, (unsigned)ha, 28, OFF_EXCL_ADDR));
             ei(e, enc_movz(1, 2, sz, 0));
             ei(e, enc_str(3, 2, 28, OFF_EXCL_SIZE));
             ei(e, enc_str(3, 16, 28, OFF_EXCL_VAL));
@@ -1868,7 +1730,7 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
             ei(e, enc_ldr(2, 16, 28, OFF_EXCL_VALID));
             u8 *f1 = cbz_fwd(e, 0, 16);
             ei(e, enc_ldr(3, 16, 28, OFF_EXCL_ADDR));
-            ei(e, enc_eor(16, 16, 1));
+            ei(e, enc_eor(16, 16, (unsigned)ha));
             u8 *f2 = cbnz_fwd(e, 1, 16);
             ei(e, enc_ldr(3, 16, 28, OFF_EXCL_SIZE));
             ei(e, 0xF100001Fu | ((u32)sz << 10) | (16u << 5));  /* cmp x16,#sz */
@@ -1878,7 +1740,7 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
             ei(e, enc_ldaxr(szl, 16, 17));
             ei(e, enc_cmp(16, 2));
             u8 *f4 = bcond_fwd(e, 1);             /* memory changed: fail */
-            ei(e, enc_stlxr(szl, 16, (unsigned)hb, 17));
+            ei(e, enc_stlxr(szl, 16, hb, 17));
             cbnz_to(e, 0, 16, loop);
             ei(e, enc_movz(1, 16, 0, 0));         /* success: status 0 */
             u8 *join = b_fwd(e);
@@ -1892,12 +1754,12 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
             ei(e, enc_ldar(szl, 16, 17));
             break;
         case AT_STLR:
-            ei(e, enc_stlr(szl, (unsigned)hb, 17));
+            ei(e, enc_stlr(szl, hb, 17));
             break;
         case AT_SWP: {
             const u8 *loop = e->rx;
             ei(e, enc_ldaxr(szl, 16, 17));
-            ei(e, enc_stlxr(szl, 2, (unsigned)hb, 17));
+            ei(e, enc_stlxr(szl, 2, hb, 17));
             cbnz_to(e, 0, 2, loop);
             break;
         }
@@ -1905,12 +1767,12 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
             const u8 *loop = e->rx;
             ei(e, enc_ldaxr(szl, 16, 17));
             switch (kind) {
-                case AT_LDADD: ei(e, enc_addr(2, 16, (unsigned)hb)); break;
-                case AT_LDCLR: ei(e, enc_bic(2, 16, (unsigned)hb)); break;
-                case AT_LDEOR: ei(e, enc_eor(2, 16, (unsigned)hb)); break;
-                default:       ei(e, enc_orr(1, 2, 16, (unsigned)hb)); break;
+                case AT_LDADD: ei(e, enc_addr(2, 16, hb)); break;
+                case AT_LDCLR: ei(e, enc_bic(2, 16, hb)); break;
+                case AT_LDEOR: ei(e, enc_eor(2, 16, hb)); break;
+                default:       ei(e, enc_orr(1, 2, 16, hb)); break;
             }
-            ei(e, enc_stlxr(szl, 1, 2, 17));      /* status in w1 (va dead) */
+            ei(e, enc_stlxr(szl, 1, 2, 17));      /* status in w1 */
             cbnz_to(e, 0, 1, loop);
             break;
         }
@@ -1925,69 +1787,44 @@ static void emit_atomic_smp(BE *be, const IRBlock *ir, int i) {
                                 : (mx ? 0x8u : 0x3u);      /* HI / LO */
             const u8 *loop = e->rx;
             ei(e, enc_ldaxr(szl, 16, 17));        /* x16 = old (zext) */
-            unsigned co = 16, cb = (unsigned)hb;
+            unsigned co = 16, cb = hb;
             if (szl < 3) {
                 if (sgn) {                        /* sxt{b,h,w} x2/x1 */
                     u32 imms = (8u << szl) - 1;
                     ei(e, 0x93400000u | (imms << 10) | (16u << 5) | 2);
-                    ei(e, 0x93400000u | (imms << 10) | ((u32)hb << 5) | 1);
+                    ei(e, 0x93400000u | (imms << 10) | (hb << 5) | 1);
                     co = 2; cb = 1;
                 } else {                          /* truncate the operand */
-                    ei(e, enc_andi64(1, (unsigned)hb, 0, sz * 8 - 1));
+                    ei(e, enc_andi64(1, hb, 0, sz * 8 - 1));
                     cb = 1;
                 }
             }
             ei(e, enc_cmp(co, cb));
-            ei(e, 0x9A800000u | ((u32)hb << 16) | (cond << 12) |   /* csel */
+            ei(e, 0x9A800000u | (hb << 16) | (cond << 12) |        /* csel */
                   (16u << 5) | 2);                /* x2 = old wins ? x16 : hb */
             ei(e, enc_stlxr(szl, 1, 2, 17));
             cbnz_to(e, 0, 1, loop);
             break;
         }
         case AT_CAS: {
-            unsigned hexp = (unsigned)hs;
+            unsigned hexp = hs;
             if (szl < 3) {                        /* compare truncated */
-                ei(e, enc_andi64(2, (unsigned)hs, 0, sz * 8 - 1));
+                ei(e, enc_andi64(2, hs, 0, sz * 8 - 1));
                 hexp = 2;
             }
             const u8 *loop = e->rx;
             ei(e, enc_ldaxr(szl, 16, 17));
             ei(e, enc_cmp(16, hexp));
             u8 *out = bcond_fwd(e, 1);            /* b.ne: no store */
-            ei(e, enc_stlxr(szl, 1, (unsigned)hb, 17));
+            ei(e, enc_stlxr(szl, 1, hb, 17));
             cbnz_to(e, 0, 1, loop);
             fwd_here(e, out);
             break;
         }
     }
-    u8 *done = b_fwd(e);
-
-    /* ---- slow path: re-run the insn in the interpreter ---- */
-    fwd_here(e, slow0);
-    fwd_here(e, slow1);
-    fwd_here(e, slow2);
-    fwd_here(e, slow3);
-    be_fixup_add(be->env, fix_fast, cache_off(be));
-    slow_store_dirty(be);
-    ei(e, enc_mov(1, 0, 28));                     /* jit_exec1(c, pc, insn) */
-    emit_imm64(e, 1, o->imm2pc);
-    ei(e, enc_movz(0, 2, (u32)o->imm & 0xffff, 0));
-    ei(e, enc_movk(0, 2, ((u32)o->imm >> 16) & 0xffff, 1));
-    ei(e, enc_ldr(3, 16, 27, (unsigned)offsetof(JitEnv, helper_exec1)));
-    ei(e, enc_blr(16));
-    u8 *ok = cbz_fwd(e, 0, 0);
-    exit_plain(be, o->icnt);
-    fwd_here(e, ok);
-    slow_reload_clobbered(be);
-    if (o->dst != VREG_ZERO)
-        ld_home(be, 16, o->dst);
-    fwd_here(e, done);
-
-    if (o->dst != VREG_ZERO) {
-        int hd = ra_def(be, o->dst);
-        ei(e, enc_mov(1, (unsigned)hd, 16));
-    }
-    be->fl = FL_MEM;
+    if (hd >= 0) ei(e, enc_mov(1, (unsigned)hd, 16));
+    icount_add(be, 1);
+    s->done = cache_off(be);
 }
 
 static void emit_atomic(BE *be, const IRBlock *ir, int i) {
@@ -2018,9 +1855,9 @@ int be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
     b->in_head = ~0u;
 
     /* safepoint: hot entry is ldr+cbnz, the exit body sits after the
-     * block's last op (cold). c->pc must be restored to the block's start
-     * on that path: a direct chain jump into this block bypassed the
-     * predecessor's exit-stub pc write, so c->pc is stale on entry. */
+     * block's last op (cold). It says which block it left at the entry of,
+     * for the dispatcher to set c->pc, which no jump from block to block
+     * does. */
     ei(e, enc_ldr(2, 16, 27, (unsigned)offsetof(JitEnv, interrupt)));
     u8 *cold = cbnz_fwd(e, 0, 16), *cold2 = NULL;
     if (be.sys) {
@@ -2038,31 +1875,22 @@ int be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
         i += emit_op(&be, ir, i);
 
     if (e->overflow) return -1;
+    emit_outs(&be);
     fwd_here(e, cold);
     if (cold2) fwd_here(e, cold2);
-    emit_imm64(e, 16, b->pc);
-    ei(e, enc_str(3, 16, 28, (unsigned)OFF_PC));
-    exit_plain(&be, 0);
+    emit_imm32(e, 0, JIT_EXIT_ENTRY | (u32)(b - env->arena));
+    b_to(e, env->epilogue_rx);
     return e->overflow ? -1 : 0;
 }
 
 static void emit_call1(BE *be, const IROp *o) {
-    Emit *e = be->e;
     sync_all(be);
     materialize_flags(be);
     invalidate_all(be);
-    ei(e, enc_mov(1, 0, 28));                     /* x0 = CPU* */
-    emit_imm64(e, 1, o->imm);                     /* x1 = guest pc */
-    ei(e, enc_movz(0, 2, o->aux & 0xffff, 0));    /* w2 = insn */
-    ei(e, enc_movk(0, 2, o->aux >> 16, 1));
-    ei(e, enc_ldr(3, 16, 27,
-                  o->w ? (unsigned)offsetof(JitEnv, helper_exec1_ic)
-                       : (unsigned)offsetof(JitEnv, helper_exec1)));
-    ei(e, enc_blr(16));
-    u8 *cont = cbz_fwd(e, 0, 0);                  /* cbz w0, cont */
-    exit_plain(be, o->icnt);
-    fwd_here(e, cont);
-    be->fl = FL_MEM;
+    const JSite *s = site_here(be, JS_CALL, o);
+    emit_imm32(be->e, 1, (u32)(s - be->env->sites));
+    if (o->w) b_to(be->e, be->env->last1_rx);
+    else      bl_to(be->e, be->env->call1_rx);
 }
 
 /* Emits ir->ops[i]; returns how many IR ops were consumed (terminal
@@ -2081,9 +1909,8 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             break;
         }
         case IRO_MOV: {
-            int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
-            ei(e, enc_mov(w, (unsigned)hd, (unsigned)ha));
+            unsigned ha = ra_src(be, o->a);
+            ei(e, enc_mov(w, ra_dst(be, o->dst), ha));
             break;
         }
         case IRO_MOVK: {
@@ -2113,7 +1940,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             int S = (o->op == IRO_ADCS || o->op == IRO_SBCS) &&
                     !o->flags_dead;
             int sbc = (o->op == IRO_SBC || o->op == IRO_SBCS);
-            if (o->flags_dead && o->dst == VREG_ZERO) break;   /* fully dead */
             flags_to_host(be);
             alu3(be, w, base[(sbc << 1) | S], o->dst, o->a, o->b);
             if (S) set_flags_state(be, ir, i);
@@ -2145,22 +1971,23 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                     !o->flags_dead;
             int sub = (o->op == IRO_SUBI || o->op == IRO_SUBIS);
             u64 imm = w ? o->imm : (u32)o->imm;
+            if (!S && o->dst == VREG_ZERO) break;   /* Rd 31 is SP there */
             int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
+            unsigned hd = ra_dst(be, o->dst);
             u32 base = sub ? (S ? 0x71000000u : 0x51000000u)
                            : (S ? 0x31000000u : 0x11000000u);
             if ((imm & ~0xfffULL) == 0) {
                 ei(e, ((u32)w << 31) | base | ((u32)imm << 10) |
-                      ((u32)ha << 5) | (u32)hd);
+                      ((u32)ha << 5) | hd);
             } else if ((imm & ~0xfff000ULL) == 0) {
                 ei(e, ((u32)w << 31) | base | (1u << 22) |
-                      ((u32)(imm >> 12) << 10) | ((u32)ha << 5) | (u32)hd);
+                      ((u32)(imm >> 12) << 10) | ((u32)ha << 5) | hd);
             } else {
                 emit_imm64(e, 17, imm);
                 u32 rbase = sub ? (S ? 0x6B000000u : 0x4B000000u)
                                 : (S ? 0x2B000000u : 0x0B000000u);
                 ei(e, ((u32)w << 31) | rbase | (17u << 16) |
-                      ((u32)ha << 5) | (u32)hd);
+                      ((u32)ha << 5) | hd);
             }
             if (S) set_flags_state(be, ir, i);
             break;
@@ -2168,14 +1995,19 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
         case IRO_ANDI: case IRO_ANDIS: case IRO_ORRI: case IRO_EORI: {
             int S = (o->op == IRO_ANDIS) && !o->flags_dead;
             u64 imm = w ? o->imm : (u32)o->imm;
-            int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
-            emit_imm64(e, 17, imm);               /* wmask: reg form */
-            u32 base = o->op == IRO_ORRI ? 0x2A000000u
-                     : o->op == IRO_EORI ? 0x4A000000u
-                     : S ? 0x6A000000u : 0x0A000000u;
-            ei(e, ((u32)w << 31) | base | (17u << 16) | ((u32)ha << 5) |
-                  (u32)hd);
+            if (!S && o->dst == VREG_ZERO) break;   /* Rd 31 is SP there */
+            u32 base = o->op == IRO_ORRI ? 0x20000000u
+                     : o->op == IRO_EORI ? 0x40000000u
+                     : S ? 0x60000000u : 0, field;
+            unsigned ha = ra_src(be, o->a);
+            unsigned hd = ra_dst(be, o->dst);
+            base |= ((u32)w << 31) | (ha << 5) | hd;
+            if (enc_bitmask(w, imm, &field)) {
+                ei(e, base | 0x12000000u | field);
+            } else {                              /* nothing or all of them */
+                emit_imm64(e, 17, imm);
+                ei(e, base | 0x0A000000u | (17u << 16));
+            }
             if (S) set_flags_state(be, ir, i);
             break;
         }
@@ -2183,8 +2015,8 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
         case IRO_LSLI: case IRO_LSRI: case IRO_ASRI: {
             unsigned amt = (unsigned)o->imm & (w ? 63 : 31);
             unsigned width = w ? 64 : 32;
-            int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hd = ra_dst(be, o->dst);
             u32 bfm = (o->op == IRO_ASRI ? 0x13000000u : 0x53000000u) |
                       ((u32)w << 31) | ((u32)w << 22);
             unsigned immr, imms;
@@ -2195,120 +2027,125 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
                 immr = amt;
                 imms = width - 1;
             }
-            ei(e, bfm | (immr << 16) | (imms << 10) | ((u32)ha << 5) |
-                  (u32)hd);
+            ei(e, bfm | (immr << 16) | (imms << 10) | (ha << 5) |
+                  hd);
+            break;
+        }
+        case IRO_SXT: {                           /* SBFM Rd, Ra, #0, #bits-1 */
+            unsigned ha = ra_src(be, o->a);
+            unsigned hd = ra_dst(be, o->dst);
+            ei(e, 0x13000000u | ((u32)w << 31) | ((u32)w << 22) |
+                  (((u32)o->imm - 1) << 10) | (ha << 5) | hd);
             break;
         }
         case IRO_RORI: {
-            int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hd = ra_dst(be, o->dst);
             unsigned amt = (unsigned)o->imm & (w ? 63 : 31);
             ei(e, ((u32)w << 31) | 0x13800000u | ((u32)w << 22) |
-                  ((u32)ha << 16) | (amt << 10) | ((u32)ha << 5) | (u32)hd);
+                  (ha << 16) | (amt << 10) | (ha << 5) | hd);
             break;
         }
         case IRO_LSLV: case IRO_LSRV: case IRO_ASRV: case IRO_RORV: {
             static const u32 op2[] = { 0x2000, 0x2400, 0x2800, 0x2C00 };
-            int ha = ra_use(be, o->a);
-            int hb = ra_use(be, o->b);
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hb = ra_src(be, o->b);
+            unsigned hd = ra_dst(be, o->dst);
             ei(e, ((u32)w << 31) | 0x1AC00000u | op2[o->op - IRO_LSLV] |
-                  ((u32)hb << 16) | ((u32)ha << 5) | (u32)hd);
+                  (hb << 16) | (ha << 5) | hd);
             break;
         }
         case IRO_EXTR: {
-            int ha = ra_use(be, o->a);            /* hi */
-            int hb = ra_use(be, o->b);            /* lo */
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);            /* hi */
+            unsigned hb = ra_src(be, o->b);            /* lo */
+            unsigned hd = ra_dst(be, o->dst);
             /* EXTR Rd, Rn, Rm, #lsb: Rn ([9:5]) is the HIGH half, Rm
              * ([20:16]) the LOW half: Rd = (Rn:Rm) >> lsb */
             ei(e, ((u32)w << 31) | 0x13800000u | ((u32)w << 22) |
-                  ((u32)hb << 16) | (((u32)o->imm & 63) << 10) |
-                  ((u32)ha << 5) | (u32)hd);
+                  (hb << 16) | (((u32)o->imm & 63) << 10) |
+                  (ha << 5) | hd);
             break;
         }
 
         case IRO_MADD: case IRO_MSUB: {
-            int ha = ra_use(be, o->a);
-            int hb = ra_use(be, o->b);
-            int hr = (o->cc == VREG_ZERO) ? 31 : ra_use(be, o->cc);
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hb = ra_src(be, o->b);
+            unsigned hr = ra_src(be, o->cc);
+            unsigned hd = ra_dst(be, o->dst);
             ei(e, ((u32)w << 31) | 0x1B000000u |
-                  (o->op == IRO_MSUB ? 0x8000u : 0) | ((u32)hb << 16) |
-                  ((u32)hr << 10) | ((u32)ha << 5) | (u32)hd);
+                  (o->op == IRO_MSUB ? 0x8000u : 0) | (hb << 16) |
+                  (hr << 10) | (ha << 5) | hd);
             break;
         }
         case IRO_SMADDL: case IRO_SMSUBL: case IRO_UMADDL: case IRO_UMSUBL: {
-            int ha = ra_use(be, o->a);
-            int hb = ra_use(be, o->b);
-            int hr = (o->cc == VREG_ZERO) ? 31 : ra_use(be, o->cc);
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hb = ra_src(be, o->b);
+            unsigned hr = ra_src(be, o->cc);
+            unsigned hd = ra_dst(be, o->dst);
             u32 base = (o->op == IRO_SMADDL || o->op == IRO_SMSUBL)
                            ? 0x9B200000u : 0x9BA00000u;
             if (o->op == IRO_SMSUBL || o->op == IRO_UMSUBL) base |= 0x8000u;
-            ei(e, base | ((u32)hb << 16) | ((u32)hr << 10) | ((u32)ha << 5) |
-                  (u32)hd);
+            ei(e, base | (hb << 16) | (hr << 10) | (ha << 5) |
+                  hd);
             break;
         }
         case IRO_SMULH: case IRO_UMULH: {
-            int ha = ra_use(be, o->a);
-            int hb = ra_use(be, o->b);
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hb = ra_src(be, o->b);
+            unsigned hd = ra_dst(be, o->dst);
             ei(e, (o->op == IRO_SMULH ? 0x9B407C00u : 0x9BC07C00u) |
-                  ((u32)hb << 16) | ((u32)ha << 5) | (u32)hd);
+                  (hb << 16) | (ha << 5) | hd);
             break;
         }
         case IRO_UDIV: case IRO_SDIV: {
-            int ha = ra_use(be, o->a);
-            int hb = ra_use(be, o->b);
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hb = ra_src(be, o->b);
+            unsigned hd = ra_dst(be, o->dst);
             ei(e, ((u32)w << 31) | 0x1AC00800u |
-                  (o->op == IRO_SDIV ? 0x400u : 0) | ((u32)hb << 16) |
-                  ((u32)ha << 5) | (u32)hd);
+                  (o->op == IRO_SDIV ? 0x400u : 0) | (hb << 16) |
+                  (ha << 5) | hd);
             break;
         }
         case IRO_CLZ: {
-            int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
-            ei(e, ((u32)w << 31) | 0x5AC01000u | ((u32)ha << 5) | (u32)hd);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hd = ra_dst(be, o->dst);
+            ei(e, ((u32)w << 31) | 0x5AC01000u | (ha << 5) | hd);
             break;
         }
         case IRO_REV64: {
-            int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
-            ei(e, 0xDAC00C00u | ((u32)ha << 5) | (u32)hd);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hd = ra_dst(be, o->dst);
+            ei(e, 0xDAC00C00u | (ha << 5) | hd);
             break;
         }
         case IRO_RBIT: {
-            int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
-            ei(e, ((u32)w << 31) | 0x5AC00000u | ((u32)ha << 5) | (u32)hd);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hd = ra_dst(be, o->dst);
+            ei(e, ((u32)w << 31) | 0x5AC00000u | (ha << 5) | hd);
             break;
         }
         case IRO_REV32: {
-            int ha = ra_use(be, o->a);
-            int hd = ra_def(be, o->dst);
-            ei(e, 0x5AC00800u | ((u32)ha << 5) | (u32)hd);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hd = ra_dst(be, o->dst);
+            ei(e, 0x5AC00800u | (ha << 5) | hd);
             break;
         }
 
         case IRO_CSEL: case IRO_CSINC: case IRO_CSINV: case IRO_CSNEG: {
             flags_to_host(be);
-            int ha = (o->a == VREG_ZERO) ? -1 : ra_use(be, o->a);
-            int hb = (o->b == VREG_ZERO) ? -1 : ra_use(be, o->b);
-            if (ha < 0) { ei(e, enc_movz(1, 16, 0, 0)); ha = 16; }
-            if (hb < 0) { ei(e, enc_movz(1, 17, 0, 0)); hb = 17; }
-            int hd = ra_def(be, o->dst);
+            unsigned ha = ra_src(be, o->a);
+            unsigned hb = ra_src(be, o->b);
+            unsigned hd = ra_dst(be, o->dst);
             u32 base = o->op == IRO_CSEL ? 0x1A800000u
                      : o->op == IRO_CSINC ? 0x1A800400u
                      : o->op == IRO_CSINV ? 0x5A800000u : 0x5A800400u;
-            ei(e, ((u32)w << 31) | base | ((u32)hb << 16) |
-                  ((u32)(o->cc & 15) << 12) | ((u32)ha << 5) | (u32)hd);
+            ei(e, ((u32)w << 31) | base | (hb << 16) |
+                  ((u32)(o->cc & 15) << 12) | (ha << 5) | hd);
             break;
         }
         case IRO_CCMPR: case IRO_CCMNR: case IRO_CCMPI: case IRO_CCMNI: {
             flags_to_host(be);
-            int ha = ra_use(be, o->a);
+            unsigned ha = ra_src(be, o->a);
             int is_imm = (o->op == IRO_CCMPI || o->op == IRO_CCMNI);
             int is_cmn = (o->op == IRO_CCMNR || o->op == IRO_CCMNI);
             /* guest nzcv-else value: convert PS_* word to the imm4 */
@@ -2319,11 +2156,11 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             if (is_imm) {
                 ei(e, ((u32)w << 31) | base | 0x800u |
                       ((u32)(o->imm & 31) << 16) |
-                      ((u32)(o->cc & 15) << 12) | ((u32)ha << 5) | nzcv4);
+                      ((u32)(o->cc & 15) << 12) | (ha << 5) | nzcv4);
             } else {
-                int hb = ra_use(be, o->b);
-                ei(e, ((u32)w << 31) | base | ((u32)hb << 16) |
-                      ((u32)(o->cc & 15) << 12) | ((u32)ha << 5) | nzcv4);
+                unsigned hb = ra_src(be, o->b);
+                ei(e, ((u32)w << 31) | base | (hb << 16) |
+                      ((u32)(o->cc & 15) << 12) | (ha << 5) | nzcv4);
             }
             be->fl = FL_HOST;
             set_flags_state(be, ir, i);
@@ -2383,49 +2220,36 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
         case IRO_JMPIND: {
             sync_all(be);
             materialize_flags(be);
-            int ha = ra_use(be, o->a);
-            ei(e, enc_str(3, (unsigned)ha, 28, (unsigned)OFF_PC));
+            unsigned ha = (unsigned)ra_use(be, o->a), key = ha;
             icount_add(be, o->icnt);
-            /* ubfx x16, ha, #2, #JC_BITS (UBFM immr=2, imms=2+bits-1) */
+            /* x16 = &jcache[(pc >> 2) & mask], less jcache's own offset:
+             * ubfx x16, ha, #2, #JC_BITS; add x16, x27, x16, lsl #4 */
             ei(e, 0xD3400000u | (2u << 16) | ((2u + JIT_JC_BITS - 1) << 10) |
-                  ((u32)ha << 5) | 16);
-            /* add x16, x27, x16, lsl #4 (shifted-reg, imm6 in [15:10]) */
+                  (ha << 5) | 16);
             ei(e, 0x8B000000u | (16u << 16) | (4u << 10) | (27u << 5) | 16);
-            /* add x16, x16, #jcache_off */
-            ei(e, 0x91000000u |
-                  (((u32)offsetof(JitEnv, jcache) & 0xfff) << 10) |
-                  (16u << 5) | 16);
             if (be->sys) {
-                /* x17 = key = (pc << 3) | env->ctx (must match jit_tag) */
-                ei(e, enc_ldr(3, 17, 27, (unsigned)offsetof(JitEnv, ctx)));
-                /* orr x17, x17, ha, lsl #3 (shifted-reg) */
-                ei(e, 0xAA000000u | ((u32)ha << 16) | (3u << 10) | (17u << 5) | 17);
-                /* ldr ha, [x16] — entry.tag; ha is dead now (pc stored above) */
-                ei(e, enc_ldr(3, (unsigned)ha, 16, 0));
-            } else {
-                /* user mode: the key is the pc; x17 = entry.pc, x16 = .code */
-                ei(e, enc_ldstp64(1, 0, 17, 16, 16, 0));   /* ldp x17,x16,[x16] */
+                /* the key is (pc << 3) | env->ctx, as jit_tag has it; in user
+                 * mode it is the pc: ldr x2; orr x2, x2, ha, lsl #3 */
+                ei(e, enc_ldr(3, 2, 27, (unsigned)offsetof(JitEnv, ctx)));
+                ei(e, 0xAA000000u | (ha << 16) | (3u << 10) | (2u << 5) | 2);
+                key = 2;
             }
-            /* cmp x17, ha : SUBS xzr */
-            ei(e, 0xEB000000u | ((u32)ha << 16) | (17u << 5) | 31);
-            u8 *miss = bcond_fwd(e, 1);           /* b.ne miss */
-            if (be->sys)
-                ei(e, enc_ldr(3, 16, 16, 8));     /* x16 = entry.code */
+            _Static_assert(offsetof(JitEnv, jcache) <= 504, "within LDP's reach");
+            ei(e, enc_ldstp64(1, 0, 17, 16, 16,   /* x17 = tag, x16 = code */
+                              (int)offsetof(JitEnv, jcache)));
+            ei(e, enc_cmp(17, key));
+            u8 *miss = bcond_fwd(e, 1);
             ei(e, enc_br(16));
             fwd_here(e, miss);
-            ei(e, enc_movn(0, 0, 0, 0));
-            b_to(e, be->env->epilogue_rx);
+            ei(e, enc_mov(1, 1, ha));             /* what jc_miss_rx stores */
+            b_to(e, be->env->jc_miss_rx);
             break;
         }
-        case IRO_LD: case IRO_ST: {
+        case IRO_LD: case IRO_ST: case IRO_LDV: case IRO_STV: {
             int k = fuse_enabled() ? jit_mem_run_len(ir, i) : 1;
-            if (k >= 2) { emit_mem_run(be, ir, i, k); return k; }
-            emit_mem(be, ir, i);
-            break;
+            emit_mem(be, ir, i, k);
+            return k;
         }
-        case IRO_LDV: case IRO_STV:
-            emit_mem(be, ir, i);
-            break;
         case IRO_ATOMIC:
             emit_atomic(be, ir, i);
             break;
@@ -2449,8 +2273,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             break;
         }
         case IRO_CPUST: {
-            int ha = ra_use(be, o->a);
-            ei(e, enc_str(o->w ? 3 : 2, (unsigned)ha, 28, (unsigned)o->imm));
+            ei(e, enc_str(o->w ? 3 : 2, ra_src(be, o->a), 28, (unsigned)o->imm));
             break;
         }
         case IRO_FENCE:

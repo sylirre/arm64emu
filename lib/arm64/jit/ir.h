@@ -62,6 +62,8 @@ enum {
      * by width-1 like the guest) */
     IRO_LSLI, IRO_LSRI, IRO_ASRI, IRO_RORI,   /* dst, a, imm = amount */
     IRO_LSLV, IRO_LSRV, IRO_ASRV, IRO_RORV,   /* dst, a, b */
+    IRO_SXT,                /* dst = a's low imm bits (8, 16; w: or 32),
+                             * sign-extended */
 
     IRO_EXTR,               /* dst, a = hi, b = lo, imm = amount (0 => lo) */
 
@@ -81,15 +83,16 @@ enum {
     IRO_CCMPR, IRO_CCMNR,   /* a vs b   if cc else NZCV = aux (defines NZCV) */
     IRO_CCMPI, IRO_CCMNI,   /* a vs imm if cc else NZCV = aux (defines NZCV) */
 
-    /* memory (Phase C: inline D-TLB probe; until then frontend uses CALL1).
-     * addr = x[a] + imm. sz in aux low byte (1/2/4/8), sign-extend flag in
-     * aux bit 8 (loads; extension width = w). Faults exit the block with
-     * cur_insn_pc = the op's baked guest pc (aux bits 32..: insn index). */
-    IRO_LD,                 /* dst=rt(or ZERO), a=base, imm=offset, aux=desc,
-                             * cc=szlog, mempc=guest pc; commits to c->x[rt] */
-    IRO_ST,                 /* a=base, b=value, imm=offset, aux=desc, cc=szlog */
-    IRO_LDV,                /* FP/SIMD: aux=desc(rt,vsz), cc=vsz, into c->v[rt] */
-    IRO_STV,                /* FP/SIMD: from c->v[rt] */
+    /* memory: 1 << cc bytes at x[a] + imm, behind an inline D-TLB probe that
+     * a run of them shares (jit_mem_run_len). What the probe does not find is
+     * the runtime's (jit_priv.h, "sites"), a fault too, which leaves the block
+     * with the accesses before it made and the guest's pc on the instruction
+     * (imm2pc). aux = MDESC_*: the register, the size again, what a load makes
+     * of the bytes. */
+    IRO_LD,                 /* dst = the register, a temporary or ZERO */
+    IRO_ST,                 /* b = the value */
+    IRO_LDV,                /* FP/SIMD: into V register MDESC_RT, zero-extended */
+    IRO_STV,                /* FP/SIMD: from it */
 
     /* control flow (terminal ops; a block's IR always ends with one or two
      * of these). Chainable exits carry the successor guest pc in imm. */
@@ -99,10 +102,13 @@ enum {
     IRO_TBZ, IRO_TBNZ,      /* a, cc = bit, imm = taken pc; followed by JMP */
     IRO_JMPIND,             /* a = target reg: c->pc = a, jcache probe */
 
-    /* helper fallback: sync state, c->{cur_insn_pc,pc} = imm/imm+4, call
-     * jit_exec1(c, imm, aux); nonzero return exits the block. Defines every
+    /* helper fallback: with every register of the guest's in its home, the
+     * interpreter runs the instruction (jit_call1), and the block goes on if
+     * control is still behind it and nothing asks for attention. Defines every
      * guest register and NZCV as far as the allocator is concerned. */
-    IRO_CALL1,              /* imm = guest pc, aux = insn word */
+    IRO_CALL1,              /* imm = guest pc, aux = insn word, w = 1: the
+                             * block ends here, wherever control is (a system
+                             * call, an ERET, IC IVAU) */
 
     /* CPU-struct scalar access (TPIDR_EL0 and friends): 64-bit load/store at
      * a byte offset into the CPU struct. No flags, no faults. */
@@ -113,8 +119,10 @@ enum {
 
     /* Inline vector / scalar-FP ALU (exec_fpsimd is the reference; the
      * interpreter computes FP with host C float/double, so plain host FP
-     * ops match it bit-for-bit on the same host — no NaN or FPCR gating:
-     * the only FPCR-sensitive op, FCVT, stays a helper). aux = VC_* class
+     * ops match it bit-for-bit on the same host, but for which NaN comes out
+     * of several: the classes that say "NaN-gated" test for one and leave the
+     * instruction to the interpreter then, a site of the runtime's). aux =
+     * VC_* class
      * (+ VF_* flags); imm = the raw insn word, which the backend re-decodes
      * for Rd/Rn/Rm/size/Q/shift — except VC_MOVI, where imm/imm2pc hold the
      * pre-expanded 128-bit pattern. dst/a are the guest GPRs involved
@@ -131,9 +139,9 @@ enum {
      *   guest encodings carry no offset). aux = AT_MAKE(kind, szlog, acq,
      *   rel); a = base, b = store value / RMW operand, cc = extra source vreg
      *   (CAS expected), dst = result (loaded / old value / STXR status; ZERO
-     *   for the ST* forms). Any TLB miss, misalignment, or perm failure
-     *   re-runs the whole instruction through jit_exec1 (imm2pc = pc, aux2 =
-     *   insn in imm). NOT counted in ninsns: the fast path bumps icount
+     *   for the ST* forms). Misaligned, or with more to its page than a D-TLB
+     *   miss, the interpreter runs the whole instruction (imm2pc = pc, imm =
+     *   the word). NOT counted in ninsns: the fast path bumps icount
      *   inline and jit_exec1 counts itself, so both routes retire exactly
      *   once.
      * On one CPU, a bracket around ordinary probed loads/stores:
@@ -142,8 +150,8 @@ enum {
      *   the matching ATOMIC_END fail label; imm=1 CAS — a = old (loaded),
      *   b = expected, w = width, emits `cmp a,b; b.ne fail`. The probed
      *   IRO_ST(s) in between are ordinary. */
-    IRO_ATOMIC,             /* concurrent: imm = raw insn word (slow-path
-                             * re-execution); one CPU: the bracket's mode */
+    IRO_ATOMIC,             /* concurrent: imm = the insn word; one CPU: the
+                             * bracket's mode */
     IRO_ATOMIC_END,         /* one CPU only: bracket close. imm=0 exclusive:
                              * dst = status reg (0 = stored, 1 = no monitor),
                              * clears excl_valid. imm=1 CAS: a = old, dst = Rs;
@@ -156,7 +164,7 @@ enum {
      * otherwise run, and a store-exclusive's monitor miss would skip them
      * all. a = base, aux = the mask (alignment - 1), imm = the insn word,
      * imm2pc = its pc. An SP base takes the SP-alignment check first, as in
-     * the interpreter. Misaligned, the instruction re-runs through jit_exec1,
+     * the interpreter. Misaligned, the interpreter runs the instruction,
      * which raises the alignment fault, and the block ends. Where guest
      * threads run concurrently IRO_ATOMIC gates its own alignment, so only
      * the 64-bit backends, the only ones a full system runs on, have it. */
@@ -413,6 +421,8 @@ typedef struct IROp {
     u8  flags_dead;         /* liveness: S-op whose NZCV def is never read */
     u8  icnt;               /* natively-retired guest insns if exiting here
                              * (helper-executed insns count themselves) */
+    u8  spok;               /* an SP base that needs no alignment check here: an
+                             * op before this one has made it (fe_sp_known) */
 } IROp;
 
 /* Number of 8-byte stores DC ZVA expands to (its zeroed block is 64 bytes).
@@ -477,16 +487,22 @@ typedef struct IRBlock {
     u64  live_after[IR_MAX_OPS];
 } IRBlock;
 
+/* What one op can have out of its way at most (jit_priv.h): two sites, an SP
+ * check's and its own, and three branches, an atomic access's own two among
+ * them (alignment, D-TLB). */
+#define JIT_BLOCK_MAX_SITES (2 * IR_MAX_OPS)
+#define JIT_BLOCK_MAX_OUTS  (3 * IR_MAX_OPS)
+
 /* Translate the basic block starting at guest pc into ir (fetching via
  * mem_ifetch, classifying via pd_fill), covering at most max_insns guest
  * instructions. Returns the number consumed (0 = entry fetch fault,
  * pend_exc recorded), and runs the liveness/flag-death pass first. */
 u32 jit_fe_block(CPU *c, u64 pc, IRBlock *ir, u32 max_insns);
 
-/* Length (>= 1) of the fusable memory-op run starting at op i: consecutive
- * integer LD or ST ops off the same unclobbered base with constant offsets
- * whose whole span fits one guest page (and a small register budget). The
- * backends emit one span-checked D-TLB probe for the run. */
+/* Length (1 to 8) of the run of accesses starting at op i, an IRO_LD, ST, LDV
+ * or STV: consecutive ops of the one kind, at constant offsets off the same
+ * unclobbered base, their whole span no more than a guest page and their
+ * registers no more than 6. The backends emit one D-TLB probe for the run. */
 int jit_mem_run_len(const IRBlock *ir, int i);
 
 #endif /* A64_JIT_IR_H */

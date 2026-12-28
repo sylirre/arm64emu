@@ -29,11 +29,11 @@ times as fast as the plain interpreter:
 
 | kernel   | speedup | notes                                       |
 |----------|---------|---------------------------------------------|
-| strops   | ~13×    | glibc strlen/memchr/strcmp/memset/memcpy (string-idiom vectors, DC ZVA; ~2.6× faster than qemu) |
-| int_alu  | ~8×     | register-bound ALU + data-dependent branches (lazy-flag windows keep NZCV in host flags across the loop body) |
-| fpvec    | ~4×     | scalar FP recurrence + vectorized byte loop (inline FP/SIMD incl. FMA and conversions, V-register cache) |
-| calls    | ~3.5×   | recursion + indirect calls (block chaining, jump cache; ~3× faster than qemu) |
-| memops   | ~3.4×   | pure load/store/pointer-chase (softmmu-bound: a D-TLB probe per access is the price of decoupled guest VAs; qemu-user pays none) |
+| strops   | ~20×    | glibc strlen/memchr/strcmp/memset/memcpy (string-idiom vectors, DC ZVA; ~5× faster than qemu) |
+| int_alu  | ~7×     | register-bound ALU + data-dependent branches (lazy-flag windows keep NZCV in host flags across the loop body) |
+| memops   | ~4×     | pure load/store/pointer-chase (softmmu-bound: a D-TLB probe per access is the price of decoupled guest VAs; qemu-user pays none) |
+| calls    | ~3.7×   | recursion + indirect calls (block chaining, jump cache; ~4× faster than qemu) |
+| fpvec    | ~3.5×   | scalar FP recurrence + vectorized byte loop (inline FP/SIMD incl. FMA and conversions, V-register cache) |
 | lockping | ~2×     | pthread mutex ping-pong + LSE fetch-add (inline atomics; faster than qemu) |
 
 Once translation has warmed up, real workloads retire **99.9%+ of their
@@ -98,12 +98,36 @@ the flags with `lahf` and `seto` -- a block's terminal once, for all its exits -
 and one multiplication moves the four bits to their places; the earliest x86-64
 CPUs have no `lahf` in 64-bit mode, and get `pushfq` (`cpu_has_lahf`).
 
-**Size of the code.** A guest instruction becomes some 95 bytes of x86-64 code on
-average, and a program's hot code has to fit the host's instruction cache and
-decoders, so the size costs time of its own. Displacements and immediates are
+**Size of the code.** A guest instruction becomes some 47 bytes of code on x86-64
+and 44 on AArch64 (61 on ARM32, 66 on i686), and a program's hot code has to fit
+the host's instruction cache and
+decoders, so the size costs time of its own. What is out of an instruction's
+common case is not in its way ("Sites", below); displacements and immediates are
 encoded in a byte where they fit, a table index is computed in one shift, a
 32-bit operation's result is not extended a second time, and what only the block
 itself knows (the IR's temporaries) is not stored as it ends (`sync_exit`).
+
+**Sites.** A D-TLB miss, a fault, a device, a misaligned SP, a NaN: what an
+instruction does in any but its common case is the runtime's to do, in C. Where the
+instruction is there is a test and a branch, not taken; the branch goes behind
+the block's last op (`emit_outs`), to a few bytes that load the number of a *site*
+and jump to a stub all blocks share (`be_emit_thunks`). What there is to do and
+where the guest's registers are at that point is in a table, a `JSite` for each
+such place (`lib/arm64/jit/jit_priv.h`), so no code is spent on it. Written out
+where they belong, as they used to be, these paths were more than half of all
+generated code. Two stubs serve them:
+
+- *miss*: the tag in the D-TLB was another. The stub saves what a C call may
+  change, `jit_refill` has the interpreter's slow path fill the entry, and it is
+  back to the access with the translation. No guest state is written.
+- *site*: everything else, and a miss that turns out to be more than one. The
+  stub lays the registers out in memory; `jit_site` writes those whose homes in
+  the CPU are stale, has the interpreter's own functions do what the site does
+  (its accesses one by one, or the instruction, or the SP check), reads the
+  registers back, and says where to go on: behind the common case, or out of the
+  block.
+
+`ARM64EMU_JIT_SLOWMEM=1` sends every access the second way.
 
 `ADC/ADCS/SBC/SBCS` (and the `NGC` aliases) consume the guest carry inline:
 the AArch64 backend emits native `adc`/`sbc` (guest `NZCV` is already in host
@@ -115,17 +139,18 @@ stays live in `EFLAGS` end to end.
 
 **Inline softmmu.** Loads and stores inline the interpreter's per-thread D-TLB
 probe (`lib/arm64/mem.h`'s entry layout, the CPU's `c->eng.dtlb`; 2048 entries,
-shared with `translate()`; the tag is the page address OR `dtlb_ctxgen`, which
-here is the EL0 bit alone). The fast
-path is probe + access only — operands and results stay in allocated host
-registers, and the page-cross gate is folded into the tag compare (the compare
-uses the *last* byte's page against the tag stored for the first byte's, so a
-crossing access simply mismatches). All sync cost lives in the slow branch:
-it stores the dirty register snapshot, calls the helper (`jit_ld`/`jit_st`/…,
-the full `translate()` path with the faulting PC baked in), and reloads the
-call-clobbered mappings, so both paths converge on the same allocator state
-and exceptions stay precise. Misses, permission failures, page crossings and
-top-byte-tagged pointers all take that branch.
+shared with `translate()`; the tag is the page address with its low twelve bits
+all ones, a constant in the code here, where a full system has a generation in
+them). The fast path is probe + access only — operands and results stay in
+allocated host registers, a load's destination has its register from before the
+probe, and the page-cross gate is folded into the tag compare: the tag asked for
+is the *first* byte's and the entry looked in the *last* byte's (AArch64 has it
+the other way round), so a crossing access simply mismatches. A miss is filled and
+gone back from without touching guest state; a permission failure, a page
+crossing and a fault are the site's, which has the accesses done by the
+interpreter's own slow paths with each one's PC, so exceptions stay precise. A
+top-byte-tagged pointer is in the D-TLB without its tag byte, so each access
+through one takes the way of a miss.
 
 Coverage is the full load/store map, not just the predecoded common forms:
 every addressing mode (unsigned/unscaled/pre/post-index, register-offset,
@@ -139,14 +164,15 @@ interpreter. `DC ZVA` — glibc memset's bulk path (DCZID advertises 64-byte
 blocks) — inlines as eight zero stores through the same write probe, which
 also keeps the self-modifying-code rules intact.
 
-A run of consecutive integer loads or stores off the same (unclobbered) base
-register with constant offsets — `LDP`/`STP`, prologue/epilogue spill runs,
-`DC ZVA`'s eight stores — **shares one D-TLB probe**. The span check folds
-into the same last-byte tag compare: the probe compares the page of the whole
-run's last byte against the tag stored for the first's, so any page crossing of
-the span mismatches and takes the slow route, where the accesses re-run through
-their helpers in program order (a fault at access *j* leaves accesses `< j`
-committed and *j*'s destination unwritten, exactly the interpreter's rule).
+A run of consecutive loads or stores, integer or vector, off the same
+(unclobbered) base register with constant offsets — `LDP`/`STP`,
+prologue/epilogue spill runs, `DC ZVA`'s eight stores — **shares one D-TLB
+probe** (`jit_mem_run_len`). The span check folds
+into the same tag compare, the run's first byte against its last, so any page
+crossing of the span mismatches and takes the slow route, where the accesses
+re-run one by one in program order (a fault at access *j* leaves accesses `< j`
+committed and *j*'s destination unwritten, exactly the interpreter's rule:
+`tests/arm64emu/chroot/c/runfault.c`).
 `ARM64EMU_JIT_NOFUSE=1` disables the sharing.
 
 **Inline atomics.** LDXR/LDAXR record the exclusive monitor and STXR/STLXR
@@ -300,13 +326,16 @@ last two residuals — a scalar-`D` integer `add` and a `usra` — drove round 4
 ## Correctness model
 
 **Precise state.** Guest state is fully synced to the `CPU` struct at every
-block boundary and before every point that can fault or call a helper. The
+block boundary and before every instruction that is wholly the interpreter's. At
+any other point that can fault or needs the runtime the block has a site, whose
+table entry says which host register holds what and whether its home is stale: the
+state is there to be written, and is written only when it is needed. The
 faulting instruction's own destination is not written early (the interpreter's
 restart rule), and base-register writeback is ordered after the access. Guest
-PC is never tracked per instruction — every exit/helper/slow-path gets the
-exact `cur_insn_pc`/`pc` baked as an immediate. In particular, a block's
-entry **safepoint restores `c->pc` to the block start** before exiting, because
-a direct chain jump into the block bypassed the predecessor's PC write.
+PC is never tracked per instruction: a site has its instruction's, an exit names
+its block and the way out of it (`JIT_EXIT_*`), and the dispatcher stores the pc
+that goes with it — the block's own where the **safepoint at its entry** was
+taken, since a direct chain jump into the block passed no dispatcher.
 
 **Signals.** The host catcher enqueues the guest signal, raises the CPU's
 attention (`sig_npend_raise`) and sets the CPU's JIT `interrupt` flag
@@ -367,7 +396,7 @@ drops, not flushes, and forgets, so that a page code is only added to stays
 translated.
 
 The code cache itself is a bump allocator with no partial eviction: an arena,
-edge-pool, or cache overflow flushes all translations at once (`jit_flush_all`),
+edge-pool, site-table or cache overflow flushes all translations at once (`jit_flush_all`),
 which `qemu-user` does for the same reason — partial reclaim would need cache
 compaction or region invalidation plus unpatching every incoming chain edge,
 disproportionate to a flush that, at the 32 MiB default per-thread cache
@@ -395,8 +424,8 @@ flushed with `__builtin___clear_cache` (both views when dual-mapped).
 
 - Most of what a test does it does a few times, which the warm-up would leave to
   the predecoded tier. So the suites that are to find a wrong translation run
-  with `ARM64EMU_JIT_WARM=0`, everything translated at first sight, and so does
-  `insnfuzz` in any suite; `make test-arm64emu-chroot-jit-warm` is the
+  with `ARM64EMU_JIT_WARM=0`, everything translated at first sight, and so do
+  `insnfuzz` and `progfuzz` in any suite; `make test-arm64emu-chroot-jit-warm` is the
   suite with `--jit` as a user has it, for what passes between the engines.
 - `make test-arm64emu-chroot-jit` first runs `tests/arm64emu/chroot/run_consist.sh` (random-input FP
   consistency, jit vs. interpreter on the same host — the FP corner semantics
@@ -407,7 +436,14 @@ flushed with `__builtin___clear_cache` (both views when dual-mapped).
   forms, bitfields, DC ZVA, LSE min/max, the vector classes, scalar SIMD,
   the ADC/SBC family through every x86 flag state, and fused-run page
   straddles). `tests/arm64emu/chroot/fpconsist.c` additionally exercises cached-operand
-  NaN-gated FMLA.
+  NaN-gated FMLA. `c/vkeep.c` and `c/fp16_vkeep.c` ask what an instruction leaves alone:
+  all other registers, a translator's own scratch among them.
+- `progfuzz`, the suite's last item, is boot mode's generator of random programs
+  (`tests/arm64emu/boot/scripts/fuzz_gen.c`) built for user space: registers full of
+  pointers into its data, loads and stores through them, all of the inlined
+  vector and FP instructions on numbers that make their corners. Every
+  engine, and the JIT with its options off one at a time, is to end each in the
+  same state.
 - `make test-arm64emu-chroot32-jit` is the same pair for the ILP32-host build (`arm64emu32`).
   It skips, naming the reason, where the host has no runnable 32-bit toolchain.
   Until a 32-bit code generator exists it still runs end to end and covers the
@@ -481,12 +517,12 @@ addressing. The one memory helper subtlety — a load result being a `u64` — i
 handled by the existing helper contract (the helper writes the `CPU` struct and
 returns only a faulted flag), so nothing returns a pointer-in-`u64`.
 
-Two things the runtime had to be told, because generated code indexes them:
-the D-TLB entry (`DTlbEntry`, `mem.c`) and the indirect-branch jump cache
-(`struct JCEnt`) both pair a `u64` with a host pointer, which is 16 bytes on
-LP64 and would be 12 on ILP32 — a multiply in the hot path instead of a shift.
-Both carry an explicit ILP32 tail word (`A64_HOST_PTRPAD`) so the layout is
-16 bytes on every host, asserted at compile time. `JIT_INSN_MAX_BYTES` also
+One thing the runtime had to be told, because generated code indexes it: the
+indirect-branch jump cache (`struct JCEnt`) pairs a `u64` with a host pointer,
+which is 16 bytes on LP64 and would be 12 on ILP32 — a multiply in the hot path
+instead of a shift. It carries an explicit ILP32 tail word (`A64_HOST_PTRPAD`) so the
+layout is 16 bytes on every host, asserted at compile time. (A D-TLB entry is four
+`u64` everywhere.) `JIT_INSN_MAX_BYTES` also
 grows on ILP32: pair legalization multiplies the host bytes a guest
 instruction emits, and the per-block reservation is derived from it.
 
@@ -529,7 +565,7 @@ preserve. `JitEnv` is *not* pinned: it is the CPU's own and generated code is
 per-CPU, so its address is a translate-time constant that x86 reaches as
 an absolute displacement for free — which is also how the jump cache is probed
 (`[jcache + idx*4]`, the entry's 16-byte stride folded into the SIB scale), and
-how the D-TLB will be. Helpers are called by direct `call rel32`, since on a
+the D-TLB. Helpers are called by direct `call rel32`, since on a
 32-bit host every target is in reach.
 
 `esp` holds a **fixed frame** that generated code never moves. It buys three
@@ -552,40 +588,35 @@ after N/C/V are captured. `ADC/SBC` seed the host carry straight out of the
 architectural word with `bt [ebp+nzcv], 29`, which needs no register at all.
 
 **Inline softmmu.** Loads and stores probe the D-TLB inline, the same scheme as
-the 64-bit backends: index from the *first* byte's page, tag compared against the
-*last* byte's, which folds the page-cross gate into the tag mismatch (a crossing
-access indexes one entry and compares a different page, and every entry's page is
+the 64-bit backends: the tag asked for is the *first* byte's, the entry looked in
+the *last* byte's, which folds the page-cross gate into the tag mismatch (a crossing
+access looks in one entry for a different page, and every entry's page is
 congruent to its own index, so it cannot accidentally agree — a TBI-tagged
-pointer misses for the same reason). The fast path touches nothing but scratch
-registers; the slow branch recomputes the address, calls the helper with the
-faulting pc baked in, and converges on the registers the fast path would have
-left a loaded value in, so one post-merge commit serves both.
+pointer misses for the same reason). Misses and everything else out of the way go
+where they go on the other hosts ("Sites", above); a site here says which *half*
+is in which register, and which halves are known zeros with a stale home.
 
-The probe is ~20 instructions rather than the 64-bit hosts' 8, and the whole
-difference is that the tag (`lib/arm64/mem.h`: page address | `dtlb_ctxgen`) is
-64-bit, so it takes two compares: the low word is the page address with the
-dispatcher's low bits ORed in, the high word is the VA's own. Register budget:
-the entry offset must survive three memory references, so it takes one pool
-register, computed as `(va & mask << 12) >> 8` (the ×16 entry stride folded into
-the shift; the mask is the CPU's D-TLB's, read as the code is emitted); `eax` then
-carries the host pointer into the access and `edx` shuttles the data, which is
-why an 8-byte load reads its *high* word first — the second load is what finally
-overwrites the pointer. Byte stores route through `edx` because `esi`/`edi` have
-no 8-bit form on this ISA. Vector accesses move `c->v[rt]` a word at a time
-through the same probe.
+The probe is 11 instructions rather than the 64-bit hosts' 7 or 8, and the whole
+difference is that the tag is 64-bit, so it takes two loads, two compares and two
+branches: the low word is the page address with its low bits all ones, the
+high word is the VA's own. `edx:eax` hold the tag and `ecx`, freed for it, the
+entry's offset, `page number × 32` in one shift; the D-TLB is at an address the code
+knows, as is its mask. `eax` then carries the host address into the access and `edx`
+shuttles the data where a value has no register. Byte stores route through `edx`
+where the value is in `esi`/`edi`, which have
+no 8-bit form on this ISA. Vector accesses go between `c->v[rt]` and guest memory by
+way of `xmm0` through the same probe.
 
-A run of consecutive same-base constant-offset integer accesses — `LDP`/`STP`,
+A run of consecutive same-base constant-offset accesses — `LDP`/`STP`,
 prologue and epilogue spill runs — **shares one span-checked probe**, which is
-worth more here than on a 64-bit host precisely because the probe is longer. The
-span check folds into the same tag compare, and the bail path re-runs each access
-through its helper in program order. One thing differs from the 64-bit backends:
-they pre-map the load destinations to registers outside the branch so both arms
-agree on allocator state, which four pool registers cannot do for a run carrying
-up to eight destination halves. Agreement is reached the other way round instead
-— the fast path writes the same *homes* the helpers would, and both arms then
-drop the mappings. That costs a reload per value later and saves a whole probe;
-measured, it makes a call-heavy kernel ~6% faster and the emitted code for a real
-program ~10% smaller. `ARM64EMU_JIT_NOFUSE=1` disables it.
+worth more here than on a 64-bit host precisely because the probe is longer. One
+thing differs from the 64-bit backends:
+they give the loads' destinations their registers before the probe, so that the
+common case and the site end alike, which four pool registers cannot do for a run
+carrying up to eight destination halves; here that is so for a single load. A run's
+go to their *homes*, which is where the site's go, and what the allocator had of
+them is dropped. That costs a reload per value later and saves a whole probe.
+`ARM64EMU_JIT_NOFUSE=1` disables it.
 
 **Not inlined on i686.** All FP/SIMD: `be_vop_ok` declines every class, so the
 frontend keeps its `exec_fpsimd` helper calls. The atomics re-run the whole
@@ -615,11 +646,11 @@ the default engine of the same build, the predecoded tier:
 
 | kernel   | speedup | |
 |----------|---------|--|
-| calls    | ~3×     | recursion: block chaining, the jump cache, fused `stp`/`ldp` |
-| int_alu  | ~2.5×   | register-bound ALU: the pair model at its best |
-| lockping | ~1.5×   | pthread mutex ping-pong; the frame traffic went inline |
-| memops   | ~1.2×   | pointer chase: one 20-instruction probe per access, nothing to fuse |
-| fpvec    | ~1.1×   | FP is entirely helper calls |
+| calls    | ~3.4×   | recursion: block chaining, the jump cache, fused `stp`/`ldp` |
+| int_alu  | ~2.6×   | register-bound ALU: the pair model at its best |
+| lockping | ~1.6×   | pthread mutex ping-pong; the frame traffic went inline |
+| memops   | ~1.2×   | pointer chase: a probe for each access, nothing to share it with |
+| fpvec    | ~1.2×   | FP is entirely helper calls |
 | strops   | ~1.1×   | glibc's string routines are SIMD, i.e. helper calls |
 
 What the two ends of that table say is that the remaining win here is the
@@ -636,12 +667,12 @@ third state, only destinations allocated, scratch-and-commit for recipes that ca
 alias, and no allocator action inside a conditional region. What differs is all
 in this host's favour.
 
-**Registers.** `r10` = `CPU*`, `r11` = `JitEnv*` — unlike i686 this one has to be
-pinned, because ARM has no absolute addressing mode. `r0`-`r3` and `r12` are
-scratch (also the AAPCS argument registers and the return pair), and `r4`-`r8`
-are the allocatable pool. All five pool registers are callee-saved, so *nothing
-needs reloading after a helper call*: the i686 backend's `reload_clobbered` has
-no counterpart here. `r9` is left alone (a platform register under some ABIs).
+**Registers.** `r9` = the CPU's D-TLB, `r10` = `CPU*`, `r11` = `JitEnv*` — unlike i686
+this one has to have them pinned, because ARM has no absolute addressing mode.
+`r0`-`r3`, `r12` and `lr` are
+scratch (`r0`-`r3` also the AAPCS argument registers and the return pair), and `r4`-`r8`
+are the allocatable pool. All five pool registers are callee-saved, so *a C call
+changes none*, where i686 has to free `ecx` ahead of one.
 `sp` holds a fixed frame for the same three reasons as on i686.
 
 **Flags are nearly free.** `mrs Rd, APSR` yields N/Z/C/V *already in the guest's
@@ -666,12 +697,14 @@ before it was: `f(b)` must be computed **unpredicated and first**, because the
 *predicated flag-setter would destroy the very condition* the next predicated
 instruction tests. Only after `f(b)` is in place are the guest flags loaded.
 
-**Still helper-based.** Memory accesses go through `jit_ld`/`jit_st`/`jit_ldv`/
-`jit_stv`, so there are no bus-fault fixups to register — generated code never
-dereferences guest memory itself. FP/SIMD and the atomics are declined exactly as
-on i686. The inline probe is the next step, and ARM32 should do it in fewer
-instructions than i686 does: `ubfx` extracts the D-TLB index in one instruction,
-and `cmp` followed by `cmpeq` compares a 64-bit tag in two.
+**Inline softmmu.** The i686 scheme with this host's instructions: `ubfx` extracts
+the D-TLB index in one, `ldrd` loads the two words of the tag, and `cmp` followed by
+`cmpeq` compares them with one branch at the end. An access of the guest's need
+not be aligned; `ldr`, `str` and the halfword forms take any address on ARMv7, and
+`ldrd`, `strd`, `ldm` and `stm` do not, so those are for the emulator's own structs
+and a 64-bit access is two of the guest's words, the lower first, as it is in the
+interpreter on such a host. Runs share a probe as on i686. FP/SIMD and the atomics are
+declined exactly as on i686; loads and stores of the V registers are not.
 
 **One host limit the runtime had to learn.** ARM32's `B imm24` reaches only
 ±32 MiB, and every exit stub and chain patch is a plain branch from anywhere in

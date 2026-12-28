@@ -57,12 +57,21 @@ static IROp *ir_put(IRBlock *ir, u8 op, u8 w, u8 dst, u8 a, u8 b, u8 cc,
     o->aux = aux;
     o->flags_dead = 0;
     o->icnt = ir->ninsns;
+    o->spok = 0;
     return o;
 }
 
 /* Register-31 resolution (which helper pdrun.c's handlers use for each operand). */
 static u8 rx(unsigned r)  { return r == 31 ? VREG_ZERO : (u8)r; }  /* reg_x  */
 static u8 rsp(unsigned r) { return (u8)r; }                        /* reg_xsp */
+
+/* dst = a. What an operation with XZR or #0 for an operand comes to, MOV (ORR
+ * with XZR) and MOV to or from SP (ADD #0) among them, and the backends know
+ * no other than this for what it is: a register's copy, no ALU, no flags. */
+static void put_mov(IRBlock *ir, u8 w, u8 dst, u8 a) {
+    if (a == VREG_ZERO)    ir_put(ir, IRO_MOVI, 1, dst, 0, 0, 0, 0, 0);
+    else if (!w || dst != a) ir_put(ir, IRO_MOV, w, dst, a, 0, 0, 0, 0);
+}
 
 /* Common 3-operand emit where a write to XZR without flags is dead. */
 static void put_alu(IRBlock *ir, u8 op, u8 w, u8 dst, u8 a, u8 b) {
@@ -75,6 +84,16 @@ static void put_alu(IRBlock *ir, u8 op, u8 w, u8 dst, u8 a, u8 b) {
                 return;
         }
     }
+    switch (op) {
+        case IRO_ORR: case IRO_EOR: case IRO_ADD:
+            if (a == VREG_ZERO) { put_mov(ir, w, dst, b); return; }
+            /* fall through */
+        case IRO_SUB: case IRO_BIC:
+            if (b == VREG_ZERO) { put_mov(ir, w, dst, a); return; }
+            break;
+        default:
+            break;
+    }
     ir_put(ir, op, w, dst, a, b, 0, 0, 0);
 }
 
@@ -86,6 +105,14 @@ static void put_alui(IRBlock *ir, u8 op, u8 w, u8 dst, u8 a, u64 imm) {
             default:
                 return;
         }
+    }
+    if (!imm && (op == IRO_ADDI || op == IRO_SUBI)) {
+        put_mov(ir, w, dst, a);
+        return;
+    }
+    if (a == VREG_ZERO && (op == IRO_ORRI || op == IRO_EORI)) {
+        ir_put(ir, IRO_MOVI, w, dst, 0, 0, 0, imm, 0);     /* MOV #bitmask */
+        return;
     }
     ir_put(ir, op, w, dst, a, 0, 0, imm, 0);
 }
@@ -115,13 +142,12 @@ static u8 fe_extended(IRBlock *ir, unsigned rm, unsigned option,
         ir_put(ir, IRO_MOVI, 1, t, 0, 0, 0, 0, 0);
         return t;
     }
-    if (option & 4) {                       /* signed: sext via shift pair */
+    if (option & 4) {                       /* signed */
         if (bits == 64) {
             if (!shift) return m;
             ir_put(ir, IRO_MOV, 1, t, m, 0, 0, 0, 0);
         } else {
-            ir_put(ir, IRO_LSLI, 1, t, m, 0, 0, 64 - bits, 0);
-            ir_put(ir, IRO_ASRI, 1, t, t, 0, 0, 64 - bits, 0);
+            ir_put(ir, IRO_SXT, 1, t, m, 0, 0, bits, 0);
         }
     } else {
         if (bits == 64) {
@@ -139,6 +165,11 @@ static u8 fe_extended(IRBlock *ir, unsigned rm, unsigned option,
 
 static void put_call1(IRBlock *ir, u64 pc, u32 insn) {
     ir_put(ir, IRO_CALL1, 0, 0, 0, 0, 0, pc, insn);
+}
+/* One the block ends at, wherever it goes on from there. */
+static void put_last1(IRBlock *ir, u64 pc, u32 insn) {
+    ir_put(ir, IRO_CALL1, 1, 0, 0, 0, 0, pc, insn);
+    ir_put(ir, IRO_JMP, 0, 0, 0, 0, 0, pc + 4, 0);
 }
 
 /* ---- memory ops ----
@@ -1390,6 +1421,11 @@ static int fe_insn(IRBlock *ir, const PDEnt *e, u64 pc) {
         case PD_SBFX64: case PD_SBFX32:     /* (rn << rm) asr imm, per width */
             w = (e->op == PD_SBFX64);
             if (rx(e->rd) != VREG_ZERO) {
+                const unsigned bits = (w ? 64 : 32) - e->rm;
+                if (e->rm == e->imm && (bits == 8 || bits == 16 || (w && bits == 32))) {
+                    ir_put(ir, IRO_SXT, w, e->rd, rx(e->rn), 0, 0, bits, 0);
+                    break;                        /* SXTB, SXTH, SXTW */
+                }
                 ir_put(ir, IRO_LSLI, w, VREG_TMP0, rx(e->rn), 0, 0, e->rm, 0);
                 ir_put(ir, IRO_ASRI, w, e->rd, VREG_TMP0, 0, 0,
                        (unsigned)e->imm, 0);
@@ -2063,17 +2099,13 @@ static int fe_insn(IRBlock *ir, const PDEnt *e, u64 pc) {
                 ir_put(ir, IRO_JMP, 0, 0, 0, 0, 0, next, 0);
                 return FE_END;
             }
-            put_call1(ir, pc, insn);         /* jit_exec1 counts this insn */
-            if (e->op == PD_GENERIC) {
-                unsigned grp = (insn >> 25) & 0xf;
-                if (grp == 0xa || grp == 0xb) {
-                    /* branch/exception group: possible control transfer;
-                     * end the block, fall through to the sequential
-                     * successor when the helper didn't branch. */
-                    ir_put(ir, IRO_JMP, 0, 0, 0, 0, 0, next, 0);
-                    return FE_END;
-                }
+            if (e->op == PD_GENERIC && ((insn >> 26) & 7) == 5) {
+                /* branch/exception group: a system call, an ERET, a
+                 * breakpoint; it goes on elsewhere, if at all */
+                put_last1(ir, pc, insn);
+                return FE_END;
             }
+            put_call1(ir, pc, insn);         /* jit_exec1 counts this insn */
             return FE_CONT;
         }
     }
@@ -2111,6 +2143,36 @@ static int op_writes_flags(const IROp *o) {
     }
 }
 
+/* An SP found aligned once stays so as long as it moves by multiples of 16,
+ * and what else is accessed off it needs no check of its own (IROp.spok): a
+ * prologue's stores past the first, the loads and spills that follow. So does
+ * one found misaligned that nothing checks: SCTLR_EL1 is written by an
+ * IRO_CALL1, and those start over. */
+static void fe_sp_known(IRBlock *ir) {
+    u8 ok = 0;
+    if (!ir->spchk) return;
+    for (int i = 0; i < ir->n; i++) {
+        IROp *o = &ir->ops[i];
+        switch (o->op) {
+            case IRO_LD: case IRO_ST: case IRO_LDV: case IRO_STV:
+            case IRO_ATOMIC: case IRO_ALIGN:
+                if (o->a == VREG_SP) { o->spok = ok; ok = 1; }
+                break;
+            case IRO_CALL1:
+                ok = 0;
+                break;
+            case IRO_ADDI: case IRO_SUBI:
+                if (o->dst == VREG_SP &&
+                    !(o->w && o->a == VREG_SP && (o->imm & 15) == 0))
+                    ok = 0;
+                break;
+            default:
+                if (o->dst == VREG_SP) ok = 0;
+                break;
+        }
+    }
+}
+
 static void fe_liveness(IRBlock *ir) {
     /* Guest registers are always live-out (successor blocks read them);
      * temps die inside the block. NZCV is live-out too (conservative). */
@@ -2128,6 +2190,10 @@ static void fe_liveness(IRBlock *ir) {
             if (!flags_live &&
                 !(o->op >= IRO_CCMPR && o->op <= IRO_CCMNI)) {
                 o->flags_dead = 1;          /* strip the S: no reader */
+                if (o->dst == VREG_ZERO && o->op != IRO_VOP) {
+                    o->op = IRO_NOP;        /* it was all there was to it */
+                    continue;
+                }
             }
             flags_live = 0;
         }
@@ -2187,13 +2253,17 @@ static void fe_liveness(IRBlock *ir) {
     }
 }
 
+/* The register an access is for: a vector register's number, or a vreg. */
+static u8 mem_reg(const IROp *o) {
+    return o->op == IRO_ST ? o->b : o->op == IRO_LD ? o->dst : (u8)MDESC_RT(o->aux);
+}
+
 int jit_mem_run_len(const IRBlock *ir, int i) {
     const IROp *o = &ir->ops[i];
-    if (o->op != IRO_LD && o->op != IRO_ST) return 1;
     s64 lo = (s64)o->imm, hi = lo + (s64)(1u << o->cc);
     u8 seen[6];
     int nseen = 0;
-    seen[nseen++] = o->op == IRO_ST ? o->b : o->dst;
+    seen[nseen++] = mem_reg(o);
     int k = 1;
     for (; i + k < ir->n && k < 8; k++) {
         const IROp *p = &ir->ops[i + k];
@@ -2203,7 +2273,7 @@ int jit_mem_run_len(const IRBlock *ir, int i) {
         s64 plo = (s64)p->imm, phi = plo + (s64)(1u << p->cc);
         s64 nlo = plo < lo ? plo : lo, nhi = phi > hi ? phi : hi;
         if (nhi - nlo > 4096) break;  /* span must fit one guest page */
-        u8 r = p->op == IRO_ST ? p->b : p->dst;
+        u8 r = mem_reg(p);
         int found = 0;
         for (int t = 0; t < nseen; t++)
             if (seen[t] == r) { found = 1; break; }
@@ -2240,9 +2310,8 @@ u32 jit_fe_block(CPU *c, u64 pc, IRBlock *ir, u32 max_insns) {
         }
         ir->words[guest_n] = insn;
         if ((insn & 0xffffffe0u) == 0xd50b7520u) {   /* IC IVAU, Xt */
-            ir_put(ir, IRO_CALL1, 1 /* IC variant */, 0, 0, 0, 0, p, insn);
+            put_last1(ir, p, insn);
             guest_n++;
-            ir_put(ir, IRO_JMP, 0, 0, 0, 0, 0, p + 4, 0);
             break;
         }
         PDEnt ent;
@@ -2264,6 +2333,7 @@ u32 jit_fe_block(CPU *c, u64 pc, IRBlock *ir, u32 max_insns) {
             break;
         }
     }
+    fe_sp_known(ir);
     fe_liveness(ir);
     return guest_n;
 }

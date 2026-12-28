@@ -26,28 +26,31 @@
 /* ---- the data-side TLB ------------------------------------------------------
  * A direct-mapped cache of VA page -> host page, probed before the slow path;
  * the CPU's (cpu.h: CpuEngine, DTlbEnt). Its entry layout is an ABI shared
- * with the JIT backends, which emit this probe inline: 16 bytes on every
+ * with the JIT backends, which emit this probe inline: 32 bytes on every
  * host, so an index becomes a byte offset by a shift.
  *
- * tag: VA page | generation (bits 11:2) | SCTLR_EL1.M (bit 1) | EL0 (bit 0),
- *      the low twelve bits the CPU's tagctx. The EL0 bit is the *effective*
- *      access privilege: an LDTR/STTR at EL1 (c->ldst_unpriv, set
- *      transiently by decode.c) tags as EL0, so it misses EL1-filled entries
- *      and shares the EL0-view ones, whose cached permissions are exactly the
- *      EL0 check it needs. The JIT's inline probe takes the low bits from its
- *      dispatcher (dtlb_ctxgen) with ldst_unpriv 0: the fast engines never
- *      execute LDTR/STTR natively (predecode leaves them GENERIC), so
- *      compiled code only probes at its real EL. The generation lets a
- *      program invalidate every entry in O(1) by moving it (genbits); a
- *      program that never does keeps it 0. The VA is taken as given: a
- *      program that ignores a tag byte (TBI) fills entries for the untagged
- *      page, so a tagged access always misses here and its slow path decides.
- * pte: host page | DTLB_R | DTLB_W | DTLB_X. A zeroed entry has no permission
- *      bits, so it can never hit. */
-#define DTLB_R 1u
-#define DTLB_W 2u
-#define DTLB_X 4u
-_Static_assert(sizeof(DTlbEnt) == 16, "DTlbEnt layout is a JIT backend ABI");
+ * DTLB_R, DTLB_W, DTLB_X: the tag an address must have for the entry to serve
+ *      a read, a write, a fetch of it, or 0. One comparison answers for the
+ *      page and the permission, and a zeroed entry can never hit: no tag is 0.
+ *      A tag is VA page | tagctx (cpu.h). In a full system tagctx is
+ *      generation (bits 11:2) | SCTLR_EL1.M (bit 1) | EL0 (bit 0). The EL0
+ *      bit is the *effective* access privilege: an LDTR/STTR at EL1
+ *      (c->ldst_unpriv, set transiently by decode.c) tags as EL0, so it
+ *      misses EL1-filled entries and shares the EL0-view ones, whose cached
+ *      permissions are exactly the EL0 check it needs. The JIT's inline probe
+ *      takes the low bits from its dispatcher (dtlb_ctxgen) with ldst_unpriv
+ *      0: the fast engines never execute LDTR/STTR natively (predecode leaves
+ *      them GENERIC), so compiled code only probes at its real EL. The
+ *      generation lets the program invalidate every entry in O(1) by moving
+ *      it (genbits). In user mode nothing distinguishes one access from
+ *      another, and tagctx is all ones.
+ * DTLB_ADD: the host address of a byte of the page less its VA, modulo 2^64
+ *      (a 32-bit host takes the low word of the sum).
+ *
+ * The VA is taken as given: a program that ignores a tag byte (TBI) fills
+ * entries for the untagged page, so a tagged access always misses here and
+ * its slow path decides. */
+_Static_assert(sizeof(DTlbEnt) == 32, "DTlbEnt layout is a JIT backend ABI");
 
 static inline u64 dtlb_tag(const CPU *c, u64 va) {
     return (va & ~0xfffULL) | c->eng.tagctx;
@@ -57,18 +60,18 @@ static inline DTlbEnt *dtlb_ent(const CPU *c, u64 va) {
 }
 
 /* The host address of [va, va+size), of 1 to 4096 bytes, if a D-TLB entry maps
- * its page with `need` for the current privilege; NULL otherwise -- a miss, a
- * stale table, an access that crosses a page, or one the entry does not
- * permit. The crossing needs no test of its own: the entry is the first byte's
- * and the tag asked of it the last byte's, which is another page's then. */
-static inline u8 *dtlb_hit(const CPU *c, u64 va, unsigned size, u64 need) {
+ * its page for the kind of access `need` names (DTLB_R, _W, _X) and the
+ * current privilege; NULL otherwise -- a miss, a stale table, an access that
+ * crosses a page, or one the entry does not permit. The crossing needs no test
+ * of its own: the entry is the first byte's and the tag asked of it the last
+ * byte's, which is another page's then. */
+static inline u8 *dtlb_hit(const CPU *c, u64 va, unsigned size, unsigned need) {
     const CpuEngine *e = &c->eng;
     if (e->gen_src && UNLIKELY(__atomic_load_n(e->gen_src, __ATOMIC_ACQUIRE) != e->gen))
         return NULL;
     const DTlbEnt *d = dtlb_ent(c, va);
-    if (UNLIKELY(d->tag != dtlb_tag(c, va + size - 1))) return NULL;
-    if (UNLIKELY(!(d->pte & need))) return NULL;
-    return (u8 *)(uintptr_t)(d->pte & ~0xfffULL) + (va & 0xfffULL);
+    if (UNLIKELY(d->w[need] != dtlb_tag(c, va + size - 1))) return NULL;
+    return (u8 *)(uintptr_t)(va + d->w[DTLB_ADD]);
 }
 
 /* ---- the slow paths: the program's ------------------------------------------
@@ -200,7 +203,7 @@ static inline bool mem_write128(CPU *c, u64 va, const V128 *val) {
  * (see mem_host_ptr_slow). The host-pointer seam of the shared core: the
  * MOPS copies, and host-atomic accesses where guest threads run at once. */
 static inline void *mem_host_ptr(CPU *c, u64 va, unsigned size, AccType acc) {
-    u64 need = acc == ACC_WRITE ? DTLB_W : acc == ACC_EXEC ? DTLB_X : DTLB_R;
+    unsigned need = acc == ACC_WRITE ? DTLB_W : acc == ACC_EXEC ? DTLB_X : DTLB_R;
     u8 *p = dtlb_hit(c, va, size, need);
     if (LIKELY(p != NULL)) return p;
     return mem_host_ptr_slow(c, va, size, acc);

@@ -961,8 +961,8 @@ void cng_thread_warmup(void) {
     pthread_attr_t attr;
     pthread_t t;
     pthread_attr_init(&attr);
-    /* What the program has of static TLS comes out of it: 37 KB. */
-    pthread_attr_setstacksize(&attr, 128 * 1024);
+    /* What the program has of static TLS comes out of it: 70 KB. */
+    pthread_attr_setstacksize(&attr, 192 * 1024);
     if (pthread_create(&t, &attr, thr_noop, 0) == 0)
         pthread_join(t, 0);
     pthread_attr_destroy(&attr);

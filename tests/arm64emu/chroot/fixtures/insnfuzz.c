@@ -47,7 +47,7 @@
  * survive the stub call) and FEAT_MOPS (a CPY or SET with a random size runs
  * for hours and overwrites everything in reach).
  *
- * The stub page is mapped at a fixed address so PC-relative forms (ADR/ADRP,
+ * The stub pages are mapped at a fixed address so PC-relative forms (ADR/ADRP,
  * literal loads) are reproducible across engines and across processes.
  *
  * FP note: the conform table deliberately omits FDIV and FSQRT. A generated
@@ -393,26 +393,23 @@ static const Tmpl templates[] = {
 };
 #define NTMPL (sizeof templates / sizeof templates[0])
 
+/* Every word, and every block of seq's, goes on its own page. Rewriting one
+ * page instead would quietly stop testing the translator: each rewrite is an
+ * IC IVAU, the JIT counts how often it had to drop what it had of a page, and
+ * after 32 times in a short while it gives up on that page and runs it purely
+ * interpreted -- so the comparison would still pass while comparing the
+ * interpreter against itself. The words' did, for as long as they had one page:
+ * on an AArch64 host the JIT died of one unallocated word in a hundred, and
+ * nothing here said so. */
 #define STUB_ADDR ((void *)0x60000000UL)
-
-/* seq mode gets its own region, mapped only when that mode runs, so the
- * other two modes keep exactly the address space -- and therefore exactly
- * the faulting behaviour -- they had before it existed.
- *
- * Every block goes on its own page. Rewriting one page instead would quietly
- * stop testing the translator: each rewrite is an IC IVAU, the JIT counts
- * invalidations per guest page, and after 32 of them it gives up on that
- * page and runs it purely interpreted -- so the comparison would still pass
- * while comparing the interpreter against itself. */
-#define SEQ_STUB_ADDR ((void *)0x68000000UL)
-#define SEQ_PAGES 1024
+#define STUB_PAGES 1024
 #define SEQ_MAX_INSNS 24
 
 static jmp_buf jb;
 static volatile int g_sig;
 static void on_sig(int s) { g_sig = s; siglongjmp(jb, 1); }
 
-static uint32_t *stub, *seq_stub;
+static uint32_t *stubs;
 static char scratch[1 << 18] __attribute__((aligned(4096)));
 
 static void run_one(const State *in, State *out, void *stubp) {
@@ -566,10 +563,9 @@ int main(int argc, char **argv) {
     sigaction(SIGTRAP, &sa, 0);
     setvbuf(stdout, 0, _IOFBF, 1 << 16);
 
-    stub = mmap(STUB_ADDR, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+    stubs = mmap(STUB_ADDR, STUB_PAGES * 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    if (stub == MAP_FAILED) { puts("mmap failed"); return 1; }
-    stub[1] = 0xD65F03C0;                                    /* ret */
+    if (stubs == MAP_FAILED) { puts("mmap failed"); return 1; }
     memset(scratch, 0x5a, sizeof scratch);
 
     const char *mode = (argc > 1) ? argv[1] : "";
@@ -587,16 +583,10 @@ int main(int argc, char **argv) {
     int chaos = !strcmp(mode, "chaos");
     int seq = !strcmp(mode, "seq");
     if (!chaos && !seq && strcmp(mode, "conform")) { puts("bad mode"); return 1; }
-    if (seq) {
-        seq_stub = mmap(SEQ_STUB_ADDR, SEQ_PAGES * 4096,
-                        PROT_READ | PROT_WRITE | PROT_EXEC,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (seq_stub == MAP_FAILED) { puts("seq mmap failed"); return 1; }
-    }
     long count = (dumpidx >= 0) ? dumpidx + 1 : strtol(argv[3], 0, 0);
 
     for (long n = 0; n < count; n++) {
-        uint32_t w;
+        uint32_t w, *stub = stubs + (size_t)(n % STUB_PAGES) * 1024;
         int mem_mode;
         if (chaos) {
             do { w = confine((uint32_t)rnd()); } while (!chaos_ok(w));
@@ -612,11 +602,10 @@ int main(int argc, char **argv) {
              * each), so a whole block stays pointed inside `scratch` the way
              * a single instruction does. */
             unsigned k = 2 + (unsigned)(rnd() % (SEQ_MAX_INSNS - 1));
-            uint32_t *sp = seq_stub + (size_t)(n % SEQ_PAGES) * 1024;
             for (unsigned j = 0; j < k; j++)
-                sp[j] = templates[rnd() % NTMPL].insn;
-            sp[k] = 0xD65F03C0;                          /* ret */
-            __builtin___clear_cache((char *)sp, (char *)(sp + k + 1));
+                stub[j] = templates[rnd() % NTMPL].insn;
+            stub[k] = 0xD65F03C0;                        /* ret */
+            __builtin___clear_cache((char *)stub, (char *)(stub + k + 1));
             State sin, sout;
             make_state(&sin, K_MEM);
             for (int i = 0; i < 32; i++)                 /* keep NaN/Inf out */
@@ -632,9 +621,9 @@ int main(int argc, char **argv) {
             }
             memset(&sout, 0, sizeof sout);
             g_sig = 0;
-            if (sigsetjmp(jb, 1) == 0) run_one(&sin, &sout, sp);
+            if (sigsetjmp(jb, 1) == 0) run_one(&sin, &sout, stub);
             if (n == dumpidx) {
-                for (unsigned j = 0; j < k; j++) printf("  w%-2u %08x\n", j, sp[j]);
+                for (unsigned j = 0; j < k; j++) printf("  w%-2u %08x\n", j, stub[j]);
                 dump_state(n, k, &sin, &sout);
                 return 0;
             }
@@ -648,6 +637,7 @@ int main(int argc, char **argv) {
         make_state(&in, mem_mode);
         memset(&out, 0, sizeof out);
         stub[0] = w;
+        stub[1] = 0xD65F03C0;                            /* ret */
         __builtin___clear_cache((char *)stub, (char *)stub + 8);
         g_sig = 0;
         if (sigsetjmp(jb, 1) == 0) run_one(&in, &out, stub);

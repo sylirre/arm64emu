@@ -96,11 +96,11 @@ void jit_cpu_forked(CPU *c);
  * fault there cannot be unwound: guest registers may live only in host
  * registers, with no way to write them back. */
 int jit_pc_in_generated(CPU *c, const void *pc);
-/* Where to resume a host bus fault taken at `pc` inside generated code: the
- * slow-path entry of the inline memory access it belongs to, or NULL if `pc`
- * is not in one. Resuming there re-runs the access through the memory helper
- * with every cached guest register intact. Recorded only where guest memory
- * can fault on the host at all (user mode). Async-signal-safe. */
+/* Where to resume a host bus fault taken at `pc` inside generated code, or
+ * NULL if `pc` is in no inline access to guest memory: the runtime's stub that
+ * makes the access over again in C, with every guest register that is in a
+ * register of the host's. It is told which access this is by the call, so the
+ * thread has to resume there. Async-signal-safe. */
 const void *jit_fault_fixup(CPU *c, const void *pc);
 
 /* <prefix>JIT_STATS: write the report now -- the process is about to

@@ -13,11 +13,15 @@
  *                    one a C helper call does not preserve
  *   esp            = a FIXED frame (see FR_*), never moved by generated code
  *
- * The JitEnv is not pinned to a register at all: it is a `__thread` object and
- * generated code is per-thread, so its address is a translate-time constant and
- * x86 addresses it as an absolute displacement for free. Helpers are called by
- * direct `call rel32` for the same reason a 32-bit host makes easy — every
- * target is in reach.
+ * The JitEnv is not pinned to a register at all: it is the CPU's own and so is
+ * generated code, so its address is a translate-time constant and
+ * x86 addresses it as an absolute displacement for free, as it does the CPU's
+ * D-TLB. Helpers are called by direct `call rel32` for the same reason a 32-bit
+ * host makes easy — every target is in reach.
+ *
+ * Nothing but the common case of an op is where the op is: the rest is behind
+ * the block's last op (emit_outs), in stubs the blocks share (be_emit_thunks),
+ * and leaves the allocator's state as it is (jit_priv.h, "sites").
  *
  * **Register pairs.** Guest register halves are the unit of allocation: vreg v
  * contributes halves HV(v,0) (low word) and HV(v,1) (high word), 72 in all,
@@ -43,9 +47,9 @@
  * derived from both result halves.
  *
  * Not inlined here: everything FP/SIMD (be_vop_ok declines the lot, so the
- * frontend keeps its exec_fpsimd helper calls), the atomics, and the memory
- * accesses, which go through the same jit_ld/jit_st/jit_ldv/jit_stv helpers
- * the 64-bit backends fall back to. */
+ * frontend keeps its exec_fpsimd helper calls; loads and stores of the V
+ * registers are, between c->v[] and guest memory by way of xmm0) and the
+ * atomics. */
 #include "ir.h"
 
 #ifdef __i386__
@@ -65,6 +69,7 @@ enum { EAX = 0, ECX, EDX, EBX, ESP_, EBP, ESI, EDI, HREG_N };
  * — the one a helper call clobbers — is handed out last and reloaded least. */
 static const u8 pool[] = { EBX, ESI, EDI, ECX };
 #define POOL_N ((int)sizeof pool)
+_Static_assert(sizeof pool == JIT_GPOOL, "JSite.g has an entry for each");
 
 /* host condition codes (the low nibble of the jcc/setcc/cmovcc opcode) */
 enum { CC_O = 0, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A,
@@ -88,19 +93,23 @@ enum { SH_ROL = 0, SH_ROR, SH_SHL = 4, SH_SHR, SH_SAR = 7 };
  * The enter thunk carves it out once and generated code never moves esp, which
  * buys three things: a call site is 16-byte aligned by construction (the i386
  * psABI wants it and the helpers are SSE-compiled C), scratch memory costs a
- * 4-byte `[esp+disp8]` operand rather than a register, and a host bus fault
- * inside an inline access can resume at a slow path with the frame intact.
- *   [esp +  0 .. 31]  outgoing call arguments (8 dwords; jit_st needs all 8)
- *   [esp + 32 .. 35]  the NZCV capture bytes, V C Z N in that order
- *   [esp + 36 .. 67]  eight scratch dwords
- * 76 is the smallest size >= 68 that is 12 mod 16, which is exactly what turns
- * the thunk's post-push esp back into 0 mod 16. */
+ * 4-byte `[esp+disp8]` operand rather than a register, and what a stub is told,
+ * and lays out for the runtime, has a place that is always there.
+ *   [esp +  0 .. 15]  outgoing call arguments (4 dwords)
+ *   [esp + 16 .. 19]  the NZCV capture bytes, V C Z N in that order
+ *   [esp + 20 .. 27]  two scratch dwords
+ *   [esp + 28 .. 31]  the site a stub is called for
+ *   [esp + 32 .. 47]  the pool's registers there (JRegs)
+ * The size is the smallest that is 12 mod 16, which is exactly what turns the
+ * thunk's post-push esp back into 0 mod 16. */
 #define FR_ARG(n)  (4 * (n))
-#define FR_FLAGS   32
-#define FR_S(n)    (36 + 4 * (n))
-#define FR_SIZE    76
+#define FR_FLAGS   16
+#define FR_S(n)    (20 + 4 * (n))
+#define FR_SITE    28
+#define FR_REGS    32
+#define FR_SIZE    60
 _Static_assert(FR_SIZE % 16 == 12, "frame size must realign esp at a call");
-_Static_assert(FR_S(7) + 4 <= FR_SIZE, "frame too small");
+_Static_assert(FR_REGS + sizeof(JRegs) <= FR_SIZE, "frame too small");
 
 typedef struct BE {
     Emit *e;
@@ -116,6 +125,7 @@ typedef struct BE {
     u32 lru[HREG_N];
     u32 stamp;
     u8  spchk;                  /* IRBlock.spchk: check SP-based accesses */
+    u32 nout;                   /* env->out: the branches to emit_outs */
 } BE;
 
 /* ---- raw emission ---- */
@@ -143,6 +153,7 @@ static Mem M_absx(u32 a, int idx, u8 scale) {
     return m;
 }
 static Mem M_reg(int r, s32 d) { Mem m = { (s8)r, -1, 0, d }; return m; }
+static Mem M_eax(u32 d)  { return M_reg(EAX, (s32)d); }
 
 /* An r/m operand: either a host register or a memory reference. */
 typedef struct { u8 is_reg; u8 reg; Mem m; } RM;
@@ -216,7 +227,14 @@ static void alu_rmi(Emit *e, int n, RM rm, u32 imm) {
         e32(e, imm);
     }
 }
-static void alu_ri(Emit *e, int n, int reg, u32 imm) { alu_rmi(e, n, RM_R(reg), imm); }
+static void alu_ri(Emit *e, int n, int reg, u32 imm) {
+    if (reg == EAX && (u32)(s32)(s8)imm != imm) {    /* eax's own short form */
+        e8(e, (u8)(0x05 + 8 * n));
+        e32(e, imm);
+        return;
+    }
+    alu_rmi(e, n, RM_R(reg), imm);
+}
 /* reg = reg OP rm */
 static void alu_r_rm(Emit *e, int n, int reg, RM rm) {
     op_rm(e, (u8)(0x03 + 8 * n), reg, rm);
@@ -248,6 +266,14 @@ static void jmp_to(Emit *e, const u8 *target) {
     e8(e, 0xE9);
     e32(e, (u32)(target - (e->rx + 4)));
 }
+static void call_to(Emit *e, const u8 *target) {
+    e8(e, 0xE8);
+    e32(e, (u32)(target - (e->rx + 4)));
+}
+static void jcc_to(Emit *e, int cc, const u8 *target) {
+    e8(e, 0x0F); e8(e, (u8)(0x80 | cc));
+    e32(e, (u32)(target - (e->rx + 4)));
+}
 static u8 *jcc_fwd(Emit *e, int cc) {
     e8(e, 0x0F); e8(e, (u8)(0x80 | cc));
     u8 *pos = e->rw;
@@ -267,20 +293,10 @@ static void fwd_here(Emit *e, u8 *pos) {
 }
 /* call a C function by its real address: on a 32-bit host every target is
  * within rel32 reach of the code cache, so no thunk or pointer load. */
-static void call_c(Emit *e, const void *fn) {
-    e8(e, 0xE8);
-    e32(e, (u32)((const u8 *)fn - (e->rx + 4)));
-}
+static void call_c(Emit *e, const void *fn) { call_to(e, fn); }
 
 static u32 env_abs(BE *be, size_t off) {
     return (u32)(uintptr_t)be->env + (u32)off;
-}
-
-/* The VA bits that select a D-TLB entry, in place (index mask << 12): the
- * table belongs to the CPU this cache translates for and is sized by the
- * program (mem.h), so it is read as the code is emitted. */
-static u32 dtlb_idx_bits(BE *be) {
-    return (u32)(be->env->c->eng.dtlb_mask << 12);
 }
 
 /* ---- register allocator (over guest halves) ---- */
@@ -354,20 +370,29 @@ static int use_hv(BE *be, int hv) {
     return h;
 }
 
-/* Register for a half about to be overwritten (no load). VREG_ZERO's writes go
- * to scratch and are discarded — a distinct register per half so a pair recipe
- * that computes into both stays structurally identical. */
-static int def_hv(BE *be, int hv) {
-    if ((hv >> 1) == VREG_ZERO) return (hv & 1) ? EDX : EAX;
+/* A register for a half, its value not loaded: whoever maps it writes it. Until
+ * it says so (dirty), the half is what it was: at home, or known zero, or in
+ * the register, dirty already. Not for VREG_ZERO. */
+static int ra_map_clean(BE *be, int hv) {
     int h = be->h[hv];
     if (h < 0) {
         h = ra_alloc(be);
         be->h[hv] = (s8)h;
         be->r2v[h] = (u8)hv;
+        be->dirty[hv] = 0;
     }
+    be->lru[h] = ++be->stamp;
+    return h;
+}
+
+/* Register for a half about to be overwritten (no load). VREG_ZERO's writes go
+ * to scratch and are discarded — a distinct register per half so a pair recipe
+ * that computes into both stays structurally identical. */
+static int def_hv(BE *be, int hv) {
+    if ((hv >> 1) == VREG_ZERO) return (hv & 1) ? EDX : EAX;
+    int h = ra_map_clean(be, hv);
     be->zero[hv] = 0;
     be->dirty[hv] = 1;
-    be->lru[h] = ++be->stamp;
     return h;
 }
 
@@ -391,17 +416,21 @@ static void set_zero_hv(BE *be, int hv) {
 /* A source operand: wherever the value already is. Emits nothing. */
 enum { S_RM, S_IMM };
 typedef struct { u8 kind; RM rm; u32 imm; } Src;
-static Src src_hv(BE *be, int hv) {
+/* A half that is in no register: at home, or zero. */
+static Src src_home(BE *be, int hv) {
     Src s;
-    if ((hv >> 1) == VREG_ZERO || be->zero[hv]) {
-        s.kind = S_IMM; s.imm = 0; s.rm = RM_R(EAX);
-        return s;
-    }
-    s.kind = S_RM;
+    s.kind = ((hv >> 1) == VREG_ZERO || be->zero[hv]) ? S_IMM : S_RM;
     s.imm = 0;
-    int h = be->h[hv];
-    s.rm = (h >= 0) ? RM_R(h) : RM_M(hv_home(be, hv));
-    if (h >= 0) be->lru[h] = ++be->stamp;
+    s.rm = s.kind == S_IMM ? RM_R(EAX) : RM_M(hv_home(be, hv));
+    return s;
+}
+static Src src_hv(BE *be, int hv) {
+    Src s = src_home(be, hv);
+    const int h = be->h[hv];
+    if (s.kind == S_RM && h >= 0) {
+        s.rm = RM_R(h);
+        be->lru[h] = ++be->stamp;
+    }
     return s;
 }
 /* The same, but usable where the instruction has no immediate form: an
@@ -447,18 +476,63 @@ static void inval_v(BE *be, int v) {             /* one guest register's pair */
     ra_unmap(be, HV(v, 1));
     be->zero[HV(v, 0)] = be->zero[HV(v, 1)] = 0;
 }
-/* A C call keeps ebx/esi/edi but not ecx: reload whatever lived there. Runs
- * after sync_all, so every mapping is clean and the home is the truth.
- *
- * This must be the FIRST thing emitted after a call and before anything that
- * defines a register: a def can hand out ecx for the call's own result, and a
- * reload after that would overwrite it with the destination's stale home. */
-static void reload_clobbered(BE *be) {
-    int hv = be->r2v[ECX];
-    if (hv < NHV) ld_r(be->e, ECX, hv_home(be, hv));
-}
-/* Free ecx for use as a scratch/count register. */
+/* Free ecx: for a scratch or a count, and ahead of a C call, which keeps every
+ * other register of the pool. */
 static void free_ecx(BE *be) { ra_evict(be, ECX); }
+
+/* ---- sites (jit_priv.h) ---- */
+
+/* Where the next byte goes, as an offset into the code cache. */
+static u32 cache_off(const BE *be) {
+    return (u32)(be->e->rx - be->env->cache_rx);
+}
+
+/* The guest's registers are where they are now when site s is reached. */
+_Static_assert(HV(1, 0) == JS_HALF(1, 0) && HV(1, 1) == JS_HALF(1, 1), "one numbering");
+_Static_assert(NHV <= 32 * sizeof ((JSite *)0)->zero / 4, "a bit for every half");
+static void site_regs(const BE *be, JSite *s) {
+    for (int i = 0; i < POOL_N; i++) {
+        const unsigned hv = be->r2v[pool[i]];
+        if (hv < NHV) s->g[i] = (u8)(hv | (be->dirty[hv] ? JS_DIRTY : 0));
+    }
+    for (unsigned hv = 0; hv < NHV; hv++)
+        if (be->zero[hv]) s->zero[hv / 32] |= 1u << (hv % 32);
+}
+/* A site of op o that has no access of its own, and goes on from here. */
+static JSite *site_here(BE *be, int kind, const IROp *o) {
+    JSite *s = jit_site_new(be->env, kind, o);
+    site_regs(be, s);
+    s->fast = s->done = cache_off(be);
+    return s;
+}
+
+/* The branch br, taken, is for site s and `stub`. */
+static void out_add(BE *be, u8 *br, const JSite *s, const u8 *stub) {
+    be->env->out[be->nout++] =
+        (JOut){ .br = br, .stub = stub, .site = (u32)(s - be->env->sites) };
+}
+static void out_site(BE *be, u8 *br, const JSite *s) {
+    out_add(be, br, s, be->env->site_rx);
+}
+
+/* Behind the last op: what the branches out of the way go to. A miss stub
+ * comes back, and the access goes on; the site stub goes where the runtime
+ * says. */
+static void emit_outs(BE *be) {
+    Emit *e = be->e;
+    const JitEnv *env = be->env;
+    for (u32 i = 0; i < be->nout && !e->overflow; i++) {
+        const JOut *o = &env->out[i];
+        fwd_here(e, o->br);
+        mov_mi(e, M_esp(FR_SITE), o->site);
+        if (o->stub == env->site_rx) {
+            jmp_to(e, o->stub);
+        } else {
+            call_to(e, o->stub);
+            jmp_to(e, env->cache_rx + env->sites[o->site].fast);
+        }
+    }
+}
 
 /* ---- guest flags ----
  * No lazy window yet: an S-op writes the architectural word. The four bits are
@@ -538,12 +612,7 @@ static int cond_setup(BE *be, unsigned cond) {
 
 /* ---- outgoing arguments and helper calls ---- */
 
-static void arg_cpu(BE *be, int slot) { st_r(be->e, EBP, M_esp(FR_ARG(slot))); }
 static void arg_imm(BE *be, int slot, u32 v) { mov_mi(be->e, M_esp(FR_ARG(slot)), v); }
-static void arg_imm64(BE *be, int slot, u64 v) {
-    arg_imm(be, slot, (u32)v);
-    arg_imm(be, slot + 1, (u32)(v >> 32));
-}
 /* A guest register pair as a u64 argument. */
 static void arg_hv64(BE *be, int slot, int v) {
     for (int half = 0; half < 2; half++) {
@@ -553,12 +622,6 @@ static void arg_hv64(BE *be, int slot, int v) {
         st_r(be->e, EAX, M_esp(FR_ARG(slot + half)));
     }
 }
-/* A value already in eax (low) / edx (high). */
-static void arg_pair_regs(BE *be, int slot, int lo, int hi) {
-    st_r(be->e, lo, M_esp(FR_ARG(slot)));
-    st_r(be->e, hi, M_esp(FR_ARG(slot + 1)));
-}
-
 /* ---- pure C helpers for the ops with no short pair form ----
  * Called with the guest's own semantics baked in, so the emitter stays free of
  * special cases. All are leaf functions of their arguments: they touch no
@@ -620,42 +683,36 @@ static void icount_add(BE *be, u32 n) {
     alu_rmi(be->e, AL_ADC, RM_M(M_ebp(OFF_ICOUNT + 4)), 0);
 }
 
-/* The two immediate stores of c->pc, always in the disp32 form: the first is
- * the chain patch site, and be_unpatch_chain rebuilds its bytes from this
- * fixed encoding, so the length must not depend on the offset. */
-static void store_pc_imm(Emit *e, u64 pc) {
-    for (int half = 0; half < 2; half++) {
-        e8(e, 0xC7);
-        e8(e, (u8)(0x80 | EBP));                 /* mod=10 rm=101: disp32 */
-        e32(e, (u32)(OFF_PC + 4 * half));
-        e32(e, half ? (u32)(pc >> 32) : (u32)pc);
-    }
+/* Exit stub: [icount][patch site: mov eax, eid][jmp]. Chained, the mov is a jump
+ * to the successor, as long as itself; until then the dispatcher takes the
+ * successor's pc from b->exit_pc, by the id. */
+static u32 exit_id(const JitEnv *env, const JBlock *b, int slot) {
+    return ((u32)(b - env->arena) << 1) | (u32)slot;
 }
-#define PC_STORE_BYTES 10
-
-static void exit_plain(BE *be, u32 icnt) {       /* c->pc already correct */
-    icount_add(be, icnt);
-    mov_ri(be->e, EAX, JIT_EXIT_NONE);
-    jmp_to(be->e, be->env->epilogue_rx);
-}
-
-/* Chainable exit: [icount][patch site: store pc, return the exit id]. */
 static void exit_stub(BE *be, int slot, u64 target_pc, u32 icnt) {
     Emit *e = be->e;
     JBlock *b = be->b;
     icount_add(be, icnt);
     b->exit_pc[slot] = target_pc;
     b->exit_off[slot] = (u32)(e->rx - b->code);
-    store_pc_imm(e, target_pc);
-    mov_ri(e, EAX, ((u32)(b - be->env->arena) << 1) | (u32)slot);
+    mov_ri(e, EAX, exit_id(be->env, b, slot));
     jmp_to(e, be->env->epilogue_rx);
 }
 
-/* ---- thunks ---- */
+/* ---- thunks and stubs ---- */
 
 int be_available(void) { return 1; }
 
+/* The pool at [esp + FR_REGS] (JRegs); load: from there. */
+static void pool_regs(Emit *e, int load) {
+    for (int i = 0; i < POOL_N; i++) {
+        const Mem m = M_esp(FR_REGS + (s32)offsetof(JRegs, g) + 4 * i);
+        if (load) ld_r(e, pool[i], m); else st_r(e, pool[i], m);
+    }
+}
+
 void be_emit_thunks(Emit *e, JitEnv *env) {
+    const u32 self = (u32)(uintptr_t)env;
     env->enter = (u32 (*)(JitEnv *, const u8 *))(uintptr_t)e->rx;
     e8(e, 0x55);                                 /* push ebp */
     e8(e, 0x53);                                 /* push ebx */
@@ -667,7 +724,10 @@ void be_emit_thunks(Emit *e, JitEnv *env) {
     alu_ri(e, AL_SUB, ESP_, FR_SIZE);            /* esp now 0 mod 16 */
     op_rm(e, 0xFF, 4, RM_R(ECX));                /* jmp ecx */
 
-    env->jc_miss_rx = e->rx;                     /* falls into the epilogue */
+    env->jc_miss_rx = e->rx;                     /* edx:eax = the target */
+    st_r(e, EAX, M_ebp(OFF_PC));
+    st_r(e, EDX, M_ebp(OFF_PC + 4));
+    const u8 *none = e->rx;                      /* falls into the epilogue */
     mov_ri(e, EAX, JIT_EXIT_NONE);
     env->epilogue_rx = e->rx;
     alu_ri(e, AL_ADD, ESP_, FR_SIZE);
@@ -676,6 +736,63 @@ void be_emit_thunks(Emit *e, JitEnv *env) {
     e8(e, 0x5B);                                 /* pop ebx */
     e8(e, 0x5D);                                 /* pop ebp */
     e8(e, 0xC3);                                 /* ret */
+
+    /* eax = the site of an IRO_CALL1: nothing is in the pool there */
+    env->call1_rx = e->rx;
+    alu_ri(e, AL_SUB, ESP_, 12);
+    mov_mi(e, M_esp(0), self);
+    st_r(e, EAX, M_esp(4));
+    call_c(e, (const void *)jit_call1);
+    alu_ri(e, AL_ADD, ESP_, 12);
+    op_rr(e, 0x85, EAX, EAX);
+    u8 *leave = jcc_fwd(e, CC_NE);
+    e8(e, 0xC3);
+    fwd_here(e, leave);
+    alu_ri(e, AL_ADD, ESP_, 4);                  /* the call here is undone */
+    jmp_to(e, none);
+    env->last1_rx = e->rx;
+    mov_mi(e, M_esp(FR_ARG(0)), self);
+    st_r(e, EAX, M_esp(FR_ARG(1)));
+    call_c(e, (const void *)jit_call1);
+    jmp_to(e, none);
+
+    /* [esp + FR_SITE] = the site; the bus-fault handler resumes ahead of that */
+    env->bus_rx = e->rx;
+    ld_r(e, EAX, M_abs(self + (u32)offsetof(JitEnv, bus_site)));
+    st_r(e, EAX, M_esp(FR_SITE));
+    env->site_rx = e->rx;
+    pool_regs(e, 0);
+    mov_mi(e, M_esp(FR_ARG(0)), self);
+    ld_r(e, EAX, M_esp(FR_SITE));
+    st_r(e, EAX, M_esp(FR_ARG(1)));
+    op_rm(e, 0x8D, EAX, RM_M(M_esp(FR_REGS)));   /* lea */
+    st_r(e, EAX, M_esp(FR_ARG(2)));
+    call_c(e, (const void *)jit_site);
+    pool_regs(e, 1);
+    op_rr(e, 0x85, EAX, EAX);
+    jcc_to(e, CC_E, none);
+    op_rm(e, 0xFF, 4, RM_R(EAX));                /* jmp eax */
+
+    /* edx:eax = the tag, ecx = the entry's offset (emit_probe). A C call keeps
+     * the rest of the pool, and ecx has nothing in it there. */
+    const u8 *no_page = e->rx;
+    alu_ri(e, AL_ADD, ESP_, 4);
+    jmp_to(e, env->site_rx);
+    for (int store = 0; store < 2; store++) {
+        env->miss_rx[store][0] = env->miss_rx[store][1] = e->rx;
+        alu_ri(e, AL_SUB, ESP_, 28);             /* jit_refill's 20 bytes */
+        st_r(e, EBP, M_esp(0));
+        st_r(e, EAX, M_esp(4));
+        st_r(e, EDX, M_esp(8));
+        st_r(e, ECX, M_esp(12));
+        mov_mi(e, M_esp(16), (u32)store);
+        call_c(e, (const void *)jit_refill);
+        alu_ri(e, AL_ADD, ESP_, 28);
+        op_rr(e, 0x85, EAX, EAX);
+        jcc_to(e, CC_E, no_page);
+        e8(e, 0x48);                             /* dec eax */
+        e8(e, 0xC3);
+    }
 }
 
 /* ---- pair recipes ---- */
@@ -840,415 +957,254 @@ static void shift_imm_pair(BE *be, int op, Pair p, unsigned amt) {
     }
 }
 
-/* ---- inline softmmu ----
- * The fast path is probe + access: nothing but scratch registers is touched and
- * no guest state is written, so all the sync cost lives in the slow branch —
- * which calls the same jit_ld/jit_st/jit_ldv/jit_stv helper the 64-bit backends
- * fall back to, with the faulting pc baked in, and converges with a loaded value
- * in the same registers the fast path leaves it in.
- *
- * The probe is longer here than on a 64-bit host for exactly one reason: the tag
- * is a guest page number, which is 64-bit, so it takes two compares. Everything
- * else is the established scheme. The index comes from the FIRST byte's page and
- * the compared tag from the LAST byte's, which folds the page-cross gate into
- * the tag mismatch: a crossing access indexes one entry and compares against a
- * different page, and every entry's page is congruent to its own index, so it
- * cannot accidentally agree. A TBI-tagged pointer mismatches the same way, since
- * the interpreter stores the top-byte-stripped page.
- *
- * Register budget: the entry offset needs to survive three memory references,
- * so it takes one pool register; eax and edx are the rest. eax carries the host
- * pointer into the access and edx shuttles the data, which is why an 8-byte load
- * reads its high word first — the second load is what finally overwrites the
- * pointer. */
-#define FR_VLO FR_S(0)          /* the probe parks va's low word here */
+/* ---- memory accesses ---- */
 
-static u32 cache_off(BE *be) {
-    return (u32)(be->e->rx - be->env->cache_rx);
-}
-
-/* [eax] / [eax + disp] */
-static Mem M_at(s32 d) { return M_reg(EAX, d); }
-
-/* SP-alignment check (SCTLR_EL1.SA/SA0) ahead of an access whose base is SP,
- * the 64-bit backends' emit_spchk: if SP's low 4 bits are set, call
- * jit_sp_check, which faults (the block exits) where the check is on, or
- * returns 0 to let the access proceed. The low word alone decides alignment.
- * Emitted after sync_all, so the homes are current for that exit, and before
- * the access takes its probe register and locates its operands: the call
- * clobbers ecx, which reload_clobbered restores on the way back. */
-static void emit_spchk(BE *be, u64 pc, u32 icnt) {
-    Emit *e = be->e;
-    mov_rs(e, EAX, src_hv(be, HV(VREG_SP, 0)));
-    e8(e, 0xA8); e8(e, 15);                      /* test al, 15 */
-    u8 *aligned = jcc_fwd(e, CC_E);
-    arg_cpu(be, 0);                              /* jit_sp_check(c, pc) */
-    arg_imm64(be, 1, pc);
-    call_c(e, (const void *)jit_sp_check);
-    op_rr(e, 0x85, EAX, EAX);                    /* test eax, eax */
-    u8 *proceed = jcc_fwd(e, CC_E);
-    exit_plain(be, icnt);                        /* faulted: leave the block */
-    fwd_here(e, proceed);
-    reload_clobbered(be);
-    fwd_here(e, aligned);
-}
-
-static void emit_mem(BE *be, const IROp *o) {
-    Emit *e = be->e;
-    int is_st = (o->op == IRO_ST || o->op == IRO_STV);
-    int is_v  = (o->op == IRO_LDV || o->op == IRO_STV);
-    unsigned desc = o->aux;
-    unsigned szlog = is_v ? MDESC_VSZL(desc) : (unsigned)o->cc;
-    unsigned sz = 1u << szlog;
-    int need = is_st ? 2 /*PTE_W*/ : 1 /*PTE_R*/;
-
-    /* The homes must be current before the paths split: the helper commits its
-     * result there, and a fault exits the block from the slow arm. */
-    sync_all(be);
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, o->imm2pc, o->icnt);
-
-    /* Take the probe's pool register BEFORE locating the operands: eviction can
-     * spill the base's own register, and a Src captured earlier would then name
-     * a register that no longer holds it. Both arms see it unmapped. */
-    int t = ra_alloc(be);
-    ra_evict(be, t);
-    ra_lock(be, t);
-    Src blo = src_hv(be, HV(o->a, 0)), bhi = src_hv(be, HV(o->a, 1));
-
-    u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL, *slow3 = NULL;
-    if (UNLIKELY(be->env->slowmem)) {
-        slow0 = jmp_fwd(e);                      /* bisection: helper always */
-        goto fast;
-    }
-    /* va -> (eax, edx) */
-    mov_rs(e, EAX, blo);
-    mov_rs(e, EDX, bhi);
-    if (o->imm) {
-        alu_ri(e, AL_ADD, EAX, (u32)o->imm);
-        alu_ri(e, AL_ADC, EDX, (u32)(o->imm >> 32));
-    }
-    st_r(e, EAX, M_esp(FR_VLO));                 /* for the page offset below */
-    /* entry byte offset = ((va >> 12) & mask) * 16 == (va & mask << 12) >> 8 */
-    mov_rr(e, t, EAX);
-    alu_ri(e, AL_AND, t, dtlb_idx_bits(be));
-    shift_ri(e, SH_SHR, t, 8);
-    if (sz > 1) {                                /* the access's last byte */
-        alu_ri(e, AL_ADD, EAX, sz - 1);
-        alu_ri(e, AL_ADC, EDX, 0);
-    }
-    /* tag (mem.h): the page address of the last byte with the low bits the
-     * dispatcher keeps in dtlb_ctxgen; its high word is the VA's own. */
-    alu_ri(e, AL_AND, EAX, 0xFFFFF000u);         /* tag, low word */
-    op_rm(e, 0x0B, EAX, RM_M(M_abs(env_abs(be, offsetof(JitEnv, dtlb_ctxgen)))));
-    u32 tlb = (u32)(uintptr_t)be->env->dtlb;
-    op_rm(e, 0x3B, EAX, RM_M(M_absx(tlb, t, 0)));         /* cmp against tag */
-    slow1 = jcc_fwd(e, CC_NE);
-    op_rm(e, 0x3B, EDX, RM_M(M_absx(tlb + 4, t, 0)));
-    slow2 = jcc_fwd(e, CC_NE);
-    ld_r(e, EAX, M_absx(tlb + 8, t, 0));                  /* pte */
-    e8(e, 0xA8); e8(e, (u8)need);                         /* test al, need */
-    slow3 = jcc_fwd(e, CC_E);
-    alu_ri(e, AL_AND, EAX, 0xFFFFF000u);         /* host page */
-    ld_r(e, EDX, M_esp(FR_VLO));
-    alu_ri(e, AL_AND, EDX, GUEST_PAGE_MASK);
-    op_rr(e, 0x03, EAX, EDX);                    /* eax = host pointer */
-
-fast:;
-    u32 fix_fast = cache_off(be);
-    if (!is_v) {
-        if (is_st) {
-            /* A byte store needs a byte-addressable source, which esi and edi
-             * are not on this ISA, so the value always goes through edx. */
-            mov_rs(e, EDX, src_hv(be, HV(o->b, 0)));
-            if (szlog == 0)      op_rm(e, 0x88, EDX, RM_M(M_at(0)));
-            else if (szlog == 1) { e8(e, 0x66); op_rm(e, 0x89, EDX, RM_M(M_at(0))); }
-            else                 op_rm(e, 0x89, EDX, RM_M(M_at(0)));
-            if (szlog == 3) {
-                mov_rs(e, EDX, src_hv(be, HV(o->b, 1)));
-                op_rm(e, 0x89, EDX, RM_M(M_at(4)));
-            }
-        } else {
-            int sign = MDESC_SIGN(desc);
-            if (szlog == 3) {
-                ld_r(e, EDX, M_at(4));           /* high word first: the second
-                                                  * load overwrites the pointer */
-                ld_r(e, EAX, M_at(0));
-            } else {
-                if (szlog == 2) ld_r(e, EAX, M_at(0));
-                else op0f_rm(e, (u8)(sign ? (szlog ? 0xBF : 0xBE)
-                                          : (szlog ? 0xB7 : 0xB6)),
-                             EAX, RM_M(M_at(0)));   /* movsx / movzx */
-                if (o->w) {
-                    if (sign && szlog < 3) {     /* sign-fill the high word */
-                        mov_rr(e, EDX, EAX);
-                        shift_ri(e, SH_SAR, EDX, 31);
-                    } else {
-                        mov_ri(e, EDX, 0);
-                    }
-                }
-            }
-        }
-    } else {
-        /* Vector accesses work on c->v[rt] directly, a word at a time; the
-         * pointer stays in eax throughout. */
-        unsigned vd = MDESC_RT(desc);
-        unsigned words = sz >= 4 ? sz / 4 : 1;
-        for (unsigned k = 0; k < words; k++) {
-            if (is_st) {
-                ld_r(e, EDX, M_ebp(OFF_V(vd) + 4 * (s32)k));
-                if (k == 0 && szlog == 0)      op_rm(e, 0x88, EDX, RM_M(M_at(0)));
-                else if (k == 0 && szlog == 1) { e8(e, 0x66);
-                                                 op_rm(e, 0x89, EDX, RM_M(M_at(0))); }
-                else op_rm(e, 0x89, EDX, RM_M(M_at(4 * (s32)k)));
-            } else {
-                if (szlog == 0)      op0f_rm(e, 0xB6, EDX, RM_M(M_at(0)));
-                else if (szlog == 1) op0f_rm(e, 0xB7, EDX, RM_M(M_at(0)));
-                else                 ld_r(e, EDX, M_at(4 * (s32)k));
-                st_r(e, EDX, M_ebp(OFF_V(vd) + 4 * (s32)k));
-            }
-        }
-        if (!is_st && sz < 16) {                 /* jit_ldv zero-extends */
-            mov_ri(e, EDX, 0);
-            for (unsigned k = words; k < 4; k++)
-                st_r(e, EDX, M_ebp(OFF_V(vd) + 4 * (s32)k));
-        }
-    }
-    u8 *done = jmp_fwd(e);
-
-    /* ---- slow path ---- */
-    fwd_here(e, slow0);
-    fwd_here(e, slow1);
-    fwd_here(e, slow2);
-    fwd_here(e, slow3);
-    be_fixup_add(be->env, fix_fast, cache_off(be));
-    mov_rs(e, EAX, blo);                         /* the probe consumed va */
-    mov_rs(e, EDX, bhi);
-    if (o->imm) {
-        alu_ri(e, AL_ADD, EAX, (u32)o->imm);
-        alu_ri(e, AL_ADC, EDX, (u32)(o->imm >> 32));
-    }
-    arg_cpu(be, 0);
-    arg_pair_regs(be, 1, EAX, EDX);
-    if (o->op == IRO_ST) {                       /* jit_st(c, va, val, pc, desc) */
-        arg_hv64(be, 3, o->b);
-        arg_imm64(be, 5, o->imm2pc);
-        arg_imm(be, 7, desc);
-    } else {                                     /* (c, va, pc, desc) */
-        arg_imm64(be, 3, o->imm2pc);
-        arg_imm(be, 5, desc);
-    }
-    call_c(e, o->op == IRO_LD  ? (const void *)jit_ld
-            : o->op == IRO_ST  ? (const void *)jit_st
-            : o->op == IRO_LDV ? (const void *)jit_ldv
-                               : (const void *)jit_stv);
-    op_rr(e, 0x85, EAX, EAX);                    /* test eax, eax */
-    u8 *ok = jcc_fwd(e, CC_E);
-    exit_plain(be, o->icnt);                     /* faulted: leave the block */
-    fwd_here(e, ok);
-    reload_clobbered(be);
-    if (o->op == IRO_LD && o->dst != VREG_ZERO) {
-        /* The helper committed to the home; converge on the registers the fast
-         * path would have left the value in. */
-        ld_r(e, EAX, hv_home(be, HV(o->dst, 0)));
-        if (o->w) ld_r(e, EDX, hv_home(be, HV(o->dst, 1)));
-    }
-    fwd_here(e, done);
-
-    /* ---- merge ---- */
-    if (o->op == IRO_LD && o->dst != VREG_ZERO)
-        commit_pair(be, o->dst, o->w, EAX, EDX);
-}
-
-/* ---- fused runs: one probe for a whole same-base run ----
- * jit_mem_run_len finds consecutive integer loads or stores off the same
- * unclobbered base with constant offsets whose whole span fits one guest page.
- * They share ONE span-checked probe: the tag compare uses the span's last byte
- * against the tag stored for the first's page, so any crossing of the run
- * mismatches and takes the bail route, where the accesses re-run through their
- * helpers in program order — a fault at access j leaves accesses < j committed
- * and j's destination unwritten, exactly the interpreter's rule.
- *
- * This is worth more here than on a 64-bit host precisely because the probe is
- * longer: an LDP/STP pair or a prologue spill run pays it once instead of twice
- * to eight times.
- *
- * Loads commit to their destinations' memory HOMES rather than to registers. A
- * 64-bit backend pre-maps the destinations outside the branch so both arms agree
- * on the allocator state; here there are four pool registers and a run can carry
- * eight destination halves, so agreement is reached the other way round — the
- * fast path writes the same homes the helpers would, and both arms then drop the
- * mappings. The cost is a reload per value later; the saving is a whole probe. */
 static int fuse_enabled(void) {
     static int v = -1;
     return PROBE_ONCE(v, arm64_getenv("JIT_NOFUSE") == NULL);
 }
 
-/* base -> eax:edx, read from its home. A Src naming a register is not safe
- * across the bail path: the first helper call clobbers ecx. sync_all made the
- * home current, and no access in a run may write the base. */
-static void bail_base(BE *be, int v) {
-    if (v == VREG_ZERO) { mov_ri(be->e, EAX, 0); mov_ri(be->e, EDX, 0); return; }
-    ld_r(be->e, EAX, hv_home(be, HV(v, 0)));
-    ld_r(be->e, EDX, hv_home(be, HV(v, 1)));
+/* SP-alignment check (SCTLR_EL1.SA/SA0) for an access whose base register is
+ * SP, ahead of the access. A test and a branch not taken: with any of the low
+ * four bits set, whether the check is on is the runtime's to see
+ * (jit_sp_check), which faults or has the access go on. None where the front
+ * end found this SP checked already (spok). */
+static void emit_spchk(BE *be, const IROp *o) {
+    if (!be->spchk || o->a != VREG_SP || o->spok) return;
+    Emit *e = be->e;
+    const Src sp = src_hv(be, HV(VREG_SP, 0));
+    if (sp.kind == S_IMM) return;                /* known, and aligned */
+    if (sp.rm.is_reg) {
+        mov_rr(e, EAX, sp.rm.reg);
+        e8(e, 0xA8);                             /* test al, 15 */
+    } else {
+        op_rm(e, 0xF6, 0, sp.rm);                /* test byte [home], 15 */
+    }
+    e8(e, 15);
+    u8 *br = jcc_fwd(e, CC_NE);
+    out_site(be, br, site_here(be, JS_SPCHK, o));
 }
-/* A store value as a u64 argument, likewise straight from its home. */
-static void arg_hv64_home(BE *be, int slot, int v) {
-    for (int half = 0; half < 2; half++) {
-        if (v == VREG_ZERO) { arg_imm(be, slot + half, 0); continue; }
-        ld_r(be->e, EAX, hv_home(be, HV(v, half)));
-        st_r(be->e, EAX, M_esp(FR_ARG(slot + half)));
+
+/* The inline D-TLB probe (mem.h) for `span` bytes at a base register's value
+ * + off, ecx free. The tag it asks for is the first byte's, 64 bits of it, which take
+ * two compares; the entry it asks the last byte's: across a page boundary that
+ * is the next page's, which has another. Returns the branch for another tag,
+ * the miss stub's, taken with the tag in edx:eax and the entry's offset in ecx.
+ * Otherwise, as when the stub returns, eax is the entry's DTLB_ADD, of which
+ * the low word is all a host address takes: eax + base + off is the first
+ * byte. */
+static u8 *emit_probe(BE *be, Src lo, Src hi, u64 off, u32 span, int store) {
+    Emit *e = be->e;
+    const u32 tlb = (u32)(uintptr_t)be->env->dtlb;
+    const u32 tag = tlb + 8 * (store ? DTLB_W : DTLB_R);
+    mov_rs(e, EAX, lo);
+    mov_rs(e, EDX, hi);
+    if (off) {
+        alu_ri(e, AL_ADD, EAX, (u32)off);
+        alu_ri(e, AL_ADC, EDX, (u32)(off >> 32));
+    }
+    if (span > 1) op_rm(e, 0x8D, ECX, RM_M(M_eax(span - 1)));   /* lea */
+    else          mov_rr(e, ECX, EAX);
+    alu_ri(e, AL_OR, EAX, 0xFFF);                /* the tag's low bits, in user mode */
+    shift_ri(e, SH_SHR, ECX, 12 - 5);            /* page number times 32 */
+    alu_ri(e, AL_AND, ECX, (u32)be->env->c->eng.dtlb_mask << 5);
+    op_rm(e, 0x3B, EAX, RM_M(M_reg(ECX, (s32)tag)));
+    e8(e, 0x75);                                 /* jne short: to the one below */
+    u8 *other = e->rw;
+    e8(e, 0);
+    op_rm(e, 0x3B, EDX, RM_M(M_reg(ECX, (s32)(tag + 4))));
+    if (!e->overflow) *other = (u8)(e->rw - (other + 1));
+    u8 *br = jcc_fwd(e, CC_NE);
+    ld_r(e, EAX, M_reg(ECX, (s32)(tlb + 8 * DTLB_ADD)));
+    return br;
+}
+
+/* movups/movq/movss/movd, xmm0 and memory (or edx) */
+static void sse_rm(Emit *e, u8 pfx, u8 opc, RM rm) {
+    if (pfx) e8(e, pfx);
+    op0f_rm(e, opc, 0, rm);
+}
+
+/* reg = IRO_LD o's low word at [eax + d], extended as its descriptor says */
+static void ld_low(Emit *e, const IROp *o, int reg, u32 d) {
+    if (o->cc >= 2) ld_r(e, reg, M_eax(d));
+    else op0f_rm(e, (u8)((MDESC_SIGN(o->aux) ? 0xBE : 0xB6) | o->cc), reg,
+                 RM_M(M_eax(d)));                /* movsx, movzx */
+}
+/* One word, or byte, or half of one, of a store: guest half hv to [eax + d].
+ * By way of edx where it is in memory, and where it is a byte in a register
+ * that has none of its own. */
+static void st_half(BE *be, unsigned szlog, int hv, u32 d) {
+    Emit *e = be->e;
+    const Src s = src_hv(be, hv);
+    int r = EDX;
+    if (s.kind == S_IMM) {
+        if (szlog == 1) { mov_mi16(e, M_eax(d), 0); return; }
+        if (szlog >= 2) { mov_mi(e, M_eax(d), 0); return; }
+        op_rm(e, 0xC6, 0, RM_M(M_eax(d)));       /* mov byte [m], imm8 */
+        e8(e, 0);
+        return;
+    }
+    if (s.rm.is_reg && (szlog || s.rm.reg < ESP_)) r = s.rm.reg;
+    else mov_rs(e, EDX, s);
+    if (szlog == 1) e8(e, 0x66);
+    op_rm(e, szlog ? 0x89 : 0x88, r, RM_M(M_eax(d)));
+}
+
+/* The access o at [eax + d], ecx and edx free; a load's result goes to lo and
+ * hi (-1: it has none, the half is zero), or, lo < 0, to the register's home. A
+ * load of 64 bits is two, and the second can fault: into its own base register
+ * it writes nothing before it has both, the site needing the base again. */
+static void emit_access(BE *be, const IROp *o, u32 d, int lo, int hi) {
+    Emit *e = be->e;
+    const unsigned szlog = o->cc;
+    const Mem v = M_ebp(OFF_V(MDESC_RT(o->aux)));
+    switch (o->op) {
+        case IRO_ST:
+            st_half(be, szlog, HV(o->b, 0), d);
+            if (szlog == 3) st_half(be, 2, HV(o->b, 1), d + 4);
+            break;
+        case IRO_LD:
+            if (lo >= 0) {
+                const int first = szlog == 3 && o->dst == o->a ? EDX : lo;
+                ld_low(e, o, first, d);
+                if (szlog == 3) {
+                    ld_r(e, hi, M_eax(d + 4));
+                    mov_rr(e, lo, first);
+                } else if (hi >= 0) {            /* the sign */
+                    mov_rr(e, hi, lo);
+                    shift_ri(e, SH_SAR, hi, 31);
+                }
+                break;
+            }
+            ld_low(e, o, EDX, d);
+            if (szlog == 3) ld_r(e, ECX, M_eax(d + 4));
+            if (o->dst == VREG_ZERO) break;      /* it was only to be made */
+            st_r(e, EDX, hv_home(be, HV(o->dst, 0)));
+            if (szlog == 3) {
+                st_r(e, ECX, hv_home(be, HV(o->dst, 1)));
+            } else if (o->w && MDESC_SIGN(o->aux)) {
+                shift_ri(e, SH_SAR, EDX, 31);
+                st_r(e, EDX, hv_home(be, HV(o->dst, 1)));
+            } else {
+                mov_mi(e, hv_home(be, HV(o->dst, 1)), 0);
+            }
+            break;
+        case IRO_LDV:                            /* what is above it is cleared */
+            if (szlog == 4)      sse_rm(e, 0, 0x10, RM_M(M_eax(d)));
+            else if (szlog == 3) sse_rm(e, 0xF3, 0x7E, RM_M(M_eax(d)));
+            else if (szlog == 2) sse_rm(e, 0xF3, 0x10, RM_M(M_eax(d)));
+            else {
+                op0f_rm(e, (u8)(0xB6 | szlog), EDX, RM_M(M_eax(d)));
+                sse_rm(e, 0x66, 0x6E, RM_R(EDX));
+            }
+            sse_rm(e, 0, 0x11, RM_M(v));
+            break;
+        default:                                 /* IRO_STV */
+            if (szlog == 4) {
+                sse_rm(e, 0, 0x10, RM_M(v));
+                sse_rm(e, 0, 0x11, RM_M(M_eax(d)));
+            } else if (szlog == 3) {
+                sse_rm(e, 0xF3, 0x7E, RM_M(v));
+                sse_rm(e, 0x66, 0xD6, RM_M(M_eax(d)));
+            } else {
+                ld_r(e, EDX, v);
+                if (szlog == 1) e8(e, 0x66);
+                op_rm(e, szlog ? 0x89 : 0x88, EDX, RM_M(M_eax(d)));
+            }
+            break;
     }
 }
 
-static void emit_mem_run(BE *be, const IRBlock *ir, int i, int k) {
+/* The k accesses ops[i..i+k): one, or a run off one base (jit_mem_run_len:
+ * LDP and STP, DC ZVA's stores, a prologue's), behind one probe for all the
+ * bytes they span, which matters more here than on a 64-bit host, whose probe
+ * is shorter.
+ *
+ * One load goes straight to its register, or two, which it has from before the
+ * probe, so that the site, which reads registers back from where the runtime
+ * put them, and the common case end alike. A run can load eight, more than
+ * there are: those go to their homes, which is where the runtime's go, and
+ * what the allocator had of them is dropped.
+ *
+ * A site re-runs its accesses from the first, each with its own pc. After a
+ * host fault at a later load of a run that repeats loads already made, whose
+ * registers' values from before are gone; it only shows if the first then
+ * faults as well, its page gone too since. */
+static void emit_mem(BE *be, const IRBlock *ir, int i, int k) {
     Emit *e = be->e;
     const IROp *o = &ir->ops[i];
-    int is_st = (o->op == IRO_ST);
-    int need = is_st ? 2 : 1;
+    const int store = o->op == IRO_ST || o->op == IRO_STV;
+    const int one = k == 1 && o->op == IRO_LD && o->dst != VREG_ZERO;
+    int lo = -1, hi = -1;
 
-    s64 lo = (s64)o->imm, hi = lo + (s64)(1u << o->cc);
-    for (int t = 1; t < k; t++) {
-        s64 plo = (s64)ir->ops[i + t].imm;
-        s64 phi = plo + (s64)(1u << ir->ops[i + t].cc);
-        if (plo < lo) lo = plo;
-        if (phi > hi) hi = phi;
+    s64 first = (s64)o->imm, end = first;
+    for (int t = 0; t < k; t++) {
+        const s64 at = (s64)o[t].imm, past = at + (s64)(1u << o[t].cc);
+        if (at < first) first = at;
+        if (past > end) end = past;
     }
 
-    sync_all(be);
-    /* One check for the run: every access in it shares the base, the first
-     * would fault before any other ran, and none writes the base. */
-    if (be->spchk && o->a == VREG_SP) emit_spchk(be, o->imm2pc, o->icnt);
-    int t_reg = ra_alloc(be);
-    ra_evict(be, t_reg);
-    ra_lock(be, t_reg);
-    Src blo = src_hv(be, HV(o->a, 0)), bhi = src_hv(be, HV(o->a, 1));
+    emit_spchk(be, o);
+    free_ecx(be);                                /* the probe's */
+    ra_lock(be, ECX);
+    /* The base register can be the load's own (ldr x0, [x0]): a half of it that
+     * is given a register here has its value at home, not in there. Each is
+     * looked at when its turn comes: the low one's can cost the high one its. */
+    int lo_home = 0, hi_home = 0;
+    if (one) {
+        lo_home = o->dst == o->a && be->h[HV(o->dst, 0)] < 0;
+        lo = ra_map_clean(be, HV(o->dst, 0));
+        ra_lock(be, lo);
+        if (o->cc == 3 || (o->w && MDESC_SIGN(o->aux))) {
+            hi_home = o->dst == o->a && be->h[HV(o->dst, 1)] < 0;
+            hi = ra_map_clean(be, HV(o->dst, 1));
+        }
+    }
+    const Src blo = (lo_home ? src_home : src_hv)(be, HV(o->a, 0));
+    const Src bhi = (hi_home ? src_home : src_hv)(be, HV(o->a, 1));
+    JSite *s = jit_site_mem(be->env, o, k);
+    site_regs(be, s);
 
-    u8 *slow0 = NULL, *slow1 = NULL, *slow2 = NULL, *slow3 = NULL;
     if (UNLIKELY(be->env->slowmem)) {
-        slow0 = jmp_fwd(e);
-        goto fast;
+        out_site(be, jmp_fwd(e), s);
+        s->fast = s->done = cache_off(be);
+    } else {
+        u8 *br = emit_probe(be, blo, bhi, (u64)first, (u32)(end - first), store);
+        out_add(be, br, s, be->env->miss_rx[store][0]);
+        s->fast = cache_off(be);
+        if (blo.kind != S_IMM) alu_rs(e, AL_ADD, EAX, blo);
+        for (int t = 0; t < k; t++)              /* mod 2^32, as host addresses are */
+            emit_access(be, &o[t], (u32)o[t].imm, lo, hi);
+        s->done = cache_off(be);
     }
-    mov_rs(e, EAX, blo);                         /* va0 = base + lo */
-    mov_rs(e, EDX, bhi);
-    if (lo) {
-        alu_ri(e, AL_ADD, EAX, (u32)(u64)lo);
-        alu_ri(e, AL_ADC, EDX, (u32)((u64)lo >> 32));
-    }
-    st_r(e, EAX, M_esp(FR_VLO));
-    mov_rr(e, t_reg, EAX);
-    alu_ri(e, AL_AND, t_reg, dtlb_idx_bits(be));
-    shift_ri(e, SH_SHR, t_reg, 8);
-    if (hi - lo > 1) {                           /* the span's last byte */
-        alu_ri(e, AL_ADD, EAX, (u32)(hi - lo - 1));
-        alu_ri(e, AL_ADC, EDX, 0);
-    }
-    alu_ri(e, AL_AND, EAX, 0xFFFFF000u);         /* tag: page address | ctxgen */
-    op_rm(e, 0x0B, EAX, RM_M(M_abs(env_abs(be, offsetof(JitEnv, dtlb_ctxgen)))));
-    u32 tlb = (u32)(uintptr_t)be->env->dtlb;
-    op_rm(e, 0x3B, EAX, RM_M(M_absx(tlb, t_reg, 0)));
-    slow1 = jcc_fwd(e, CC_NE);
-    op_rm(e, 0x3B, EDX, RM_M(M_absx(tlb + 4, t_reg, 0)));
-    slow2 = jcc_fwd(e, CC_NE);
-    ld_r(e, EAX, M_absx(tlb + 8, t_reg, 0));
-    e8(e, 0xA8); e8(e, (u8)need);                /* test al, need */
-    slow3 = jcc_fwd(e, CC_E);
-    alu_ri(e, AL_AND, EAX, 0xFFFFF000u);         /* host page */
-    ld_r(e, EDX, M_esp(FR_VLO));
-    alu_ri(e, AL_AND, EDX, GUEST_PAGE_MASK);
-    op_rr(e, 0x03, EAX, EDX);                    /* eax = host pointer of va0 */
-
-fast:;
-    u32 fix_fast = cache_off(be);
-    for (int t = 0; t < k; t++) {
-        const IROp *p = &ir->ops[i + t];
-        s32 d = (s32)((s64)p->imm - lo);
-        unsigned szlog = p->cc;
-        if (is_st) {
-            mov_rs(e, EDX, src_hv(be, HV(p->b, 0)));
-            if (szlog == 0)      op_rm(e, 0x88, EDX, RM_M(M_at(d)));
-            else if (szlog == 1) { e8(e, 0x66); op_rm(e, 0x89, EDX, RM_M(M_at(d))); }
-            else                 op_rm(e, 0x89, EDX, RM_M(M_at(d)));
-            if (szlog == 3) {
-                mov_rs(e, EDX, src_hv(be, HV(p->b, 1)));
-                op_rm(e, 0x89, EDX, RM_M(M_at(d + 4)));
-            }
-        } else if (p->dst != VREG_ZERO) {
-            int sign = MDESC_SIGN(p->aux);
-            if (szlog == 3) {
-                ld_r(e, EDX, M_at(d));
-                st_r(e, EDX, hv_home(be, HV(p->dst, 0)));
-                ld_r(e, EDX, M_at(d + 4));
-                st_r(e, EDX, hv_home(be, HV(p->dst, 1)));
-            } else {
-                if (szlog == 2) ld_r(e, EDX, M_at(d));
-                else op0f_rm(e, (u8)(sign ? (szlog ? 0xBF : 0xBE)
-                                          : (szlog ? 0xB7 : 0xB6)),
-                             EDX, RM_M(M_at(d)));
-                st_r(e, EDX, hv_home(be, HV(p->dst, 0)));
-                if (p->w && sign) {              /* sign-fill the high word */
-                    shift_ri(e, SH_SAR, EDX, 31);
-                    st_r(e, EDX, hv_home(be, HV(p->dst, 1)));
-                } else {
-                    mov_mi(e, hv_home(be, HV(p->dst, 1)), 0);
-                }
-            }
-        }
-    }
-    u8 *done = jmp_fwd(e);
-
-    /* ---- bail: the helpers, in program order ---- */
-    fwd_here(e, slow0);
-    fwd_here(e, slow1);
-    fwd_here(e, slow2);
-    fwd_here(e, slow3);
-    be_fixup_add(be->env, fix_fast, cache_off(be));
-    for (int t = 0; t < k; t++) {
-        const IROp *p = &ir->ops[i + t];
-        bail_base(be, o->a);
-        if (p->imm) {
-            alu_ri(e, AL_ADD, EAX, (u32)p->imm);
-            alu_ri(e, AL_ADC, EDX, (u32)(p->imm >> 32));
-        }
-        arg_cpu(be, 0);
-        arg_pair_regs(be, 1, EAX, EDX);
-        if (is_st) {
-            arg_hv64_home(be, 3, p->b);
-            arg_imm64(be, 5, p->imm2pc);
-            arg_imm(be, 7, p->aux);
+    if (one) {
+        be->zero[HV(o->dst, 0)] = 0;
+        be->dirty[HV(o->dst, 0)] = 1;
+        if (hi >= 0) {
+            be->zero[HV(o->dst, 1)] = 0;
+            be->dirty[HV(o->dst, 1)] = 1;
         } else {
-            arg_imm64(be, 3, p->imm2pc);
-            arg_imm(be, 5, p->aux);
+            set_zero_hv(be, HV(o->dst, 1));
         }
-        call_c(e, is_st ? (const void *)jit_st : (const void *)jit_ld);
-        op_rr(e, 0x85, EAX, EAX);
-        u8 *okk = jcc_fwd(e, CC_E);
-        exit_plain(be, p->icnt);
-        fwd_here(e, okk);
+    } else if (o->op == IRO_LD) {
+        for (int t = 0; t < k; t++) inval_v(be, o[t].dst);
     }
-    reload_clobbered(be);
-    fwd_here(e, done);
-
-    /* Both arms left every loaded value in its home; drop the mappings so the
-     * next use reloads, which is the state each arm agrees on. */
-    if (!is_st)
-        for (int t = 0; t < k; t++) inval_v(be, ir->ops[i + t].dst);
 }
 
 /* ---- one guest instruction through the interpreter ----
- * IRO_CALL1 (and IRO_ATOMIC, which this backend does not inline): full state
- * sync, call, and leave the block if the helper says control moved. */
-static void emit_exec1(BE *be, u64 pc, u32 insn, int ic, u32 icnt) {
+ * IRO_CALL1, and IRO_ATOMIC, which this backend does not inline: excluded from
+ * IRBlock.ninsns, it is counted by the jit_exec1 that runs it. */
+static void emit_call1(BE *be, const IROp *o) {
     Emit *e = be->e;
     sync_all(be);
     inval_all(be);
-    arg_cpu(be, 0);
-    arg_imm64(be, 1, pc);
-    arg_imm(be, 3, insn);
-    call_c(e, ic ? (const void *)jit_exec1_ic : (const void *)jit_exec1);
-    op_rr(e, 0x85, EAX, EAX);
-    u8 *cont = jcc_fwd(e, CC_E);
-    exit_plain(be, icnt);
-    fwd_here(e, cont);
+    const JSite *s = site_here(be, JS_CALL, o);
+    mov_ri(e, EAX, (u32)(s - be->env->sites));
+    if (o->op == IRO_CALL1 && o->w)     /* (an atomic's w is its width) */
+        jmp_to(e, be->env->last1_rx);
+    else
+        call_to(e, be->env->call1_rx);
 }
 
 /* ---- block body ---- */
@@ -1270,8 +1226,8 @@ int be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
     b->in_head = ~0u;
 
     /* Safepoint: the hot entry is cmp+jcc and the exit body sits after the
-     * block's last op. c->pc has to be restored to the block start there — a
-     * direct chain jump in bypassed the predecessor's exit-stub pc write. */
+     * block's last op. It says which block it left at the entry of, for the
+     * dispatcher to set c->pc, which no jump from block to block does. */
     alu_rmi(e, AL_CMP, RM_M(M_abs(env_abs(&be, offsetof(JitEnv, interrupt)))), 0);
     u8 *cold = jcc_fwd(e, CC_NE);
 
@@ -1281,9 +1237,10 @@ int be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
     }
 
     if (e->overflow) return -1;
+    emit_outs(&be);
     fwd_here(e, cold);
-    store_pc_imm(e, b->pc);
-    exit_plain(&be, 0);
+    mov_ri(e, EAX, JIT_EXIT_ENTRY | (u32)(b - env->arena));
+    jmp_to(e, env->epilogue_rx);
     return e->overflow ? -1 : 0;
 }
 
@@ -1473,6 +1430,20 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             shift_imm_pair(be, o->op, p, (unsigned)o->imm);
             break;
         }
+        case IRO_SXT: {
+            Pair p = prime_pair(be, o->dst, o->a, 0);
+            if (o->imm < 32) {                    /* by way of al: esi has none */
+                mov_rr(e, EAX, p.lo);
+                op0f_rm(e, o->imm == 8 ? 0xBE : 0xBF, p.lo, RM_R(EAX));
+            }
+            if (w) {
+                int hi = def_hv(be, HV(o->dst, 1));
+                mov_rr(e, hi, p.lo);
+                shift_ri(e, SH_SAR, hi, 31);
+            }
+            finish32(be, o->dst, w);
+            break;
+        }
         case IRO_LSLV: case IRO_LSRV: case IRO_ASRV: case IRO_RORV: {
             if (!w) {
                 static const u8 n32[] = { SH_SHL, SH_SHR, SH_SAR, SH_ROR };
@@ -1494,7 +1465,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             if (s.kind == S_IMM) arg_imm(be, 2, s.imm);
             else { mov_rs(e, EAX, s); st_r(e, EAX, M_esp(FR_ARG(2))); }
             call_c(e, fn[o->op - IRO_LSLV]);
-            reload_clobbered(be);
             commit_pair(be, o->dst, 1, EAX, EDX);
             break;
         }
@@ -1630,7 +1600,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             arg_hv64(be, 2, o->b);
             call_c(e, o->op == IRO_SMULH ? (const void *)h_smulh
                                          : (const void *)h_umulh);
-            reload_clobbered(be);
             commit_pair(be, o->dst, 1, EAX, EDX);
             break;
         }
@@ -1641,7 +1610,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             call_c(e, o->op == IRO_UDIV
                           ? (w ? (const void *)h_udiv64 : (const void *)h_udiv32)
                           : (w ? (const void *)h_sdiv64 : (const void *)h_sdiv32));
-            reload_clobbered(be);
             commit_pair(be, o->dst, w, EAX, EDX);
             break;
         }
@@ -1692,7 +1660,6 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             arg_hv64(be, 0, o->a);
             arg_imm(be, 2, (u32)w);
             call_c(e, (const void *)h_rbit);
-            reload_clobbered(be);
             commit_pair(be, o->dst, w, EAX, EDX);
             break;
         }
@@ -1825,49 +1792,30 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
         }
         case IRO_JMPIND: {
             sync_all(be);
-            mov_rs(e, EAX, src_hv(be, HV(o->a, 0)));
-            mov_rs(e, EDX, src_hv(be, HV(o->a, 1)));
-            st_r(e, EAX, M_ebp(OFF_PC));
-            st_r(e, EDX, M_ebp(OFF_PC + 4));
-            st_r(e, EDX, M_esp(FR_S(0)));         /* the tag's high word */
             icount_add(be, o->icnt);
+            mov_rs(e, EAX, src_hv(be, HV(o->a, 0)));  /* what jc_miss_rx stores */
+            mov_rs(e, EDX, src_hv(be, HV(o->a, 1)));
             /* The entry's byte offset is ((pc >> 2) & (N-1)) * 16, which is
              * (pc & ((N-1) << 2)) * 4 — one mask and the SIB *4 scale, no
-             * shift. The table itself is an absolute base, so the probe costs
-             * no register beyond the index. */
-            mov_rr(e, EDX, EAX);
-            alu_ri(e, AL_AND, EDX, (JIT_JC_SIZE - 1) << 2);
+             * shift. The table itself is an absolute base. */
+            mov_rr(e, ECX, EAX);                  /* free: every home is current */
+            alu_ri(e, AL_AND, ECX, (JIT_JC_SIZE - 1) << 2);
             u32 jc = env_abs(be, offsetof(JitEnv, jcache));
-            op_rm(e, 0x3B, EAX, RM_M(M_absx(jc, EDX, 2)));
-            u8 *miss = jcc_fwd(e, CC_NE);
-            ld_r(e, EAX, M_esp(FR_S(0)));
-            op_rm(e, 0x3B, EAX, RM_M(M_absx(jc + 4, EDX, 2)));
-            u8 *miss2 = jcc_fwd(e, CC_NE);
-            op_rm(e, 0xFF, 4, RM_M(M_absx(jc + 8, EDX, 2)));   /* jmp [entry] */
-            fwd_here(e, miss);
-            fwd_here(e, miss2);
-            mov_ri(e, EAX, JIT_EXIT_NONE);
-            jmp_to(e, be->env->epilogue_rx);
+            op_rm(e, 0x3B, EAX, RM_M(M_absx(jc, ECX, 2)));
+            jcc_to(e, CC_NE, be->env->jc_miss_rx);
+            op_rm(e, 0x3B, EDX, RM_M(M_absx(jc + 4, ECX, 2)));
+            jcc_to(e, CC_NE, be->env->jc_miss_rx);
+            op_rm(e, 0xFF, 4, RM_M(M_absx(jc + (u32)offsetof(struct JCEnt, code), ECX, 2)));
             break;
         }
 
-        case IRO_LD: case IRO_ST: {
+        case IRO_LD: case IRO_ST: case IRO_LDV: case IRO_STV: {
             int k = fuse_enabled() ? jit_mem_run_len(ir, i) : 1;
-            if (k >= 2) { emit_mem_run(be, ir, i, k); return k; }
-            emit_mem(be, o);
-            break;
+            emit_mem(be, ir, i, k);
+            return k;
         }
-        case IRO_LDV: case IRO_STV:
-            emit_mem(be, o);
-            break;
-        case IRO_ATOMIC:
-            /* Not inlined here: re-run the whole instruction. It is excluded
-             * from IRBlock.ninsns, and jit_exec1 counts what it executes, so
-             * this retires and counts exactly once. */
-            emit_exec1(be, o->imm2pc, (u32)o->imm, 0, o->icnt);
-            break;
-        case IRO_CALL1:
-            emit_exec1(be, o->imm, o->aux, o->w, o->icnt);
+        case IRO_ATOMIC: case IRO_CALL1:
+            emit_call1(be, o);
             break;
 
         case IRO_CPULD: {                        /* w=0: a u32 field, zero-extended */
@@ -1899,11 +1847,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
     return 1;
 }
 
-/* ---- chaining ----
- * The patch site is the exit stub's first instruction, `mov dword
- * [ebp+OFF_PC], lo` in its 10-byte disp32 form; five bytes of it become a
- * jmp rel32 and the unpatch rebuilds them from the same fixed encoding. */
-_Static_assert(PC_STORE_BYTES >= 5, "patch site must fit a jmp rel32");
+/* ---- chaining: the exit stub's `mov eax, eid` ---- */
 
 void be_patch_chain(JitEnv *env, JBlock *b, int slot, const u8 *target_rx) {
     u8 *site_rw = env->cache_rw + (b->code - env->cache_rx) + b->exit_off[slot];
@@ -1916,11 +1860,9 @@ void be_patch_chain(JitEnv *env, JBlock *b, int slot, const u8 *target_rx) {
 
 void be_unpatch_chain(JitEnv *env, JBlock *b, int slot) {
     u8 *site_rw = env->cache_rw + (b->code - env->cache_rx) + b->exit_off[slot];
-    u32 off = (u32)OFF_PC, lo = (u32)b->exit_pc[slot];
-    site_rw[0] = 0xC7;
-    site_rw[1] = (u8)(0x80 | EBP);
-    memcpy(site_rw + 2, &off, 4);
-    memcpy(site_rw + 6, &lo, 4);          /* only bytes 0..4 were clobbered */
+    const u32 eid = exit_id(env, b, slot);
+    site_rw[0] = 0xB8;
+    memcpy(site_rw + 1, &eid, 4);
     b->patched[slot] = 0;
 }
 

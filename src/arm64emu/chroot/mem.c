@@ -62,7 +62,7 @@ static inline int range_ok(u64 addr, u64 len) {
  * munmap/mprotect invalidates every thread's cached translations at their
  * next access.
  *
- * 2048 entries x 16 B = 32 KB per thread, reaching 8 MB of guest memory: every
+ * 2048 entries x 32 B = 64 KB per thread, reaching 8 MB of guest memory: every
  * miss walks the table under the process's AS lock, and a program whose data
  * outgrew the 1024 entries there were spent up to a third of its time doing
  * so. 4096 measured no faster.
@@ -83,10 +83,6 @@ typedef struct {
 static __thread ThreadDtlb t_dtlb;
 static __thread CPU *t_cpu;                /* the CPU this thread runs */
 static unsigned long g_as_gen = 1;         /* never 0; word-sized: lock-free on ILP32 */
-/* A PTE goes into a D-TLB entry as it is: its permission bits are mem.h's,
- * and its host address is page aligned, so the probe's ~0xfff mask finds it. */
-_Static_assert(PTE_R == DTLB_R && PTE_W == DTLB_W && PTE_X == DTLB_X,
-               "a PTE is a D-TLB entry's pte");
 
 /* A thread's D-TLB is reached through its CPU, which names the entries. */
 static inline ThreadDtlb *cpu_dtlb(const CpuEngine *e) {
@@ -95,16 +91,20 @@ static inline ThreadDtlb *cpu_dtlb(const CpuEngine *e) {
 static void dtlb_empty(ThreadDtlb *t) {
     if (t->nfill <= DTLB_LOG)
         for (unsigned i = 0; i < t->nfill; i++)
-            t->ent[t->fill[i]] = (DTlbEnt){ 0, 0 };
+            t->ent[t->fill[i]] = (DTlbEnt){ { 0 } };
     else
         memset(t->ent, 0, sizeof t->ent);
     t->nfill = 0;
 }
-/* Entry i becomes `pte` under the tag. Every fill goes through here: an entry
- * dtlb_empty is not told of would outlive its mapping. */
+/* Entry i becomes the page `tag` is of, as `pte` has it. Every fill goes
+ * through here: an entry dtlb_empty is not told of would outlive its
+ * mapping. */
 static inline void dtlb_put(ThreadDtlb *t, unsigned i, u64 tag, uintptr_t pte) {
-    t->ent[i].tag = tag;
-    t->ent[i].pte = pte;
+    DTlbEnt *e = &t->ent[i];
+    e->w[DTLB_R] = pte & PTE_R ? tag : 0;
+    e->w[DTLB_W] = pte & PTE_W ? tag : 0;
+    e->w[DTLB_X] = pte & PTE_X ? tag : 0;
+    e->w[DTLB_ADD] = (u64)(pte & ~(uintptr_t)PTE_FLAGS) - (tag & ~0xfffULL);
     if (t->nfill < DTLB_LOG) t->fill[t->nfill++] = (u16)i;
     else t->nfill = DTLB_LOG + 1;
 }
@@ -3120,15 +3120,16 @@ static void __attribute__((cold)) raise_dabort(CPU *c, u64 va, bool write, bool 
  * longjmps to the bracket loop.c wraps around the execution engines.
  *
  * Unwinding is safe because of where it unwinds FROM. The engines touch guest
- * memory with no lock held, and the JIT's slow path stores every dirty guest
- * register (slow_store_dirty) and materializes NZCV before calling a memory
- * helper, so at any faulting point inside emulator C code the CPU struct holds
- * the entire guest state and c->cur_insn_pc names the faulting instruction --
- * once the predecoded tier, which has its pc and instruction count in
- * registers, has had them written back (pd_sync).
+ * memory with no lock held, and the JIT has every dirty guest register and
+ * NZCV in the CPU struct before its runtime makes an access (jit_site; its
+ * D-TLB refill, which runs without that, makes none), so at any faulting point
+ * inside emulator C code the CPU struct holds the entire guest state and
+ * c->cur_insn_pc names the faulting instruction -- once the predecoded tier,
+ * which has its pc and instruction count in registers, has had them written
+ * back (pd_sync).
  * A fault inside JIT-*generated* code is the one case there is no unwinding
  * from -- guest registers cached in host registers would be lost -- so it goes
- * on where it is, at the slow path of the access that took it (jit_fault_fixup).
+ * on from where it is, the runtime taking over the access (jit_fault_fixup).
  *
  * The syscall layer reaches guest memory through the bulk copy helpers at the
  * bottom of this file, and those get their own bracket (BUS_GUARD_BEGIN in
@@ -3211,7 +3212,12 @@ void bus_tls_prewarm(void) {
     ((ucontext_t *)(uc))->uc_mcontext.gregs[REG_EIP])
 #define BUS_SET_PC(uc, p) \
     (((ucontext_t *)(uc))->uc_mcontext.gregs[REG_EIP] = (greg_t)(uintptr_t)(p))
-#else             /* ARM32: generated code reaches guest memory through helpers */
+#elif defined(__arm__)
+#define BUS_FAULT_PC(uc) ((const void *)(uintptr_t) \
+    ((ucontext_t *)(uc))->uc_mcontext.arm_pc)
+#define BUS_SET_PC(uc, p) \
+    (((ucontext_t *)(uc))->uc_mcontext.arm_pc = (unsigned long)(uintptr_t)(p))
+#else             /* no generated code on this host */
 #define BUS_FAULT_PC(uc) ((void)(uc), (const void *)0)
 #define BUS_SET_PC(uc, p) ((void)(uc), (void)(p))
 #endif
@@ -3270,14 +3276,14 @@ static void bus_catcher(int sig, siginfo_t *si, void *uc) {
         g_bus_cpu && jit_pc_in_generated(g_bus_cpu, BUS_FAULT_PC(uc))) {
         /* Inside JIT-generated code there is nothing to unwind to: guest
          * registers may live only in host registers, with no way to write
-         * them back from here. Resume at the faulting access's own slow path
-         * instead -- exactly where a D-TLB probe miss would have branched.
-         * That path spills the cached registers, then re-runs the access
-         * through the memory helper, which (the page table having just been
-         * repaired) misses, probes, and raises the guest's abort with the
-         * right FAR and the instruction's own baked pc. Registers survive
-         * because the redirect lands on a label the fast path could already
-         * have branched to with exactly this machine state. */
+         * them back from here. Resume where the runtime takes the access
+         * over instead, with every register as it is: that way, which any
+         * inline access can go whose page is not a plain one, writes the
+         * cached registers home by the table made for it (jit_priv.h,
+         * "sites"), then re-runs the access through the slow path, which
+         * (the page table having just been repaired) misses, probes, and
+         * raises the guest's abort with the right FAR and the instruction's
+         * own pc. */
         const void *fix = jit_fault_fixup(g_bus_cpu, BUS_FAULT_PC(uc));
         if (fix && as_bus_repair(si->si_addr, &far)) {
             BUS_SET_PC(uc, fix);
@@ -3333,15 +3339,12 @@ void as_bus_init(void) {
     sigaction(SIGBUS, &sa, NULL);
 }
 
-static inline u8 *translate(CPU *c, u64 va, u32 need, bool *perm_fault) {
-    *perm_fault = false;
-    /* TBI0: data accesses ignore the VA top byte (see A64_TBI_MASK). Strip it
-     * before the range check and the walk. Instruction fetch (PTE_X) is left
-     * untouched — the PC is never tagged and the mmu.h fetch fast path compares
-     * the raw page. `va` is by value, so the caller keeps the tagged address for
-     * fault reporting (FAR retains the tag, as on hardware). */
-    if (need != PTE_X) va &= A64_TBI_MASK;
-    if (UNLIKELY(va >= GUEST_TASK_SIZE)) return NULL;
+/* What translate() does first, and all that a D-TLB miss takes in nearly every
+ * case: va (no tag in it, below GUEST_TASK_SIZE) looked up in the D-TLB, then
+ * in the page table, whose entry goes into the D-TLB. Its host address where
+ * the entry has the bit `need` names, else NULL, *pte being the entry: 0 for
+ * no page. */
+static inline u8 *translate_page(CPU *c, u64 va, u32 need, uintptr_t *pte) {
     CpuEngine *te = &c->eng;                /* this thread's (as_cpu_attach) */
     unsigned long gen = __atomic_load_n(&g_as_gen, __ATOMIC_ACQUIRE);
     if (UNLIKELY(gen != te->gen)) {
@@ -3352,41 +3355,65 @@ static inline u8 *translate(CPU *c, u64 va, u32 need, bool *perm_fault) {
         te->gen = gen;
         dtlb_publish(gen);   /* lets the quarantine release what we just dropped */
     }
-    /* mem.h's entry: the tag of the (stripped) page, the host page with its
-     * PTE_R/W/X bits -- the same bits as mem.h's DTLB_R/W/X. */
+    /* mem.h's entry, under the tag of the (stripped) page. */
     u64 tag = dtlb_tag(c, va);
     DTlbEnt *e = dtlb_ent(c, va);
+    if (need && LIKELY(e->w[need == PTE_W ? DTLB_W : need == PTE_X ? DTLB_X
+                                                   : DTLB_R] == tag))
+        return (u8 *)(uintptr_t)(va + e->w[DTLB_ADD]);
+    /* Miss: walk the shared table under the AS lock so a concurrent mapper
+     * can't be mid-rewrite (torn L1/L2 reads on weakly-ordered hosts). The
+     * hit path above stays lock-free; stale hits are made safe by the
+     * generation check plus the retired-backing quarantine. Recursive lock:
+     * safe when the caller (a wrapped mm syscall) already holds it. */
+    as_lock();
+    *pte = pte_get(cpu_as(c), va);
+    as_unlock();
+    if (UNLIKELY(!*pte)) return NULL;          /* never cache misses */
+    dtlb_put(cpu_dtlb(te), (unsigned)(e - te->dtlb), tag, *pte);
+    if (UNLIKELY((*pte & need) != need)) return NULL;
+    return (u8 *)(*pte & ~(uintptr_t)PTE_FLAGS) + (va & GUEST_PAGE_MASK);
+}
+
+/* The host address of the byte at va, where its page's entry has the bit
+ * `need` names: PTE_R, PTE_W or PTE_X, or 0, which any page that is there
+ * satisfies. NULL otherwise, *perm_fault saying whether there is a page. */
+static inline u8 *translate(CPU *c, u64 va, u32 need, bool *perm_fault) {
+    *perm_fault = false;
+    /* TBI0: data accesses ignore the VA top byte (see A64_TBI_MASK). Strip it
+     * before the range check and the walk. Instruction fetch (PTE_X) is left
+     * untouched — the PC is never tagged and the mmu.h fetch fast path compares
+     * the raw page. `va` is by value, so the caller keeps the tagged address for
+     * fault reporting (FAR retains the tag, as on hardware). */
+    if (need != PTE_X) va &= A64_TBI_MASK;
+    if (UNLIKELY(va >= GUEST_TASK_SIZE)) return NULL;
     uintptr_t pte;
-    if (LIKELY(e->tag == tag)) {
-        pte = (uintptr_t)e->pte;
-    } else {
-        /* Miss: walk the shared table under the AS lock so a concurrent
-         * mapper can't be mid-rewrite (torn L1/L2 reads on weakly-ordered
-         * hosts). The hit path above stays lock-free; stale hits are made
-         * safe by the generation check plus the retired-backing quarantine.
-         * Recursive lock: safe when the caller (a wrapped mm syscall)
-         * already holds it. */
-        as_lock();
-        pte = pte_get(cpu_as(c), va);
-        as_unlock();
-        /* Missing may mean "past end-of-file when this was mapped"; the file
-         * may have grown into it since. */
-        if (UNLIKELY(!pte)) pte = as_fault_fill(c, va);
-        /* ...or be the hole under a stack, which grows down to meet it. */
-        if (UNLIKELY(!pte)) pte = as_stack_grow(c, va);
-        if (!pte) return NULL;                 /* never cache misses */
-        dtlb_put(cpu_dtlb(te), (unsigned)(e - te->dtlb), tag, pte);
-    }
-    if (UNLIKELY((pte & need) != need)) {
+    u8 *p = translate_page(c, va, need, &pte);
+    if (LIKELY(p != NULL)) return p;
+    /* Missing may mean "past end-of-file when this was mapped"; the file may
+     * have grown into it since. */
+    if (!pte) pte = as_fault_fill(c, va);
+    /* ...or be the hole under a stack, which grows down to meet it. */
+    if (!pte) pte = as_stack_grow(c, va);
+    if (!pte) return NULL;
+    if ((pte & need) != need) {
         /* A write refused by a PTE whose region allows it: the vfork write
          * tracking took the bit (as_write_heal gives it back, snapshotting
          * the page first); anything else is the guest's fault to take. */
         uintptr_t h = (need == PTE_W) ? as_write_heal(c, va) : 0;
         if (!h) { *perm_fault = true; return NULL; }
         pte = h;
-        dtlb_put(cpu_dtlb(te), (unsigned)(e - te->dtlb), tag, pte);
     }
+    dtlb_put(cpu_dtlb(&c->eng), (unsigned)(dtlb_ent(c, va) - c->eng.dtlb),
+             dtlb_tag(c, va), pte);
     return (u8 *)(pte & ~(uintptr_t)PTE_FLAGS) + (va & GUEST_PAGE_MASK);
+}
+
+static void *as_dtlb_refill(CPU *c, u64 va, AccType acc) {
+    va &= A64_TBI_MASK;                        /* as in translate() */
+    if (UNLIKELY(va >= GUEST_TASK_SIZE)) return NULL;
+    uintptr_t pte;
+    return translate_page(c, va, acc == ACC_WRITE ? PTE_W : PTE_R, &pte);
 }
 
 static bool as_read_slow(CPU *c, u64 va, unsigned size, u64 *out) {
@@ -3572,6 +3599,7 @@ static const CpuOps user_ops = {
     .write128_slow  = as_write128_slow,
     .ifetch_slow    = as_ifetch_slow,
     .host_ptr_slow  = as_host_ptr_slow,
+    .dtlb_refill    = as_dtlb_refill,
     .tlb_flush_all  = as_tlb_flush_all,
     .tlb_flush_page = as_tlb_flush_page,
     .at_s1          = as_at_s1,

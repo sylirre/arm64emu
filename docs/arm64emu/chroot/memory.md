@@ -74,18 +74,20 @@ whether the host has backed the page; see
 the address, `SEGV_MAPERR` where none does (`as_fault_mapped`).
 
 In front of the walk sits a **data-side TLB**: a 2048-entry direct-mapped
-VA-page → PTE cache, so a hit is one tag compare instead of the two dependent
+cache of pages, so a hit is one tag compare instead of the two dependent
 table loads and the AS lock around them. Its entry layout and its hit path are
-the shared core's (`lib/arm64/mem.h`): the tag is the TBI-stripped page address
-with the EL0 bit set, the value the PTE as it is (host page | `PTE_R/W/X`, which
-are mem.h's `DTLB_R/W/X`), and `mem_read`/`mem_write`/... probe it inline at
+the shared core's (`lib/arm64/mem.h`): a tag for each kind of access
+(`DTLB_R/W/X`: the TBI-stripped page address with its low twelve bits set, or 0
+where the PTE does not allow the access) and what to add to a guest address for
+the host's (`DTLB_ADD`). `mem_read`/`mem_write`/... probe it inline at
 every call site, coming here (`mem_read_slow`, ...) only on a miss. Each thread has its own
 table, in its `__thread` storage, and the CPU the thread runs points at it
 (`c->eng`, set by `as_cpu_attach`): the lookup goes through the CPU rather than
 naming the thread-local, because where thread-local storage is emulated
 (Bionic) every such access is a library call, and this one is on every guest
-load and store. The permission check runs per access (one entry serves R/W/X),
-and negative results are never cached. A tagged pointer never hits — the probe
+load and store. The compare is the permission check as well: a store asks the
+entry's write tag, which a page that may not be written does not have. That a page
+is not there is never cached. A tagged pointer never hits — the probe
 compares the VA as given — so its access always takes the slow path, which
 strips the tag (and refuses it, for a syscall's pointer, where the
 tagged-address ABI says so). Cross-thread coherence — the page table is shared
@@ -99,7 +101,7 @@ a re-sync for the calling thread.
 The table reaches 8 MB of guest memory. With half the entries a program that
 works on that much (random reads of an 8 MB array, under `--jit`) took 1.55
 times as long, the rest of it spent on misses; with twice as many, no less. What
-the size costs is emptying it, 32 KB, for a program that changes its mappings
+the size costs is emptying it, 64 KB, for a program that changes its mappings
 all the time and has filled a few entries since the last time: so the thread
 notes the first 256 entries it fills (`dtlb_put`), and `dtlb_empty` clears
 those, or the whole table where there were more.
@@ -262,7 +264,7 @@ for both and needs nothing). Its first store to a page then reaches
 *region* is writable and whose PTE is not — a combination nothing but this
 tracking produces — snapshots the page as it stands, gives the PTE its bit
 back and lets the store through; the JIT's inline stores take the same route,
-since their D-TLB probe sees the missing bit and falls to the helper. At the
+since the page's D-TLB entry has no write tag for their probe to find. At the
 child's exec, exit or death by signal `as_vfork_flush` compares each touched
 page with its snapshot and hands the runs of changed bytes (gaps of up to 16
 unchanged bytes folded in) to `sys_proc.c`, which ships them to the parent.
@@ -968,28 +970,29 @@ region's PTEs, so the pages that are gone stay unmapped and the ones still there
 come back through the probe above, and then returns control to a point where the
 guest's own `SIGBUS` can be raised:
 
-* From emulator C code — the interpreter's `mem_read`/`mem_write`, or one of the
-  JIT's memory helpers — it records the abort and `siglongjmp`s to a bracket
+* From emulator C code — the interpreter's `mem_read`/`mem_write`, or an access
+  the JIT's runtime makes — it records the abort and `siglongjmp`s to a bracket
   `loop.c` wraps around the execution engines. That unwind is only safe because
   of where it unwinds *from*: the engines hold no lock while touching guest
-  memory, and the JIT's slow path spills every dirty guest register and
-  materializes NZCV before calling a helper, so the CPU struct is the whole
-  guest state and `cur_insn_pc` names the faulting instruction. The predecoded
-  tier has its pc and instruction count in registers; `pd_sync` writes them back
-  first, from the host address of the instruction in flight, which every
-  dispatch leaves in the CPU (`fixtures/faultpc.c`).
+  memory, and the JIT's runtime writes every guest register the host's have to
+  its home before it does an instruction's work (`jit_site`), so the CPU struct
+  is the whole guest state and `cur_insn_pc` names the faulting instruction. The
+  predecoded tier has its pc and instruction count in registers; `pd_sync`
+  writes them back first, from the host address of the instruction in flight,
+  which every dispatch leaves in the CPU (`fixtures/faultpc.c`).
 * From JIT-*generated* code there is nothing to unwind to, since guest registers
-  may live only in host registers. Each inline memory access (every backend but
-  ARM32's makes them, whose code calls the helpers) therefore records its
-  fast-path range and its slow-path entry (`JFixup`), and the handler resumes at
-  the slow path — exactly where a D-TLB probe miss would have gone. That path
-  spills the cached registers and re-runs the access through the helper, which
-  now misses, probes, and raises the guest's abort. Registers survive because
-  the redirect lands on a label the fast path could already have branched to
-  with this machine state.
+  may live only in host registers. Each inline memory access therefore has a
+  site (`JSite`, `lib/arm64/jit/jit_priv.h`), with the range of code the access
+  is and a record of which host register has what in it. The handler
+  (`jit_fault_fixup`) notes which one the fault was in and resumes at a stub all
+  of them share (`bus_rx`), which goes where a store that finds a device or a
+  page crossing would have gone: `jit_site` writes the cached registers home and
+  re-runs the access by the slow path, which now misses, probes, and raises the
+  guest's abort. Registers survive because the inline access writes none but its
+  loads' own destinations, and those are loaded again.
 
 The bracket is a `sigsetjmp` with `savemask` 0 (a register save, no syscall)
-taken once per run-loop round trip, and the fixups are recorded at translate
+taken once per run-loop round trip, and the sites are recorded at translate
 time, so neither costs anything measurable.
 
 Syscall dispatch stays deliberately *outside* that bracket, because an unwind

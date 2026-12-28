@@ -266,7 +266,7 @@ an exception-return bug (instruction-abort ELR pointing at the wrong PC).
 - **Linux**: the EFI-stub kernel boots to **userspace** — kernel init completes,
   `/init` runs, and a **BusyBox shell** is reached over the serial console.
 - **Performance**: ~240 MIPS by default (the predecoded tier), ~40 with
-  `--no-predecode` (the plain interpreter), and ~500 with `--jit`, so a full
+  `--no-predecode` (the plain interpreter), and ~550 with `--jit`, so a full
   distro boot is slow (see [Performance notes](#performance-notes) below).
 
 The hard parts — a correct CPU/MMU/exception core, the device model, the CFI
@@ -612,8 +612,8 @@ rootfs it needs from scratch into a repo-local cache
 cross sysroot or from the host's own runtime. The Alpine tree needs a one-time
 network fetch.
 
-The suite ends with a differential instruction fuzzer
-(`tests/arm64emu/chroot/fixtures/insnfuzz.c`), which runs guest code against a varying
+The suite ends with two differential fuzzers. The first,
+`tests/arm64emu/chroot/fixtures/insnfuzz.c`, runs guest code against a varying
 register/vector state and compares a digest of the result. It has three modes
 because the useful comparisons have different oracles. `conform` replays a
 table of real, allocated encodings one instruction at a time and requires an
@@ -626,7 +626,10 @@ as one basic block, refereed the same way; that is what reaches the work a
 translator does *between* instructions — register allocation and spills, the
 lazy-flag window from a producer to its consumer, fused memory runs, the
 block-local vector-register cache — none of which a single-instruction stub
-can exercise.
+can exercise. The second, `progfuzz`, is boot mode's generator of random
+programs (`tests/arm64emu/boot/scripts/fuzz_gen.c`) built for user space: longer
+blocks with branches, whose registers are full of pointers that loads and stores
+go through; every engine is to end each program in the same state.
 
 `ARM64EMU_TEST_ONLY='c/pidfd* fixture/odirect'` runs the tests it names (shell
 patterns) and no other, and `ARM64EMU_TEST_LIST=1` prints their names.
@@ -866,7 +869,7 @@ mode's Linux-boot workload. See [pd.md](pd.md).
 ### JIT (`--jit`, off by default)
 
 An opt-in basic-block JIT translates guest code to host x86-64, AArch64, i686
-or ARM32 code: **~500 MIPS (≈12×)** on boot mode's Linux-boot workload, >99.9%
+or ARM32 code: **~550 MIPS (≈13×)** on boot mode's Linux-boot workload, >99.9%
 of instructions native in steady state. Code starts in the predecoded tier and is
 translated once it has been come to a few times (`ARM64EMU_JIT_WARM`), so that
 what a program runs once costs no translation. The interpreter stays the reference —
@@ -938,7 +941,8 @@ lib/arm64/        the AArch64 emulation both modes run:
   pdwarm.c        the same built once more for the JIT, counting what it runs:
                   code is translated once it has been come to often enough
   jit/            the JIT: jit.c (the runtime: per-CPU code cache, block
-                  chaining, jump cache, invalidation by line, W^X/memfd
+                  chaining, jump cache, what generated code leaves to it,
+                  invalidation by line, W^X/memfd
                   fallback), ir.h, frontend.c (per-block decode -> linear IR ->
                   liveness / flag fusion), backend_x86_64.c and backend_a64.c
                   (register-allocating single-pass emitters), backend_x86_32.c

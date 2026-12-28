@@ -114,9 +114,9 @@ without that the boot takes 1.93 s, and the loop of calls runs at 315 MIPS, not
 400. It also leaves such a CPU's timings less to chance: a change that merely
 moved the jumps of some handler used to show as a few percent, either way.
 
-`--jit` remains faster (~500 MIPS) where a native backend is available; the
-predecoded tier is the win for the portable path (and hosts without a JIT
-backend).
+`--jit` remains faster (~480 MIPS on this stretch, ~550 over the whole boot)
+where a native backend is available; the predecoded tier is the win for the
+portable path (and hosts without a JIT backend).
 
 ## Correctness / determinism
 

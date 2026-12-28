@@ -2100,7 +2100,8 @@ if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o "$SPA" tests/arm64emu/chroot/fixtures/spalign.c 2>/dev/null; then
         spa_want=$(printf '%s: SIGBUS BUS_ADRALN\n' ldr ldrw ldrb ldrsw ldur str strpre \
                        ldrpost ldrreg ldp stppre ldppost run ldrq strd ldrqpre ldpq stpd \
-                       ld1 st1lane ldxr ldar stlr ldadd cas ldapur
+                       ld1 st1lane ldxr ldar stlr ldadd cas ldapur \
+                       stepimm steppost stepreg
                    printf '%s: none\n' prfm prfmreg prfum xbase unalva)
         for eng in "" "--no-predecode" "--jit"; do
             lbl="spalign: ${eng:-predecoded}"
@@ -5926,7 +5927,8 @@ fi
 # breaks: pd_fill is both the decode cache's classifier and the JIT frontend's
 # decoder, so a guard missing from it changes architectural behaviour in two
 # engines while --no-predecode keeps the old one. --jit degrades to the
-# interpreter where no backend exists, which still leaves the check valid.
+# interpreter where no backend exists, which still leaves the check valid. Each
+# word gets a fresh page, as each block of seq's does (insnfuzz.c, STUB_PAGES).
 if want insnfuzz; then
 if [ -n "$AGCC" ]; then
     ifb=build/tests/arm64emu/chroot/fixtures/insnfuzz.bin
@@ -5954,9 +5956,7 @@ if [ -n "$AGCC" ]; then
         # BETWEEN instructions -- register allocation and spills, the lazy-flag
         # window from a producer to its consumer, fused memory runs, the
         # block-local vector-register cache -- none of which a one-instruction
-        # stub can exercise. Each block gets a fresh page so the JIT's
-        # self-modifying-code thrash guard does not quietly demote it to the
-        # interpreter and leave the comparison comparing nothing.
+        # stub can exercise.
         s_pd=$(timeout -k 5 180 "$EMU" chroot / "$ifb" seq 3 6000 2>/dev/null)
         s_np=$(timeout -k 5 180 "$EMU" chroot --no-predecode / "$ifb" seq 3 6000 2>/dev/null)
         s_jit=$(ARM64EMU_JIT_WARM=0 timeout -k 5 180 "$EMU" chroot --jit / "$ifb" seq 3 6000 2>/dev/null)
@@ -5972,6 +5972,53 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/insnfuzz"
     fi
 fi
+fi
+
+# ---- random programs (tests/arm64emu/boot/scripts/fuzz_gen.c) ----
+# What `make fuzz-arm64emu` runs in boot mode, as programs: a few hundred random
+# instructions each, whose loads and stores go through registers just set, in
+# pairs and runs and across page boundaries, between vector and FP operations
+# over a few registers. The registers they end with (--strace's dump at the HLT,
+# a SIGILL here) must be the plain interpreter's in every engine and with each
+# part of the JIT's switched off; it translates them though they run once
+# (ARM64EMU_JIT_WARM=0). insnfuzz's blocks are the shorter ones: none
+# is long enough for what a translator does when it runs out of registers.
+# The generator is a guest here, so a host without a compiler can run this from
+# a test pack. ARM64EMU_SEEDS=N: that many programs.
+if want progfuzz; then
+    pfb=build/tests/arm64emu/chroot/fixtures/fuzz_gen.bin
+    pfp=build/tests/arm64emu/chroot/fixtures/fuzz_prog
+    if [ -n "$AGCC" ] && "$AGCC" -std=c11 -static -O2 -o "$pfb" \
+            tests/arm64emu/boot/scripts/fuzz_gen.c 2>/dev/null; then
+        pf_run() {      # [--OPTION [VAR=VALUE]]: the dump, less the pid
+            local opt=${1:-}; shift
+            env ARM64EMU_JIT_WARM=0 "$@" timeout -k 5 60 "$EMU" chroot $opt --strace / "$pfp" </dev/null 2>&1 |
+                sed -E '/execve/d; s/^[0-9]+ //; s/pid[ =][0-9]+//g; s/\b[0-9]+(:| exit)/\1/g'
+        }
+        pfn=${ARM64EMU_SEEDS:-40}; pfbad=0
+        for seed in $(seq 1 "$pfn"); do
+            "$EMU" chroot / "$pfb" "$seed" 0 elf > "$pfp" && chmod +x "$pfp"
+            want_out=$(pf_run --no-predecode)
+            if [ "$(grep -c . <<< "$want_out")" -lt 5 ]; then
+                pfbad=$((pfbad+1)); echo "     seed $seed: no registers: $want_out"; continue
+            fi
+            for cfg in '' --jit '--jit ARM64EMU_JIT_SLOWMEM=1' '--jit ARM64EMU_JIT_NOFUSE=1' \
+                       '--jit ARM64EMU_JIT_NOVRA=1'; do
+                got_out=$(pf_run $cfg)
+                [ "$got_out" = "$want_out" ] && continue
+                pfbad=$((pfbad+1)); echo "     seed $seed: ${cfg:-the default engine}"
+                diff <(echo "$want_out") <(echo "$got_out") | head -4 | sed 's/^/     /'
+            done
+        done
+        if [ "$pfbad" = 0 ]; then
+            pass=$((pass+1)); echo "PASS progfuzz ($pfn random programs, engines agree)"
+        else
+            fail=$((fail+1)); echo "FAIL progfuzz (of $pfn random programs, $pfbad runs disagree)"
+        fi
+        rm -f "$pfp"; fx_rm "$pfb"
+    else
+        skip_build "boot/scripts/fuzz_gen"
+    fi
 fi
 
 echo

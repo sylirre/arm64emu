@@ -16,19 +16,16 @@
 /* Basic-block budget: capped length (JIT_MAX_BLOCK_INSNS, jit.h), and a
  * translation never crosses a 4 KB guest page boundary: a block is of one
  * page, which is what it is looked up and found for invalidation by.
- * JIT_INSN_MAX_BYTES is
- * the worst-case emitted host bytes per guest instruction across backends;
- * translate() reserves the full budget up front so emission cannot overrun.
- * An ILP32 backend legalizes every 64-bit guest op into 32-bit register pairs
- * and its inline memory probe compares a 64-bit tag in two halves, so the same
- * guest instruction emits several times the code — DC ZVA (an address mask plus
- * DCZVA_STORES stores, each with a helper bail arm) is the outlier that sets
- * the bound. Reserving too little does not truncate a block: emission latches
- * overflow and translate() retries with half the instructions, and a single
- * instruction that cannot fit disables the JIT outright. */
+ * JIT_INSN_MAX_BYTES, for each instruction of the longest block, is the room
+ * translate() makes sure of before it emits one. A guest instruction takes some
+ * 45 bytes on a 64-bit host and some 65 on an ILP32 one, whose backends
+ * legalize every 64-bit op into 32-bit register pairs and compare a D-TLB tag
+ * in two halves; what is out of an access's way comes on top. Too little room
+ * does not truncate a block: emission latches overflow and translate() retries
+ * with half the instructions, and a single instruction that cannot fit disables
+ * the JIT outright. */
 #if A64_HOST_ILP32
-#define JIT_INSN_MAX_BYTES  384   /* measured: ~84 B/insn average, worst block
-                                   * ~232, and a retry costs a re-translation */
+#define JIT_INSN_MAX_BYTES  384   /* plenty: a retry costs a re-translation */
 #else
 #define JIT_INSN_MAX_BYTES  64
 #endif
@@ -44,29 +41,131 @@
 #define JIT_CACHE_MAX_MB 128
 #endif
 
-#define JIT_HASH_BITS 14                      /* block table buckets */
-#define JIT_HASH_SIZE (1u << JIT_HASH_BITS)
+/* The tables are as large as the code cache can need: room for a block for
+ * every so many bytes of it, about the average (JitEnv.max_blocks), and for
+ * each block two edges, three sites and three accesses, of which it has 2.3.
+ * One that is full empties the cache, as a full cache does. A block that is
+ * dropped leaves its room behind until then. The last two start small and grow
+ * to that size as they fill: 11 MB for each thread, of the address space, were
+ * a fifth of what a 32-bit host's threads had to have. */
+#if A64_HOST_ILP32
+#define JIT_BLOCK_AVG_BYTES 512
+#else
+#define JIT_BLOCK_AVG_BYTES 256
+#endif
+#define JIT_BLOCK_AVG_SITES 3
+#define JIT_SITES_START 8192
 #define JIT_PAGE_BITS 12                      /* page->blocks index buckets */
 #define JIT_PAGE_TBL  (1u << JIT_PAGE_BITS)
-#define JIT_MAX_BLOCKS 65536                  /* arena cap; full -> flush */
-#define JIT_MAX_FIXUPS (2 * JIT_MAX_BLOCKS)   /* bus-fault fixups; full -> stop
-                                               * recording (those faults stay
-                                               * fatal, nothing else changes) */
 
-/* One inline memory access: the host code range of its fast path, and the
- * entry of the slow path the D-TLB probe would have branched to, both as
- * offsets from cache_rx. A host SIGBUS inside the fast range (a file truncated
- * from outside the address space, mem.c) is repaired by resuming at `slow`:
- * that path spills the block's cached guest registers and re-runs the access
- * through the helper, which is the only way out of generated code that does
- * not lose registers living nowhere else. Appended in increasing `fast` order
- * because blocks are bump-allocated, so a lookup is a binary search. */
-typedef struct { u32 fast, slow; } JFixup;
+/* Exit identifiers returned by a block run. (block index << 1) | slot: a
+ * chainable exit, which the dispatcher patches to jump straight to the
+ * successor block; that block's pc (JBlock.exit_pc) is the guest's, and the
+ * dispatcher stores it, not the exit. JIT_EXIT_ENTRY | block index: the
+ * safepoint at the block's entry, the guest's pc being the block's. NONE: any
+ * other way out, c->pc written by whatever went that way. */
+#define JIT_EXIT_NONE  0xffffffffu
+#define JIT_EXIT_ENTRY 0x80000000u
 
-/* Exit identifiers returned by a block run: (block index << 1) | slot for a
- * chainable exit that just went back to the dispatcher, EXIT_NONE otherwise.
- * jit_run patches the exit site to jump straight to the successor block. */
-#define JIT_EXIT_NONE 0xffffffffu
+/* ---- sites: where generated code calls the runtime out of its way --------
+ *
+ * What an instruction translated for its common case does in any other -- a
+ * D-TLB miss, a fault, a device, a misaligned SP, a NaN -- is the runtime's
+ * to do, in C. Where the instruction is, there is only the test and a branch;
+ * the branch goes behind the block's last op, where all there is for it is the
+ * site's number and the way to a stub that all blocks share. What there is to
+ * do, and where the guest's registers are at that point, is in a table, one
+ * JSite for each such place, so that no code is spent on it: written out where
+ * they belong, these paths were more than half of all generated code, and it
+ * is the host's instruction cache that they filled.
+ *
+ * The stubs (be_emit_thunks):
+ *
+ * miss  an inline access found another tag in its D-TLB entry. jit_refill
+ *       looks the page up, and the stub returns to the access with the
+ *       translation: only what a C call may change is saved and restored, and
+ *       no guest state is written. This is what every D-TLB miss costs. Where
+ *       it is more than a miss, on to
+ * site  every register the backend keeps guest values in is laid out in a
+ *       JRegs and jit_site called, which writes those whose homes in the CPU
+ *       are stale, has the interpreter's own functions do what the site
+ *       does, reads the registers back, and says where to go on: behind the
+ *       site's common case, or out of the block.
+ *
+ * A host SIGBUS inside an inline access (a file truncated from outside the
+ * address space, mem.c) goes the second way too, and it is the only way out of
+ * generated code that does not lose the registers which live nowhere else:
+ * jit_fault_fixup notes the site in bus_site and has the handler resume at
+ * bus_rx, where the stub picks it up. A site's `fast` grows with its index,
+ * blocks being bump-allocated, so finding it is a binary search. */
+enum {
+    JS_MEM,                     /* `n` loads or stores, in program order */
+    JS_INSN,                    /* the whole instruction, by jit_exec1 */
+    JS_SPCHK,                   /* jit_sp_check: fault, or go on */
+    JS_CALL,                    /* IRO_CALL1 (jit_call1): no registers in it */
+};
+/* What a backend keeps guest registers in, in the order of its pools. */
+#if defined(__x86_64__)
+#define JIT_GPOOL 8
+#define JIT_VPOOL 11
+#elif defined(__aarch64__)
+#define JIT_GPOOL 15
+#define JIT_VPOOL 12
+#elif defined(__i386__)
+#define JIT_GPOOL 4
+#else
+#define JIT_GPOOL 5
+#endif
+/* JSite.g and .v: the guest register (VREG_*, or a V register) in each
+ * register of the pool; a 32-bit host's hold halves of them, JS_HALF. */
+#define JS_NONE  0x7fu
+#define JS_DIRTY 0x80u          /* | what it is: its home is stale */
+#define JS_HALF(v, hi) ((v) << 1 | (hi))
+typedef struct JSite {
+    u64 pc;                     /* the guest instruction, a run's first */
+    u32 fast, done;             /* the common case, [fast, done), as offsets from
+                                 * cache_rx; done is where to go on */
+    u32 arg;                    /* JS_MEM: its first access, accs[arg];
+                                 * otherwise the instruction word */
+    u8  kind;                   /* JS_* */
+    u8  n;                      /* JS_MEM: how many accesses */
+    u8  icnt;                   /* what leaving here adds to icount (IROp.icnt) */
+    u8  ends;                   /* JS_INSN, JS_CALL: the block ends here,
+                                 * whatever the instruction did */
+    u8  g[JIT_GPOOL];
+#ifdef JIT_VPOOL
+    u8  v[JIT_VPOOL];
+#endif
+#if A64_HOST_ILP32
+    u32 zero[3];                /* a bit for each JS_HALF that is in no register,
+                                 * known to be zero, and its home stale */
+#endif
+} JSite;
+/* One access of a JS_MEM site: IRO_LD, ST, LDV or STV at x[a] + imm. */
+typedef struct JAcc {
+    u64 imm;
+    u16 desc;                   /* MDESC_*, IROp.aux */
+    u16 dpc;                    /* its instruction, counted from the site's */
+    u8  op, a, b, icnt;         /* as in the IROp */
+} JAcc;
+/* The registers as the site stub lays them out. */
+typedef struct JRegs {
+    uintptr_t g[JIT_GPOOL];
+#ifdef JIT_VPOOL
+    V128 v[JIT_VPOOL] __attribute__((aligned(16)));
+#endif
+} JRegs;
+/* While a block is being emitted: one branch out of its way, to be given what
+ * it goes to behind the last op. */
+typedef struct JOut {
+    u8 *br;                     /* the branch, in the RW view */
+    const u8 *stub;             /* where that goes: site_rx, or one of miss_rx,
+                                 * after which it is back to the site's fast */
+    u32 site;
+#if defined(__arm__)
+    u8 va[2];                   /* a miss: the registers the address is in */
+#endif
+} JOut;
 
 typedef struct JBlock {
     u64 pc;                     /* guest entry address */
@@ -88,7 +187,7 @@ typedef struct JBlock {
     u64 exit_pc[2];             /* chainable successor pcs (~0 = none) */
     u32 exit_off[2];            /* patch-site offset from code, in bytes */
     u32 stub_word0[2];          /* original first word at the patch site
-                                 * (unpatch restores it; arm64 backend) */
+                                 * (unpatch restores it; the ARM backends) */
     u8  patched[2];
 } JBlock;
 
@@ -113,42 +212,37 @@ typedef struct JitEnv {
      * program: a caught signal, another thread's mapping change. */
     volatile u32 interrupt;
     u32 active;
-    void *helper_exec1;         /* u32 (*)(CPU*, u64 pc, u32 insn) */
-    void *helper_exec1_ic;      /* same, for IC IVAU (invalidates after) */
     void *dtlb;                 /* the CPU's D-TLB (c->eng.dtlb); the inline
                                  * probe takes the entry layout from mem.h and
                                  * the index mask, at emit time, from c->eng */
-    u64 dtlb_ctxgen;            /* low 12 bits of the current dtlb_tag():
-                                 * c->eng.genbits | MMU<<1 | EL0, computed
-                                 * from the live state rather than taken from
-                                 * c->eng.tagctx, so that a missed tagctx
-                                 * refresh shows as the engines disagreeing.
-                                 * Inline probes OR this into the VA page for
-                                 * the tag compare; refreshed by the
-                                 * dispatcher every iteration (gen/EL/MMU can
-                                 * only change via block-exiting paths) */
-    void *helper_ld;            /* u32 (*)(CPU*, u64 va, u64 pc, u32 desc) */
-    void *helper_st;            /* u32 (*)(CPU*, u64 va, u64 val, u64 pc, u32) */
-    void *helper_ldv;           /* u32 (*)(CPU*, u64 va, u64 pc, u32 desc) */
-    void *helper_stv;           /* u32 (*)(CPU*, u64 va, u64 pc, u32 desc) */
-    void *helper_spchk;         /* u32 (*)(CPU*, u64 pc): SP-align fault or 0;
-                                 * emitted only where the check can apply
-                                 * (cpu_sp_chk_possible) */
-    u64 tmp_spill[4];           /* spill homes for IR temps 0-2 (generated
-                                 * code); slot 3 saves a fused memory run's
-                                 * base VA across its bail-path helper calls.
-                                 * NOTE: the backends index this by
-                                 * (vreg - VREG_TMP0), and VREG_ZERO is
-                                 * VREG_TMP0+3 — so a spill of VREG_ZERO
-                                 * would land on the fused-run VA. It never
-                                 * happens because VREG_ZERO is never marked
-                                 * dirty; keep it that way. */
+    u64 dtlb_ctxgen;            /* a full system's: the low 12 bits of the
+                                 * current dtlb_tag(), c->eng.genbits |
+                                 * MMU<<1 | EL0, computed from the live state
+                                 * rather than taken from c->eng.tagctx, so
+                                 * that a missed tagctx refresh shows as the
+                                 * engines disagreeing. Inline probes OR this
+                                 * into the VA page for the tag compare;
+                                 * refreshed by the dispatcher every iteration
+                                 * (gen/EL/MMU can only change via
+                                 * block-exiting paths). In user mode the bits
+                                 * are all ones, for good, and the probes have
+                                 * them as an immediate */
+    u64 tmp_spill[4];           /* the homes of the IR temps, by (vreg -
+                                 * VREG_TMP0). Slot 3 is then VREG_ZERO's: it
+                                 * holds 0, and nothing writes it, a backend
+                                 * never marking VREG_ZERO dirty */
     u64 vconst[2];              /* 128-bit constant staging slot: generated
                                  * code stores a translate-time constant here
                                  * and movdqu-loads it (x86 pshufb LUTs and
                                  * byte-shift masks; no RIP-relative pools) */
+    u32 bus_site;               /* the site of the inline access a host bus
+                                 * fault was taken in (jit_fault_fixup) */
     u32 slowmem;                /* <prefix>JIT_SLOWMEM: every mem op takes
-                                 * the helper path (fast-path codegen bisection) */
+                                 * the site stub (fast-path codegen bisection) */
+    void *helper_refill;        /* jit_refill, jit_site, jit_call1: what the
+                                 * stubs call */
+    void *helper_site;
+    void *helper_call1;
     /* Sticky union of the FP modes (FPMODE_*) this CPU's guest has asked
      * for; what it costs the inline FP surface is ir.h's vop_fpcr_blocked.
      * Sticky rather than tracking the live bits because clearing them back
@@ -182,7 +276,17 @@ typedef struct JitEnv {
     struct JCEnt { u64 tag; const u8 *code; A64_HOST_PTRPAD } jcache[JIT_JC_SIZE];
 
     const u8 *epilogue_rx;      /* generated blocks jump here to exit */
-    const u8 *jc_miss_rx;       /* returns JIT_EXIT_NONE through the epilogue */
+    const u8 *jc_miss_rx;       /* an indirect branch's way out: stores its
+                                 * target in c->pc and returns JIT_EXIT_NONE
+                                 * through the epilogue */
+    const u8 *miss_rx[2][2];    /* the miss stubs, by whether the access is a
+                                 * store and whether the vector pool holds
+                                 * anything there */
+    const u8 *site_rx, *bus_rx;
+    const u8 *call1_rx, *last1_rx;  /* an IRO_CALL1's, called, and one's that
+                                 * the block ends at, jumped to: a return
+                                 * address nobody returns by costs the host's
+                                 * prediction of each return after it */
     u32 (*enter)(struct JitEnv *env, const u8 *code_rx);   /* returns exit id */
 
     /* Code cache. rw == rx unless the W^X fallback dual-mapped a memfd. */
@@ -191,16 +295,19 @@ typedef struct JitEnv {
     u8 *blocks_start_rw;        /* flush resets ptr here (thunks precede it) */
     size_t cache_size;
 
-    JBlock **hash;              /* [JIT_HASH_SIZE] */
+    JBlock **hash;              /* [hash_mask + 1] */
+    u32 hash_mask;
+    u32 max_blocks;
     JBlock **pages;             /* [JIT_PAGE_TBL], chained via page_next */
-    JBlock *arena;
+    JBlock *arena;              /* [max_blocks] */
     u32 nblocks;
-    JEdge *edges;               /* incoming-chain edge pool */
+    JEdge *edges;               /* [2 * max_blocks]: incoming-chain edge pool */
     u32 nedges;
-    JFixup *fixups;             /* inline-memory-access fault fixups, where
-                                 * guest memory can fault on the host (user
-                                 * mode); NULL otherwise */
-    u32 nfixups;
+    JSite *sites;               /* [cap_sites], max_sites at the most */
+    JAcc *accs;                 /* [cap_sites] */
+    u32 nsites, naccs, cap_sites, max_sites;
+    struct JOut *out;           /* the translator's scratch: [JIT_BLOCK_MAX_OUTS]
+                                 * (ir.h) */
     u32 flush_count;            /* invalidates jit_run's chaining pointers */
     u32 jc_epoch;               /* c->eng.code_epoch the jcache was purged at */
     /* The EL1 configuration EL0 blocks were judged under (jit_el0cfg): what
@@ -269,8 +376,9 @@ typedef struct Emit {
 struct IRBlock;
 
 int  be_available(void);
-/* Emit the enter/exit thunks once per cache; sets env->enter, epilogue_rx
- * and jc_miss_rx. */
+/* Emit what all blocks share, once per cache: the way in and the ways out
+ * (env->enter, epilogue_rx, jc_miss_rx), and the stubs of the sites (miss_rx,
+ * site_rx, bus_rx, call1_rx, last1_rx). */
 void be_emit_thunks(Emit *e, JitEnv *env);
 /* Emit a whole block (entry safepoint, body, exit stubs). Fills b->exit_*.
  * Returns 0, or -1 on emission-buffer overflow (caller retries smaller). */
@@ -284,27 +392,33 @@ void be_unpatch_chain(JitEnv *env, JBlock *b, int slot);
 int  be_vop_ok(unsigned vclass, u32 insn);
 /* Make [rx, rx+len) (written via rw) visible to instruction fetch. */
 void be_flush_icache(const u8 *rx, const u8 *rw, size_t len);
-/* Record one inline memory access for bus-fault recovery (see JFixup). */
-void be_fixup_add(JitEnv *env, u32 fast_off, u32 slow_off);
+
+/* The sites of the block being emitted (jit.c). jit_site_new: one more, for
+ * op o, its registers' map (g, v, zero) left to the backend; jit_site_mem: the
+ * same for the k accesses o[0..k). */
+struct IROp;
+JSite *jit_site_new(JitEnv *env, int kind, const struct IROp *o);
+JSite *jit_site_mem(JitEnv *env, const struct IROp *o, int k);
 
 /* ---- helpers called from generated code (jit.c) ---- */
 
 /* exec_fpsimd.c: mirror the guest's FZ/FZ16 into the host's own FPCR where
  * the host has them, so generated code flushes to zero as the guest asked.
- * A no-op on every other host. See the block comment there. */
+ * Nothing to do on every other host. See the block comment there. */
+#if defined(__aarch64__)
 void fpcr_host_sync(CPU *c);
+#else
+static inline void fpcr_host_sync(CPU *c) { (void)c; }
+#endif
 
-u32 jit_exec1(CPU *c, u64 pc, u32 insn);
-u32 jit_exec1_ic(CPU *c, u64 pc, u32 insn);
-
-/* Memory slow paths. desc packs the access shape (see jit.c). Each sets
- * cur_insn_pc = pc for a precise fault and returns 1 if the access faulted
- * (block must exit), 0 on success (result already committed to CPU state). */
-u32 jit_ld(CPU *c, u64 va, u64 pc, u32 desc);
-u32 jit_st(CPU *c, u64 va, u64 val, u64 pc, u32 desc);
-u32 jit_ldv(CPU *c, u64 va, u64 pc, u32 desc);   /* into c->v[rt] */
-u32 jit_stv(CPU *c, u64 va, u64 pc, u32 desc);   /* from c->v[rt] */
-u32 jit_sp_check(CPU *c, u64 pc);                /* SP-align fault (1) or proceed (0) */
+/* What the stubs call. jit_refill: DTLB_ADD for the access whose probe asked
+ * for `tag` of the entry `ent` bytes into the table, with bit 0 set (it is a
+ * whole number of pages); 0 if there is more to it than a miss. jit_site:
+ * where to go on, or NULL to leave the block with JIT_EXIT_NONE. jit_call1:
+ * nonzero to leave it so. */
+u64 jit_refill(CPU *c, u64 tag, u32 ent, u32 store);
+const u8 *jit_site(JitEnv *env, u32 site, JRegs *r);
+u32 jit_call1(JitEnv *env, u32 site);
 
 /* Memory-access descriptor bit layout (shared by frontend, backends, jit.c). */
 #define MDESC_RT(d)    ((d) & 31)

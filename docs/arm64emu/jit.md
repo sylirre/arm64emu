@@ -15,9 +15,11 @@ calling `exec_a64`, and `make test-arm64emu-boot-jit` requires interpreter-vs-JI
 byte-identical CPU state on a deterministic-clock boot (`ARM64EMU_RTCLOCK=0`, which
 the gate pins; the runtime default is now the host wall clock).
 
-Measured on the first 400M instructions of the firmware+Linux boot that
-`tests/arm64emu/boot/run_jit_consist.sh` uses, on an x86-64 host (i7-8665U):
-~41 MIPS interpreted, ~500 MIPS with `--jit` (≈12×). Steady state runs
+Measured on the firmware+Linux boot that
+`tests/arm64emu/boot/run_bootlog_gate.sh` uses, all 1.6B instructions to the
+shell, on an x86-64 host (i7-8665U): ~43 MIPS interpreted, ~550 MIPS with
+`--jit` (≈13×); the first 400M alone, a good part of them the firmware
+unpacking itself from flash, run at ~480. Steady state runs
 >99.9% of instructions natively; the remaining helper residue
 (~0.04% over the full 1.6B-instruction boot) is IC IVAU, TLBI and cold
 sysreg moves — `ARM64EMU_JIT_STATS=1` classifies it as `system`, which is the
@@ -128,20 +130,28 @@ pointer of a miss entry that goes back to the dispatcher: a `br` that did
 equal it would still never reach a stale or NULL code pointer.
 
 **Memory accesses.** Generated loads/stores probe the interpreter's own
-host-pointer D-TLB (`lib/arm64/mem.h`: `DTlbEnt`, a 16-byte-entry ABI the
-shared core and both programs use): tag compare = the access's last-byte
-page address OR `env->dtlb_ctxgen` (flush generation + MMU + EL0) —
-page-crossers and stale generations mismatch by construction, so a guest
-TLBI invalidates inline probes with no flush protocol at all. The index
-mask is the CPU's D-TLB's, read as the code is emitted. Misses call
-`jit_ld/st/ldv/stv` → `mem_read_slow/mem_write_slow` (the full translate +
-bus path; MMIO and flash never enter the D-TLB).
-Entries are only ever filled by the interpreter's slow path. Faults are
-taken synchronously by `cpu_raise_sync` inside the helper; the helper
-returns nonzero, the block exits with precise state (base writeback is
-emitted after the access, donor discipline), and the helper counts the
-faulting instruction so `icount` matches `cpu_step`'s "execute then
-count" order exactly.
+host-pointer D-TLB (`lib/arm64/mem.h`: `DTlbEnt`, a 32-byte-entry ABI the
+shared core and both programs use): a tag for each right — read, write, and
+execute, which nothing generated asks for — and the distance from the guest's
+page to the host's. The tag asked for is the page address of the access's first
+byte OR `env->dtlb_ctxgen` (flush generation + MMU + EL0), the entry looked in
+that of its last byte (on AArch64 the other way round, which says the same):
+page-crossers, stale generations and stores without the right all fail the one
+compare, so a guest TLBI invalidates inline probes with no
+flush protocol at all. The index mask is the CPU's D-TLB's, read as the code is
+emitted. A run of accesses off one base probes once for all of them.
+
+A miss goes to the runtime (`jit_refill`), which has the interpreter's slow path
+fill the entry, and comes back to the access with the translation: no guest state
+is written for it. Where there is more to it — MMIO and flash, which never
+enter the D-TLB, a page's other side, a fault — the accesses are the
+interpreter's own (`jit_site`, `mem_read_slow`/`mem_write_slow`). Faults are
+taken synchronously by `cpu_raise_sync` in there; the block is left with precise
+state (base writeback is emitted after the access, donor discipline), and the
+runtime counts the faulting instruction, so `icount` matches `cpu_step`'s
+"execute then count" order exactly. How generated code gets there, for these and
+for everything else that is not an instruction's common case, is
+[chroot/jit.md](chroot/jit.md), "Sites".
 
 **Self-modifying code.** The interpreter gets SMC for free (it re-reads
 words live); the JIT uses store-tracking: pages holding translations are

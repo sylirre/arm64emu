@@ -74,8 +74,9 @@ static void phys_translated(CPU *c, const JBlock *b) {
     bitmap_set(c->m, b->page);
     DTlbEnt *dt = c->eng.dtlb;
     for (u64 i = 0; i <= c->eng.dtlb_mask; i++)
-        if ((dt[i].pte & ~0xfffULL) == (u64)(uintptr_t)b->host_page)
-            dt[i].pte &= ~(u64)DTLB_W;
+        if (dt[i].w[DTLB_W] && (dt[i].w[DTLB_W] & ~0xfffULL) + dt[i].w[DTLB_ADD]
+                                   == (u64)(uintptr_t)b->host_page)
+            dt[i].w[DTLB_W] = 0;
 }
 
 /* IC IVAU, Xt: with store-tracking the real invalidation already happened at

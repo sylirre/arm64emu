@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright 2026 Sylirre */
-/* JIT runtime: a CPU's code cache and block tables, the dispatch loop, the
- * helpers generated code calls, and the coherence both modes share. What
- * each mode adds -- how a page's translations learn that its code changed --
- * is the program's (its JitCoherence, jit.h).
+/* JIT runtime: a CPU's code cache and block tables, the dispatch loop, what
+ * generated code leaves to C (jit_priv.h, "sites"), and the coherence both
+ * modes share. What each mode adds -- how a page's translations learn that its
+ * code changed -- is the program's (its JitCoherence, jit.h).
  *
  * Translation unit is a basic block (ends at any branch/system instruction,
  * capped, never crossing a 4 KB guest page). Anything not translated inline
@@ -37,9 +37,10 @@
  *  - The jump cache (indirect branches) is VA-keyed: an entry goes with its
  *    block, and every entry with the CPU's code epoch (CpuEngine.code_epoch:
  *    a full system's TLB maintenance) and with a flush.
- *  - D-TLB: helper-path accesses go through the mem.h slow paths, so TLB
- *    maintenance is inherited from the interpreter. Generated code's inline
- *    probe skips what an interpreter access checks lazily (CpuEngine.gen_src);
+ *  - D-TLB: what an inline access finds missing in it, it has filled by the
+ *    mem.h slow paths (jit_refill), so TLB maintenance is inherited from the
+ *    interpreter. The inline probe skips what an interpreter access checks
+ *    lazily (CpuEngine.gen_src);
  *    where another thread can change the mappings, the program raises
  *    `interrupt` and resyncs the D-TLB at the safepoint (JitCoherence.resync).
  *  - IRQ/timer (a full system): the block-entry safepoint exits when
@@ -117,16 +118,7 @@ void jit_interrupt(CPU *c) {
     if (env) __atomic_store_n(&env->interrupt, 1, __ATOMIC_RELEASE);
 }
 
-/* ---- bus-fault fixups ---- */
-
-void be_fixup_add(JitEnv *env, u32 fast_off, u32 slow_off) {
-    if (!env->fixups || env->nfixups >= JIT_MAX_FIXUPS) return;   /* degrade */
-    env->fixups[env->nfixups].fast = fast_off;
-    env->fixups[env->nfixups].slow = slow_off;
-    /* Publish the entry before the count: a signal handler may read this
-     * table while translation is appending to it. */
-    __atomic_store_n(&env->nfixups, env->nfixups + 1, __ATOMIC_RELEASE);
-}
+/* ---- host bus faults in generated code ---- */
 
 int jit_pc_in_generated(CPU *c, const void *pc) {
     JitEnv *env = cpu_jit(c);
@@ -135,19 +127,20 @@ int jit_pc_in_generated(CPU *c, const void *pc) {
     return p >= env->cache_rx && p < env->cache_rx + env->cache_size;
 }
 
+/* The thread was in generated code, and so not in the translator: the table
+ * is whole. */
 const void *jit_fault_fixup(CPU *c, const void *pc) {
     JitEnv *env = cpu_jit(c);
-    if (!env || !env->fixups || !jit_pc_in_generated(c, pc)) return NULL;
+    if (!env || !jit_pc_in_generated(c, pc)) return NULL;
     u32 off = (u32)((const u8 *)pc - env->cache_rx);
-    u32 lo = 0, hi = __atomic_load_n(&env->nfixups, __ATOMIC_ACQUIRE);
-    while (lo < hi) {                       /* last entry with fast <= off */
+    u32 lo = 0, hi = env->nsites;
+    while (lo < hi) {                       /* last site with fast <= off */
         u32 mid = lo + (hi - lo) / 2;
-        if (env->fixups[mid].fast <= off) lo = mid + 1; else hi = mid;
+        if (env->sites[mid].fast <= off) lo = mid + 1; else hi = mid;
     }
-    if (lo == 0) return NULL;
-    const JFixup *f = &env->fixups[lo - 1];
-    if (off < f->fast || off >= f->slow) return NULL;   /* between accesses */
-    return env->cache_rx + f->slow;
+    if (lo == 0 || off >= env->sites[lo - 1].done) return NULL;   /* no access */
+    env->bus_site = lo - 1;
+    return env->bus_rx;
 }
 
 /* ---- optional helper-call profiler (<prefix>JIT_STATS=1 or =/path) ----
@@ -450,16 +443,26 @@ static inline u32 jcache_index(u64 pc) {
     return (u32)(pc >> 2) & (JIT_JC_SIZE - 1);
 }
 
+static inline JBlock **hash_head(JitEnv *env, u64 tag) {
+    return &env->hash[(u32)(tag >> 5) & env->hash_mask];
+}
+
 /* Must only run from the dispatcher's C loop, or outside generated code,
  * never from a helper while a block is still on the native call stack (its
  * memory would be reused). */
 static void jit_flush_all(JitEnv *env) {
-    memset(env->hash, 0, JIT_HASH_SIZE * sizeof *env->hash);
+    if (env->nblocks < env->hash_mask / 16) {   /* few: not all of the table */
+        for (u32 i = 0; i < env->nblocks; i++)
+            *hash_head(env, env->arena[i].tag) = NULL;
+    } else {
+        memset(env->hash, 0, (env->hash_mask + (size_t)1) * sizeof *env->hash);
+    }
     memset(env->pages, 0, JIT_PAGE_TBL * sizeof *env->pages);
     jcache_reset(env);
     env->nblocks = 0;
     env->nedges = 0;
-    env->nfixups = 0;
+    env->nsites = 0;
+    env->naccs = 0;
     env->ptr = env->blocks_start_rw;
     env->flush_count++;
 }
@@ -474,8 +477,10 @@ static void jit_env_destroy(JitEnv *env) {
     free(env->pages);
     free(env->arena);
     free(env->edges);
-    free(env->fixups);
+    free(env->sites);
+    free(env->accs);
     free(env->ir);
+    free(env->out);
     free(env->jstat);
     if (t_jstat_env == env) t_jstat_env = NULL;
     free(env);
@@ -494,28 +499,30 @@ static JitEnv *jit_env_new(CPU *c) {
     if (!env) return NULL;
     env->c = c;
     env->jdump_code_fd = env->jdump_map_fd = -1;
-    env->helper_exec1 = (void *)jit_exec1;
-    env->helper_exec1_ic = (void *)jit_exec1_ic;
-    env->helper_ld = (void *)jit_ld;
-    env->helper_st = (void *)jit_st;
-    env->helper_ldv = (void *)jit_ldv;
-    env->helper_stv = (void *)jit_stv;
-    env->helper_spchk = (void *)jit_sp_check;
+    env->helper_refill = (void *)jit_refill;
+    env->helper_site = (void *)jit_site;
+    env->helper_call1 = (void *)jit_call1;
     env->dtlb = c->eng.dtlb;
     env->slowmem = arm64_getenv("JIT_SLOWMEM") != NULL;
     env->jc_epoch = c->eng.code_epoch;
     env->el0cfg = jit_el0cfg(c);
     jstat_settle();
     if (cache_alloc(c, env) < 0) { free(env); return NULL; }
-    env->hash = calloc(JIT_HASH_SIZE, sizeof *env->hash);
+    const size_t n = env->cache_size / JIT_BLOCK_AVG_BYTES;
+    env->max_blocks = (u32)n;
+    env->max_sites = (u32)n * JIT_BLOCK_AVG_SITES;
+    size_t buckets = 1024;
+    while (buckets < n / 2) buckets *= 2;
+    env->hash_mask = (u32)buckets - 1;
+    env->hash = calloc(buckets, sizeof *env->hash);
     env->pages = calloc(JIT_PAGE_TBL, sizeof *env->pages);
-    env->arena = malloc(JIT_MAX_BLOCKS * sizeof *env->arena);
-    env->edges = malloc(2 * JIT_MAX_BLOCKS * sizeof *env->edges);
-    /* A full system's guest memory is its own RAM, which never faults on
-     * the host: only user mode records the inline accesses. */
-    if (!c->eng.sys) env->fixups = malloc(JIT_MAX_FIXUPS * sizeof *env->fixups);
+    env->arena = malloc(n * sizeof *env->arena);
+    env->edges = malloc(2 * n * sizeof *env->edges);
+    env->cap_sites = env->max_sites < JIT_SITES_START ? env->max_sites : JIT_SITES_START;
+    env->sites = malloc(env->cap_sites * sizeof *env->sites);
+    env->accs = malloc(env->cap_sites * sizeof *env->accs);
     if (!env->hash || !env->pages || !env->arena || !env->edges ||
-        (!c->eng.sys && !env->fixups)) {
+        !env->sites || !env->accs) {
         jit_env_destroy(env);
         return NULL;
     }
@@ -538,10 +545,9 @@ static JitEnv *jit_env_new(CPU *c) {
 
 /* ---- block table ---- */
 
-static inline u32 hash_tag(u64 tag) { return (u32)(tag >> 5) & (JIT_HASH_SIZE - 1); }
 
 static JBlock *jit_lookup(JitEnv *env, u64 tag, const u8 *host_page) {
-    JBlock *b = env->hash[hash_tag(tag)];
+    JBlock *b = *hash_head(env, tag);
     while (b && (b->tag != tag || b->host_page != host_page))
         b = b->hash_next;
     return b;
@@ -571,7 +577,7 @@ static inline int thrash_hot(JitEnv *env, u64 page) {
  * removes b from its page list. b's code memory stays allocated, so a block
  * invalidating itself from a store helper can still run its own tail. */
 static void jit_unlink_block(JitEnv *env, JBlock *b) {
-    JBlock **hp = &env->hash[hash_tag(b->tag)];
+    JBlock **hp = hash_head(env, b->tag);
     while (*hp && *hp != b) hp = &(*hp)->hash_next;
     if (*hp) *hp = b->hash_next;
     for (u32 ei = b->in_head; ei != ~0u; ) {
@@ -670,8 +676,10 @@ void jit_cpu_forked(CPU *c) {
  * Returns nonzero when the block must stop: control transfer (including a
  * synchronous exception vectoring), or the CPU asking for attention (stop,
  * WFI/WFE halt, an interrupt it unmasked, a recorded exception, a pending
- * signal: bounds delivery latency mid-block). */
-u32 jit_exec1(CPU *c, u64 pc, u32 insn) {
+ * signal: bounds delivery latency mid-block). Inline: an instruction that has
+ * no translation is as many calls slower as there are on the way to it, and
+ * some loops are made of them. */
+static inline __attribute__((always_inline)) u32 jit_exec1(CPU *c, u64 pc, u32 insn) {
     c->cur_insn_pc = pc;
     c->pc = pc + 4;
     exec_a64(c, insn);
@@ -693,106 +701,222 @@ u32 jit_exec1(CPU *c, u64 pc, u32 insn) {
     return c->pc != pc + 4;
 }
 
-/* IC IVAU, Xt: executing it has the program drop what was made of the line
- * (sysreg.c). Always ends the block: the line may be the running block's own,
- * and everything after this point in it was fetched before the rewrite. */
-u32 jit_exec1_ic(CPU *c, u64 pc, u32 insn) {
-    jit_exec1(c, pc, insn);
+/* ---- sites (jit_priv.h) ---- */
+
+JSite *jit_site_new(JitEnv *env, int kind, const IROp *o) {
+    const int call = o->op == IRO_CALL1;
+    JSite *s = &env->sites[env->nsites++];
+    s->pc = call ? o->imm : o->imm2pc;
+    s->fast = s->done = 0;              /* the backend's to say */
+    s->arg = call ? o->aux : (u32)o->imm;
+    s->kind = (u8)kind;
+    s->n = 0;
+    s->icnt = o->icnt;
+    s->ends = (call && o->w) || o->op == IRO_ALIGN;
+    memset(s->g, JS_NONE, sizeof s->g);
+#ifdef JIT_VPOOL
+    memset(s->v, JS_NONE, sizeof s->v);
+#endif
+#if A64_HOST_ILP32
+    memset(s->zero, 0, sizeof s->zero);
+#endif
+    return s;
+}
+
+JSite *jit_site_mem(JitEnv *env, const IROp *o, int k) {
+    JSite *s = jit_site_new(env, JS_MEM, o);
+    s->arg = env->naccs;
+    s->n = (u8)k;
+    for (int i = 0; i < k; i++)
+        env->accs[env->naccs++] = (JAcc){
+            .imm = o[i].imm, .desc = (u16)o[i].aux,
+            .dpc = (u16)((o[i].imm2pc - o->imm2pc) >> 2),
+            .op = o[i].op, .a = o[i].a, .b = o[i].b, .icnt = o[i].icnt };
+    return s;
+}
+
+/* A D-TLB miss: fill the entry, and hand its DTLB_ADD back. Not a miss but
+ * something for the site (0): an access whose bytes are in two pages -- the
+ * entry probed is the last byte's, the tag asked for the first's --, a device,
+ * and a page that has no translation or refuses the access. The tag is of the
+ * address as the guest gave it, so where the D-TLB has the address without its
+ * tag byte (TBI, user mode) each access comes here, and the addend is the one
+ * for the address it has. */
+u64 jit_refill(CPU *c, u64 tag, u32 ent, u32 store) {
+    const u64 page = tag & ~0xfffULL;
+    if (UNLIKELY((u8 *)dtlb_ent(c, page) != (u8 *)c->eng.dtlb + ent)) return 0;
+    const u8 *host = c->eng.ops->dtlb_refill(c, page, store ? ACC_WRITE : ACC_READ);
+    if (UNLIKELY(!host)) return 0;
+    return ((u64)(uintptr_t)host - page) | 1;
+}
+
+/* Where a guest register, or a temporary of the translation, has its home. */
+static inline u64 *vreg_home(JitEnv *env, CPU *c, unsigned v) {
+    return v < VREG_SP ? &c->x[v] : v == VREG_SP ? cpu_cur_sp(c)
+                                                 : &env->tmp_spill[v - VREG_TMP0];
+}
+
+/* What a site's g names, and a register of the host holds: a guest register,
+ * or on a 32-bit host half of one (JS_HALF). */
+#if A64_HOST_ILP32
+static inline void site_put(JitEnv *env, CPU *c, unsigned g, uintptr_t v) {
+    memcpy((u32 *)(void *)vreg_home(env, c, g >> 1) + (g & 1), &v, 4);
+}
+static inline uintptr_t site_get(JitEnv *env, CPU *c, unsigned g) {
+    uintptr_t v;
+    memcpy(&v, (u32 *)(void *)vreg_home(env, c, g >> 1) + (g & 1), 4);
+    return v;
+}
+#else
+static inline void site_put(JitEnv *env, CPU *c, unsigned g, uintptr_t v) {
+    *vreg_home(env, c, g) = v;
+}
+static inline uintptr_t site_get(JitEnv *env, CPU *c, unsigned g) {
+    return *vreg_home(env, c, g);
+}
+#endif
+
+/* SP-alignment check (SCTLR_EL1.SA/SA0) of an SP known to be misaligned: 1 if
+ * the current EL's is on, the fault then taken. */
+static int jit_sp_check(CPU *c, u64 pc) {
+    c->cur_insn_pc = pc;
+    unsigned bit = (c->el == 0) ? 4 : 3;      /* SCTLR_EL1.SA0 : .SA */
+    if (!((c->sctlr[1] >> bit) & 1)) return 0;
+    cpu_raise_sync(c, esr_make(EC_SP_ALIGN, 0), 0);
     return 1;
 }
 
-/* ---- memory slow paths (see jit_priv.h MDESC_*) ----
- * On a fault the exception has already been taken (vectored, or recorded
- * for the run loop); count the faulting instruction here -- it is excluded
- * from the block's batched icount, and the interpreter counts aborted
- * instructions (cpu_step runs icount++ unconditionally after exec_a64).
- *
- * Generated code calls these once its own inline D-TLB probe has missed, so
- * they go straight to mem.h's slow paths instead of probing the same entry
- * again; the slow paths are whole accesses, hits included, so this also
- * holds under <prefix>JIT_SLOWMEM, which skips the inline probe. */
-
-/* SP-alignment check (SCTLR_EL1.SA/SA0). Generated code calls this only when the
- * SP base is already known-misaligned (low 4 bits set). Raises an SP-alignment
- * fault and returns 1 (exit the block) when the check is enabled for the current
- * EL; returns 0 when it is off (the native access then proceeds). Counts the
- * faulting instruction like the mem helpers. */
-u32 jit_sp_check(CPU *c, u64 pc) {
+/* One access, between memory and its registers' homes. By mem.h's slow paths,
+ * which are whole accesses, hits included. False if it faulted: the exception
+ * has been taken (vectored, or recorded for the run loop). */
+static bool jit_access(JitEnv *env, CPU *c, u64 pc, const JAcc *a) {
+    const CpuOps *ops = c->eng.ops;
+    const u64 va = *vreg_home(env, c, a->a) + a->imm;
+    const unsigned desc = a->desc, rt = MDESC_RT(desc);
     c->cur_insn_pc = pc;
-    unsigned bit = (c->el == 0) ? 4 : 3;      /* SCTLR_EL1.SA0 : .SA */
-    if ((c->sctlr[1] >> bit) & 1) {
-        cpu_raise_sync(c, esr_make(EC_SP_ALIGN, 0), 0);
-        c->icount++;
-        return 1;
+    switch (a->op) {
+        case IRO_LD: {
+            const unsigned sz = 1u << MDESC_SZLOG(desc), up = 64 - 8 * sz;
+            u64 v;
+            if (!ops->read_slow(c, va, sz, &v)) return false;
+            if (MDESC_SIGN(desc)) v = (u64)((s64)(v << up) >> up);
+            if (!MDESC_IS64(desc)) v = (u32)v;
+            if (MDESC_TMP(desc)) env->tmp_spill[rt & 3] = v;
+            else if (rt != 31) c->x[rt] = v;
+            return true;
+        }
+        case IRO_ST:
+            return ops->write_slow(c, va, 1u << MDESC_SZLOG(desc),
+                                   *vreg_home(env, c, a->b));
+        case IRO_LDV: {
+            V128 v = { .d = { 0, 0 } };
+            if (MDESC_VSZL(desc) == 4 ? !ops->read128_slow(c, va, &v)
+                                      : !ops->read_slow(c, va, 1u << MDESC_VSZL(desc), &v.d[0]))
+                return false;
+            c->v[rt] = v;
+            return true;
+        }
+        default:                             /* IRO_STV */
+            return MDESC_VSZL(desc) == 4
+                       ? ops->write128_slow(c, va, &c->v[rt])
+                       : ops->write_slow(c, va, 1u << MDESC_VSZL(desc), c->v[rt].d[0]);
     }
-    return 0;
 }
 
-u32 jit_ld(CPU *c, u64 va, u64 pc, u32 desc) {
-    c->cur_insn_pc = pc;
-    unsigned rt = MDESC_RT(desc), sz = 1u << MDESC_SZLOG(desc);
-    u64 v;
-    if (!c->eng.ops->read_slow(c, va, sz, &v)) { c->icount++; return 1; }
-    if (MDESC_SIGN(desc)) {
-        unsigned b = sz * 8;
-        v = (u64)((s64)(v << (64 - b)) >> (64 - b));
+/* Leaving, icount takes what the block has retired so far, which its exits
+ * would have added. An instruction that faulted counts as well: the
+ * interpreter's cpu_step counts it, and jit_exec1 has. */
+const u8 *jit_site(JitEnv *env, u32 site, JRegs *r) {
+    const JSite *s = &env->sites[site];
+    CPU *c = env->c;
+    for (unsigned i = 0; i < JIT_GPOOL; i++)
+        if (s->g[i] & JS_DIRTY)
+            site_put(env, c, s->g[i] & ~JS_DIRTY, r->g[i]);
+#ifdef JIT_VPOOL
+    for (unsigned i = 0; i < JIT_VPOOL; i++)
+        if (s->v[i] & JS_DIRTY) c->v[s->v[i] & 31] = r->v[i];
+#endif
+#if A64_HOST_ILP32
+    for (unsigned g = 0; g < 32 * (sizeof s->zero / 4); g++)
+        if (s->zero[g / 32] >> (g % 32) & 1) site_put(env, c, g, 0);
+#endif
+    switch (s->kind) {
+        case JS_MEM:
+            for (const JAcc *a = &env->accs[s->arg], *end = a + s->n; a < end; a++)
+                if (!jit_access(env, c, s->pc + 4 * (u64)a->dpc, a)) {
+                    c->icount += a->icnt + 1;
+                    return NULL;
+                }
+            break;
+        case JS_SPCHK:
+            if (jit_sp_check(c, s->pc)) {
+                c->icount += s->icnt + 1u;
+                return NULL;
+            }
+            break;
+        default:                             /* JS_INSN */
+            if (jit_exec1(c, s->pc, s->arg) || s->ends) {
+                c->icount += s->icnt;
+                return NULL;
+            }
+            break;
     }
-    if (!MDESC_IS64(desc)) v = (u32)v;
-    if (MDESC_TMP(desc)) c->eng.jit->tmp_spill[rt & 3] = v;   /* IR temp home */
-    else if (rt != 31) c->x[rt] = v;
-    return 0;
+    for (unsigned i = 0; i < JIT_GPOOL; i++)
+        if (s->g[i] != JS_NONE)
+            r->g[i] = site_get(env, c, s->g[i] & ~JS_DIRTY);
+#ifdef JIT_VPOOL
+    for (unsigned i = 0; i < JIT_VPOOL; i++)
+        if (s->v[i] != JS_NONE) r->v[i] = c->v[s->v[i] & 31];
+#endif
+    return env->cache_rx + s->done;
 }
 
-u32 jit_st(CPU *c, u64 va, u64 val, u64 pc, u32 desc) {
-    c->cur_insn_pc = pc;
-    if (!c->eng.ops->write_slow(c, va, 1u << MDESC_SZLOG(desc), val)) {
-        c->icount++;
-        return 1;
-    }
-    return 0;
-}
-
-u32 jit_ldv(CPU *c, u64 va, u64 pc, u32 desc) {
-    c->cur_insn_pc = pc;
-    unsigned rt = MDESC_RT(desc), bytes = 1u << MDESC_VSZL(desc);
-    if (bytes == 16) {
-        V128 v;
-        if (!c->eng.ops->read128_slow(c, va, &v)) { c->icount++; return 1; }
-        c->v[rt] = v;
-    } else {
-        u64 t;
-        if (!c->eng.ops->read_slow(c, va, bytes, &t)) { c->icount++; return 1; }  /* zero-extended */
-        c->v[rt].d[0] = t;
-        c->v[rt].d[1] = 0;
-    }
-    return 0;
-}
-
-u32 jit_stv(CPU *c, u64 va, u64 pc, u32 desc) {
-    c->cur_insn_pc = pc;
-    unsigned rt = MDESC_RT(desc), bytes = 1u << MDESC_VSZL(desc);
-    if (bytes == 16) {
-        if (!c->eng.ops->write128_slow(c, va, &c->v[rt])) { c->icount++; return 1; }
-        return 0;
-    }
-    if (!c->eng.ops->write_slow(c, va, bytes, c->v[rt].d[0])) { c->icount++; return 1; }
-    return 0;
+/* An instruction left to the interpreter. `ends`: the block does not go on
+ * behind it. A system call seldom would; IC IVAU must not: the line it names
+ * may be the running block's own, and everything after this point in it was
+ * fetched before the rewrite. */
+u32 jit_call1(JitEnv *env, u32 site) {
+    const JSite *s = &env->sites[site];
+    CPU *c = env->c;
+    if (LIKELY(!jit_exec1(c, s->pc, s->arg)) && LIKELY(!s->ends)) return 0;
+    c->icount += s->icnt;
+    return 1;
 }
 
 /* ---- translation ---- */
+
+/* Is there room for the sites of one more block, and their accesses? */
+static bool sites_room(JitEnv *env) {
+    while (env->nsites + JIT_BLOCK_MAX_SITES > env->cap_sites ||
+           env->naccs + IR_MAX_OPS > env->cap_sites) {
+        const u32 left = env->max_sites - env->cap_sites;
+        const u32 cap = env->cap_sites + (left < env->cap_sites ? left : env->cap_sites);
+        if (!left) return false;
+        JSite *s = realloc(env->sites, cap * sizeof *s);
+        if (!s) return false;
+        env->sites = s;
+        JAcc *a = realloc(env->accs, cap * sizeof *a);
+        if (!a) return false;
+        env->accs = a;
+        env->cap_sites = cap;
+    }
+    return true;
+}
 
 static JBlock *jit_translate(JitEnv *env, CPU *c, u64 pc, u64 tag,
                              const u8 *host_page, u64 page) {
     if (!env->ir) {
         env->ir = malloc(sizeof *env->ir);
-        if (!env->ir) { jit_disable(); return NULL; }
+        env->out = malloc(JIT_BLOCK_MAX_OUTS * sizeof *env->out);
+        if (!env->ir || !env->out) { jit_disable(); return NULL; }
     }
     u32 max_insns = JIT_MAX_BLOCK_INSNS;
     int reads = 0;
 retry:
-    if (env->nblocks >= JIT_MAX_BLOCKS ||
-        env->nedges + 2 > 2 * JIT_MAX_BLOCKS ||
-        (size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES)
+    if (env->nblocks >= env->max_blocks ||
+        env->nedges + 2 > 2 * env->max_blocks ||
+        (size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES ||
+        !sites_room(env))
         jit_flush_all(env);
 
     /* The entry fetch can legitimately fault (a jump to an unmapped or
@@ -811,13 +935,14 @@ retry:
     b->ninsns = n;
     b->code = e.rx;
 
-    /* Its fixups count once it is installed: an attempt given up below, or that
+    /* Its sites count once it is installed: an attempt given up below, or that
      * a host bus error in the comparison takes this thread out of, leaves none
      * behind. The table is sorted by offset (jit_fault_fixup). */
-    const u32 nfixups = env->nfixups;
+    const u32 nsites = env->nsites, naccs = env->naccs;
     const int emitted = be_emit_block(&e, env, b, env->ir);
-    const u32 nfixups_with = env->nfixups;
-    env->nfixups = nfixups;
+    const u32 nsites_with = env->nsites, naccs_with = env->naccs;
+    env->nsites = nsites;
+    env->naccs = naccs;
     if (emitted < 0) {
         if (max_insns > 1 && n > 1) {   /* pathological block: shrink, retry */
             max_insns = n / 2;
@@ -842,10 +967,12 @@ retry:
         }
     }
 
-    env->nfixups = nfixups_with;
+    env->nsites = nsites_with;
+    env->naccs = naccs_with;
     env->nblocks++;
-    b->hash_next = env->hash[hash_tag(tag)];
-    env->hash[hash_tag(tag)] = b;
+    JBlock **hh = hash_head(env, tag);
+    b->hash_next = *hh;
+    *hh = b;
     JBlock **ph = &env->pages[(u32)(page >> 12) & (JIT_PAGE_TBL - 1)];
     b->page_next = *ph;
     *ph = b;
@@ -1093,7 +1220,7 @@ void jit_run(CPU *c, u64 deadline) {
             ((prev->tag ^ b->tag) & 0x1f) == 0 &&    /* all 5 ctx bits */
             (!c->eng.sys || ((prev->pc ^ b->pc) & ~0xfffULL) == 0) &&
             jit_lookup(env, prev->tag, prev->host_page) == prev &&
-            env->nedges < 2 * JIT_MAX_BLOCKS) {
+            env->nedges < 2 * env->max_blocks) {
             be_patch_chain(env, prev, prev_slot, b->code);
             be_flush_icache(prev->code + prev->exit_off[prev_slot],
                             env->cache_rw + (prev->code - env->cache_rx) +
@@ -1123,9 +1250,13 @@ void jit_run(CPU *c, u64 deadline) {
 
         u32 eid = env->enter(env, b->code);
         prev = NULL;
-        if (eid != JIT_EXIT_NONE && (eid >> 1) < env->nblocks) {
+        if (eid == JIT_EXIT_NONE) continue;
+        if (eid & JIT_EXIT_ENTRY) {
+            c->pc = env->arena[eid & ~JIT_EXIT_ENTRY].pc;
+        } else {
             prev = &env->arena[eid >> 1];
             prev_slot = (int)(eid & 1);
+            c->pc = prev->exit_pc[prev_slot];
         }
     }
 }

@@ -49,8 +49,13 @@ typedef enum {
  * (c->eng), so reaching them costs no thread-local access. The program sets
  * them up for each CPU it runs and keeps the D-TLB's table itself.
  *
- * DTlbEnt: tag = VA page | the CPU's tagctx; pte = host page | DTLB_R/W/X. */
-typedef struct { u64 tag; u64 pte; } DTlbEnt;
+ * DTlbEnt: four words, DTLB_* their names. One tag per kind of access -- VA
+ * page | the CPU's tagctx where the page allows it, 0 where it does not or
+ * the entry is empty -- and what added to a VA of the page gives its host
+ * address. Aligned to its size: an entry never lies across two of the host's
+ * cache lines. */
+enum { DTLB_R, DTLB_ADD, DTLB_W, DTLB_X };
+typedef struct { u64 w[4]; } __attribute__((aligned(32))) DTlbEnt;
 
 /* The host page of the code page last fetched from. Only the page
  * *translation* is cached, never decoded bytes: the instruction word is read
@@ -67,13 +72,15 @@ typedef struct {
 typedef struct CpuEngine {
     DTlbEnt *dtlb;          /* the D-TLB: dtlb_mask + 1 entries */
     u64 dtlb_mask;
-    /* The low bits current tags carry: genbits | SCTLR_EL1.M << 1 | EL0, the
-     * EL0 bit the effective privilege (an LDTR/STTR at EL1 is EL0's). Kept,
+    /* The low bits current tags carry, never all zero, which is what no tag
+     * at all looks like. A full system: genbits | SCTLR_EL1.M << 1 | EL0, the
+     * EL0 bit the effective privilege (an LDTR/STTR at EL1 is EL0's); kept,
      * not computed per access: cpu_refresh_dtlb_ctx at every change of what
-     * it depends on. */
+     * it depends on. User mode, where none of that changes: all ones, which
+     * generated code sets with one operation. */
     u64 tagctx;
-    u64 genbits;            /* the program's flush generation, as tags carry it
-                             * (bits 11:2); 0 where it keeps none */
+    u64 genbits;            /* a full system's flush generation, as tags carry
+                             * it (bits 11:2), never 0 */
     /* Where entries can go stale behind this CPU's back -- another thread
      * changing the mappings they were filled from -- the program names the
      * generation counter it bumps for that, and `gen` is the one the entries
@@ -283,7 +290,8 @@ void cpu_unpack_spsr(CPU *c, u32 spsr);
  * cpu_refresh_el_state, by tlb_flush_all (the generation; every SCTLR_EL1
  * write runs it) and around an unprivileged access (decode.c). */
 static inline void cpu_refresh_dtlb_ctx(CPU *c) {
-    c->eng.tagctx = c->eng.genbits | ((c->sctlr[1] & 1) ? 2u : 0u)
+    c->eng.tagctx = !c->eng.sys ? 0xfffu
+                  : c->eng.genbits | ((c->sctlr[1] & 1) ? 2u : 0u)
                   | ((c->el == 0 || c->ldst_unpriv) ? 1u : 0u);
 }
 
@@ -404,6 +412,14 @@ typedef struct CpuOps {
     bool (*write128_slow)(CPU *c, u64 va, const V128 *val);
     bool (*ifetch_slow)(CPU *c, u64 va, u32 *insn_out);
     void *(*host_ptr_slow)(CPU *c, u64 va, unsigned size, AccType acc);
+    /* The page va is in, of whose D-TLB entry generated code's own probe did
+     * not have what a read or a write (acc) takes: the entry filled, and va's
+     * host address, if a translation is all the access lacks. NULL wherever
+     * there is more to it -- a fault, a device, a page that has to see its
+     * stores, a stack to grow -- all of it the slow paths' to do. It raises
+     * nothing and touches no guest memory: the guest's registers are the
+     * host's meanwhile, and a host fault would lose them. */
+    void *(*dtlb_refill)(CPU *c, u64 va, AccType acc);
     void (*tlb_flush_all)(CPU *c);
     void (*tlb_flush_page)(CPU *c, u64 va);
     u64  (*at_s1)(CPU *c, u64 va, bool is_write, bool as_el0);

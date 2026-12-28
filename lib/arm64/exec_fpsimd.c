@@ -403,7 +403,7 @@ void fpcr_host_sync(CPU *c) {
 }
 #else
 /* No host equivalent: the software flush is the whole implementation. */
-void fpcr_host_sync(CPU *c) { (void)c; }
+static void fpcr_host_sync(CPU *c) { (void)c; }
 #endif
 
 /* FPProcessDenorm: a denormal operand reads as zero of its own sign. */
