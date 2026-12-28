@@ -493,6 +493,7 @@ void mmu_cpu_init(CPU *c) {
     c->eng.dtlb_mask = DTLB_SIZE - 1;
     c->eng.genbits = (u64)(g_tlb_gen & 0x3ff) << 2;
     c->eng.fetch_el0 = c->el == 0;
+    c->eng.gen_src = &c->eng.gen;       /* (cpu.h) */
     c->eng.sys = 1;                     /* a full system, */
     c->eng.smp = 0;                     /* one CPU on one host thread */
     c->eng.ops = &system_ops;

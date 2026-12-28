@@ -117,11 +117,14 @@ those, or the whole table where there were more.
   that changes a mapping drops it via `tlb_flush_all`; another one's goes with
   its D-TLB, when `translate()` finds the generation moved, and on the way out
   of a system call that found it so (`as_tlb_block_end`), which returns into
-  whatever is mapped there by then (`c/codereplace.c`). A misaligned PC misses
-  it by construction — the compared key keeps the VA's low two bits, so only the
-  slow path answers such a fetch, and it raises the PC-alignment exception
-  (`SIGBUS`/`BUS_ADRALN`) instead of reading four bytes that straddle the
-  address.
+  whatever is mapped there by then (`c/codereplace.c`). So that a thread cannot
+  read what another stored after it had replaced a page of code, and still go on
+  in the old one, a load compares the generation a second time once it has been
+  made, and is made again where that moved (`dtlb_moved`): the thread may have
+  been off its CPU in between. A misaligned PC misses it by construction — the
+  compared key keeps the VA's low two bits, so only the slow path answers such a
+  fetch, and it raises the PC-alignment exception (`SIGBUS`/`BUS_ADRALN`)
+  instead of reading four bytes that straddle the address.
 - `mem_host_ptr(c, va, size, acc)`: returns a **stable** host pointer when
   `[va, va+size)` lies within one page and the permission holds; `NULL`
   otherwise. Host backing under a live guest VA never moves while another guest
@@ -965,10 +968,10 @@ own mappings — cannot be seen coming. The PTEs stay, and the next access reach
 a host page the kernel now refuses, so the host `SIGBUS` really does arrive; the
 recovery is what stops it being fatal. `as_bus_init` installs a handler that
 acts only on a fault inside the host backing of one of this process's file
-mappings (everything else keeps the default and dies as before). It drops that
-region's PTEs, so the pages that are gone stay unmapped and the ones still there
-come back through the probe above, and then returns control to a point where the
-guest's own `SIGBUS` can be raised:
+mappings, or of one it has just had (below; everything else keeps the default
+and dies as before). It drops that region's PTEs, so the pages that are gone
+stay unmapped and the ones still there come back through the probe above, and
+then returns control to a point where the guest's own `SIGBUS` can be raised:
 
 * From emulator C code — the interpreter's `mem_read`/`mem_write`, or an access
   the JIT's runtime makes — it records the abort and `siglongjmp`s to a bracket
@@ -990,6 +993,15 @@ guest's own `SIGBUS` can be raised:
   re-runs the access by the slow path, which now misses, probes, and raises the
   guest's abort. Registers survive because the inline access writes none but its
   loads' own destinations, and those are loaded again.
+
+Another guest thread can come in between (`c/busrace.c`). Where it has the page
+table locked at that moment, the handler returns and the access faults again,
+until it can look. And where it replaced or removed the mapping after the access
+had looked its address up, and cut the file short before the access was made,
+the address is in the backing of none any more, which is still there because this
+thread has not taken note of the change (the generation it compares says so):
+the guest has done nothing wrong, and the access is made again, by the same two
+ways, with no abort recorded.
 
 The bracket is a `sigsetjmp` with `savemask` 0 (a register save, no syscall)
 taken once per run-loop round trip, and the sites are recorded at translate

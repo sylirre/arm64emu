@@ -932,17 +932,20 @@ static void ldst_atomic(CPU *c, u32 insn) {
     if (!access_aligned(c, reg_xsp(c, BITS(9, 5)), 1u << BITS(31, 30),
                         !(o3 && opc == 4)))
         return;
-    if (c->eng.smp) ldst_atomic_smp(c, insn); else ldst_atomic_up(c, insn);
+    if (c->eng.smp) { ldst_atomic_smp(c, insn); mem_loaded(c); }
+    else ldst_atomic_up(c, insn);
 }
 static void ldst_cas(CPU *c, u32 insn) {
     if (!access_aligned(c, reg_xsp(c, BITS(9, 5)), 1u << BITS(31, 30), true))
         return;
-    if (c->eng.smp) ldst_cas_smp(c, insn); else ldst_cas_up(c, insn, false);
+    if (c->eng.smp) { ldst_cas_smp(c, insn); mem_loaded(c); }
+    else ldst_cas_up(c, insn, false);
 }
 static void ldst_casp(CPU *c, u32 insn) {              /* the pair's size */
     if (!access_aligned(c, reg_xsp(c, BITS(9, 5)), BIT(30) ? 16 : 8, true))
         return;
-    if (c->eng.smp) ldst_casp_smp(c, insn); else ldst_casp_up(c, insn, false);
+    if (c->eng.smp) { ldst_casp_smp(c, insn); mem_loaded(c); }
+    else ldst_casp_up(c, insn, false);
 }
 /* ============ end LSE atomics ============ */
 
@@ -1603,7 +1606,7 @@ static void ldst_exclusive(CPU *c, u32 insn) {
     /* Ordered and exclusive accesses, by the CPU's mode, once aligned: to
      * the access's size, an LDXP/STXP's (o1) to the pair's. */
     if (!access_aligned(c, va, (1u << BITS(31, 30)) << o1, !L)) return;
-    if (c->eng.smp) excl_smp(c, insn, va);
+    if (c->eng.smp) { excl_smp(c, insn, va); mem_loaded(c); }
     else excl_up(c, insn, va);
 }
 

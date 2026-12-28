@@ -60,7 +60,7 @@ static inline int range_ok(u64 addr, u64 len) {
  * gen_src, so a lookup that sees a generation other than the one its D-TLB
  * reflects misses, and translate() empties the table first: one thread's
  * munmap/mprotect invalidates every thread's cached translations at their
- * next access.
+ * next access. A load looks twice, before and after (mem.h's dtlb_moved).
  *
  * 2048 entries x 32 B = 64 KB per thread, reaching 8 MB of guest memory: every
  * miss walks the table under the process's AS lock, and a program whose data
@@ -373,6 +373,7 @@ void jit_dtlb_reset(void) {
  * without LSE support in libatomic). One interpreter thread holds it at a time;
  * correctness over speed. */
 #include <pthread.h>
+#include <sched.h>
 static pthread_mutex_t g_casp16_lock = PTHREAD_MUTEX_INITIALIZER;
 void casp16_mutex_lock(void)   { EMU_LOCK(&g_casp16_lock, EMU_LK_CASP16); }
 void casp16_mutex_unlock(void) { EMU_UNLOCK(&g_casp16_lock, EMU_LK_CASP16); }
@@ -3112,12 +3113,18 @@ static void __attribute__((cold)) raise_dabort(CPU *c, u64 va, bool write, bool 
  * emulator died where the guest should have taken a signal.
  *
  * The handler below is deliberately narrow. It acts only on a fault whose
- * address lies inside the host backing of one of this process's file mappings;
- * every other bus error keeps the old fatal behaviour. It then drops that
- * region's PTEs -- as_fault_fill re-probes each page (host_page_readable),
- * which reports the shrink without faulting, so pages that are gone stay
- * unmapped and pages still there come back -- records the guest abort, and
- * longjmps to the bracket loop.c wraps around the execution engines.
+ * address lies inside the host backing of one of this process's file mappings,
+ * or of one it had when the access looked the address up; every other bus error
+ * keeps the old fatal behaviour. It then drops that region's PTEs --
+ * as_fault_fill re-probes each page (host_page_readable), which reports the
+ * shrink without faulting, so pages that are gone stay unmapped and pages still
+ * there come back -- records the guest abort, and longjmps to the bracket
+ * loop.c wraps around the execution engines.
+ *
+ * A mapping it had: another thread replaced or removed it after the look (which
+ * leaves its backing in place, the quarantine above) and had the file cut short
+ * before the access was made. Nothing is wrong with what the guest did, so the
+ * access is made again, and finds what is mapped by now.
  *
  * Unwinding is safe because of where it unwinds FROM. The engines touch guest
  * memory with no lock held, and the JIT has every dirty guest register and
@@ -3249,13 +3256,19 @@ static void pte_drop_existing(AddrSpace *as, u64 addr, u64 len) {
     __atomic_fetch_add(&g_as_gen, 1, __ATOMIC_RELEASE);
 }
 
-/* Returns 1 and fills *far when the fault was on a file mapping we own. */
+/* What a host bus error was. */
+enum {
+    BUS_NOT_OURS,
+    BUS_PAST_EOF,       /* on a file mapping we own: *far, and its PTEs dropped */
+    BUS_RETIRED,        /* on none we own, but the mappings have changed since
+                         * this thread last took note of it */
+    BUS_BUSY,           /* cannot say now: another thread has the lock */
+};
 static int as_bus_repair(const void *hostaddr, u64 *far) {
     AddrSpace *as = cpu_as(g_bus_cpu);
     /* Recursive mutex: a trylock succeeds if this thread already holds it and
-     * balances on unlock. Held by ANOTHER thread, we simply skip the repair --
-     * the guest still gets its signal, and the next access faults again. */
-    if (pthread_mutex_trylock(&g_as_lock) != 0) return 0;
+     * balances on unlock. */
+    if (pthread_mutex_trylock(&g_as_lock) != 0) return BUS_BUSY;
     g_emu_as_depth++;                     /* counted like as_lock: we hold it now */
     Region *r = region_by_host_locked(as, hostaddr);
     if (r) {
@@ -3264,52 +3277,57 @@ static int as_bus_repair(const void *hostaddr, u64 *far) {
     }
     g_emu_as_depth--;
     pthread_mutex_unlock(&g_as_lock);
-    if (!r) return 0;
+    if (!r) return dtlb_moved(g_bus_cpu) ? BUS_RETIRED : BUS_NOT_OURS;
     jit_dtlb_reset();     /* the JIT reads these entries without a gen check */
-    return 1;
+    return BUS_PAST_EOF;
 }
 
 static void bus_catcher(int sig, siginfo_t *si, void *uc) {
     u64 far = 0;
-    if (sig == SIGBUS && si && si->si_code == BUS_ADRERR &&
-        g_bus_armed == BUS_ARM_ENGINE &&
-        g_bus_cpu && jit_pc_in_generated(g_bus_cpu, BUS_FAULT_PC(uc))) {
-        /* Inside JIT-generated code there is nothing to unwind to: guest
-         * registers may live only in host registers, with no way to write
-         * them back from here. Resume where the runtime takes the access
-         * over instead, with every register as it is: that way, which any
-         * inline access can go whose page is not a plain one, writes the
-         * cached registers home by the table made for it (jit_priv.h,
-         * "sites"), then re-runs the access through the slow path, which
-         * (the page table having just been repaired) misses, probes, and
-         * raises the guest's abort with the right FAR and the instruction's
-         * own pc. */
-        const void *fix = jit_fault_fixup(g_bus_cpu, BUS_FAULT_PC(uc));
-        if (fix && as_bus_repair(si->si_addr, &far)) {
-            BUS_SET_PC(uc, fix);
-            return;
+    const int mode = g_bus_armed;
+    if (sig == SIGBUS && si && si->si_code == BUS_ADRERR && mode && g_bus_cpu) {
+        const int what = as_bus_repair(si->si_addr, &far);
+        /* The access as it is, which faults again until the lock can be had. */
+        if (what == BUS_BUSY) { sched_yield(); return; }
+        if (what != BUS_NOT_OURS && mode == BUS_ARM_ENGINE &&
+            jit_pc_in_generated(g_bus_cpu, BUS_FAULT_PC(uc))) {
+            /* Inside JIT-generated code there is nothing to unwind to: guest
+             * registers may live only in host registers, with no way to write
+             * them back from here. Resume where the runtime takes the access
+             * over instead, with every register as it is: that way, which any
+             * inline access can go whose page is not a plain one, writes the
+             * cached registers home by the table made for it (jit_priv.h,
+             * "sites"), then re-runs the access through the slow path, which
+             * (the page table having just been repaired, or being another by
+             * now) misses, probes, and raises the guest's abort with the right
+             * FAR and the instruction's own pc, or goes on. */
+            const void *fix = jit_fault_fixup(g_bus_cpu, BUS_FAULT_PC(uc));
+            if (fix) { BUS_SET_PC(uc, fix); return; }
+        } else if (what != BUS_NOT_OURS) {
+            g_bus_armed = 0;
+            /* Engine bracket: exactly the abort the software path raises for a
+             * page past end-of-file, so the run loop delivers SIGBUS/BUS_ADRERR
+             * at cur_insn_pc with FAR = the guest address; or the instruction
+             * from its start. The syscall-copy bracket records nothing -- a
+             * kernel whose own copy_to_user lands past end-of-file fails the
+             * call with EFAULT and sends no signal. */
+            if (mode == BUS_ARM_ENGINE) {
+                pd_sync(g_bus_cpu);
+                if (what == BUS_RETIRED)
+                    g_bus_cpu->pc = g_bus_cpu->cur_insn_pc;
+                else
+                    cpu_raise_sync(g_bus_cpu,
+                                   esr_make(EC_DABORT_LOWER,
+                                            iss_dabort(false, FSC_EXTERNAL)),
+                                   far);
+            }
+            sigset_t only;                   /* delivery blocked it; bus_longjmp
+                                              * (savemask 0) will not put it back */
+            sigemptyset(&only);
+            sigaddset(&only, SIGBUS);
+            sigprocmask(SIG_UNBLOCK, &only, NULL);
+            bus_longjmp(mode == BUS_ARM_COPY ? &g_bus_copy_jb : &g_bus_jb, 1);
         }
-    } else if (sig == SIGBUS && si && si->si_code == BUS_ADRERR && g_bus_armed &&
-        g_bus_cpu && as_bus_repair(si->si_addr, &far)) {
-        int mode = g_bus_armed;
-        g_bus_armed = 0;
-        /* Engine bracket: exactly the abort the software path raises for a
-         * page past end-of-file, so the run loop delivers SIGBUS/BUS_ADRERR at
-         * cur_insn_pc with FAR = the guest address. The syscall-copy bracket
-         * records nothing -- a kernel whose own copy_to_user lands past
-         * end-of-file fails the call with EFAULT and sends no signal. */
-        if (mode == BUS_ARM_ENGINE) {
-            pd_sync(g_bus_cpu);
-            cpu_raise_sync(g_bus_cpu,
-                           esr_make(EC_DABORT_LOWER, iss_dabort(false, FSC_EXTERNAL)),
-                           far);
-        }
-        sigset_t only;                   /* delivery blocked it; bus_longjmp
-                                          * (savemask 0) will not put it back */
-        sigemptyset(&only);
-        sigaddset(&only, SIGBUS);
-        sigprocmask(SIG_UNBLOCK, &only, NULL);
-        bus_longjmp(mode == BUS_ARM_COPY ? &g_bus_copy_jb : &g_bus_jb, 1);
     }
     /* Sent, not raised (kill -BUS, a guest raise()): a signal for the guest,
      * queued like any other (signal.c sig_install_sync_nets has the story).
@@ -3431,6 +3449,7 @@ static bool as_read_slow(CPU *c, u64 va, unsigned size, u64 *out) {
     u8 *p = translate(c, va, PTE_R, &perm);
     if (!p) { raise_dabort(c, va, false, perm); return false; }
     *out = mem_ld(p, size);
+    mem_loaded(c);
     return true;
 }
 
@@ -3454,6 +3473,7 @@ static bool as_read128_slow(CPU *c, u64 va, V128 *out) {
     u8 *p = translate(c, va, PTE_R, &perm);
     if (!p) { raise_dabort(c, va, false, perm); return false; }
     mem_ld128(p, out);
+    mem_loaded(c);
     return true;
 }
 

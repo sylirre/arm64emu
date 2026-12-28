@@ -85,8 +85,8 @@ typedef struct CpuEngine {
      * changing the mappings they were filled from -- the program names the
      * generation counter it bumps for that, and `gen` is the one the entries
      * reflect: a hit is taken only while the two agree, and the slow path
-     * empties the table when they do not. NULL where nothing but this CPU
-     * invalidates its own entries. */
+     * empties the table when they do not. Never NULL: where nothing but this
+     * CPU invalidates its own entries, it names `gen` itself. */
     const unsigned long *gen_src;
     unsigned long gen;
     /* Moves wherever what a VA holds as code can change without anyone

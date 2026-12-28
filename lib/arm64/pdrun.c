@@ -976,6 +976,10 @@ L_RORV32:
      * start, and nothing of the instruction has been done.
      *
      * HOST: `p` becomes the host address of [va, va+size).
+     * HOST_LD, SAME: the same for a load, and its second look (mem.h's
+     * dtlb_moved), before anything of the instruction is done. It compares
+     * with what the first one saw, two registers for the length of a load:
+     * dtlb_moved itself would have the counter's address loaded once more.
      * BASE: `base`, the value of Xn|SP. A misaligned SP where the CPU checks
      * it (SCTLR_EL1.SA/SA0, decode.c's sp_align_ok) is a fault before
      * anything else happens. Sending every SP-based access to exec_a64 for
@@ -986,6 +990,16 @@ L_RORV32:
 #define HOST(p, va, size, need) do { \
         (p) = dtlb_hit(c, (va), (size), (need)); \
         if (UNLIKELY(!(p))) goto L_GENERIC; \
+    } while (0)
+#define HOST_LD(p, va, size) \
+        const unsigned long *const gen_ = c->eng.gen_src; \
+        const unsigned long at_ = __atomic_load_n(gen_, __ATOMIC_ACQUIRE); \
+        if (UNLIKELY(at_ != c->eng.gen)) goto L_GENERIC; \
+        (p) = dtlb_look(c, (va), (size), DTLB_R); \
+        if (UNLIKELY(!(p))) goto L_GENERIC
+#define SAME() do { \
+        MEM_THEN(); \
+        if (UNLIKELY(__atomic_load_n(gen_, __ATOMIC_RELAXED) != at_)) goto L_GENERIC; \
     } while (0)
 #define BASE() \
         u64 base; \
@@ -1008,8 +1022,9 @@ L_RORV32:
 #define WB_POST  set_xsp(c, e->rn, base + e->imm)
 #define WB_REG   ((void)0)
 
-    /* A load is what it does with the bytes at p, a store what it puts there
-     * (the last argument); `guard`: FP_GUARD() for a V register's. A bus error
+    /* A load is what it does with the bytes at p, SAME() between having them
+     * all and the first register, a store what it puts there (the last
+     * argument); `guard`: FP_GUARD() for a V register's. A bus error
      * may be what an access meets: hence MEM_MADE where the register may be
      * XZR, and MEM_THEN between the halves of a pair (mem.h, "the bytes of an
      * access"). */
@@ -1019,7 +1034,7 @@ L_##name: \
         const u8 *p; \
         guard; \
         BASE(); \
-        HOST(p, VA_##mode, size, DTLB_R); \
+        HOST_LD(p, VA_##mode, size); \
         __VA_ARGS__; \
         WB_##mode; \
         NEXT; \
@@ -1039,7 +1054,8 @@ L_##name: \
 #define VEC FP_GUARD()
 
     /* ---- integer load/store ---- */
-#define SET_LD(val)                 const u64 v = (val); MEM_MADE(v); set_x(c, e->rd, v)
+#define SET_LD(val)                 const u64 v = (val); MEM_MADE(v); SAME(); \
+                                    set_x(c, e->rd, v)
 #define LDX(name, mode, size)       LOAD(name, mode, INT, size, SET_LD(mem_ld(p, size)))
 #define LDSX64(name, mode, size)    LOAD(name, mode, INT, size, \
         SET_LD(sign_extend(mem_ld(p, size), 8 * (size))))
@@ -1085,7 +1101,7 @@ L_##name: \
     /* ---- integer pairs (rm = Rt2; both loads land before either write) ---- */
 #define LDP(name, mode, size)       LOAD(name, mode, INT, 2 * (size), \
         const u64 a = mem_ld(p, size); MEM_MADE(a); MEM_THEN(); \
-        const u64 b = mem_ld(p + (size), size); \
+        const u64 b = mem_ld(p + (size), size); MEM_MADE(b); SAME(); \
         set_x(c, e->rd, a); set_x(c, e->rm, b))
 #define STP(name, mode, size)       STORE(name, mode, INT, 2 * (size), \
         mem_st(p, size, reg_x(c, e->rd)); MEM_THEN(); mem_st(p + (size), size, reg_x(c, e->rm)))
@@ -1106,7 +1122,8 @@ L_##name: \
 
     /* ---- FP/SIMD register load/store (rd = Vt): Q, and the scalar forms, whose
      * rm is the byte count 1/2/4/8 and whose load clears the high bits ---- */
-#define LDQ(name, mode)             LOAD(name, mode, VEC, 16, mem_ld128(p, &c->v[e->rd]))
+#define LDQ(name, mode)             LOAD(name, mode, VEC, 16, \
+        V128 v; mem_ld128(p, &v); SAME(); c->v[e->rd] = v)
 #define STQ(name, mode)             STORE(name, mode, VEC, 16, mem_st128(p, &c->v[e->rd]))
     LDQ(LDRQ, OFF)
     LDQ(LDRQPRE, PRE)
@@ -1116,19 +1133,21 @@ L_##name: \
     STQ(STRQPOST, POST)
 #undef LDQ
 #undef STQ
-    LOAD(LDRV, OFF, VEC, e->rm, V128 *const v = &c->v[e->rd];
-         v->d[0] = mem_ld(p, e->rm); v->d[1] = 0)
+    LOAD(LDRV, OFF, VEC, e->rm, const u64 a = mem_ld(p, e->rm); SAME();
+         c->v[e->rd].d[0] = a; c->v[e->rd].d[1] = 0)
     STORE(STRV, OFF, VEC, e->rm, mem_st(p, e->rm, c->v[e->rd].d[0]))
 
     /* ---- FP/SIMD pairs (rm = Vt2) ---- */
 #define LDPQ(name, mode)            LOAD(name, mode, VEC, 32, \
-        mem_ld128(p, &c->v[e->rd]); MEM_THEN(); mem_ld128(p + 16, &c->v[e->rm]))
+        V128 v, w; mem_ld128(p, &v); MEM_THEN(); mem_ld128(p + 16, &w); SAME(); \
+        c->v[e->rd] = v; c->v[e->rm] = w)
 #define STPQ(name, mode)            STORE(name, mode, VEC, 32, \
         mem_st128(p, &c->v[e->rd]); MEM_THEN(); mem_st128(p + 16, &c->v[e->rm]))
 #define LDPD(name, mode)            LOAD(name, mode, VEC, 16, \
-        V128 *const v = &c->v[e->rd], *const w = &c->v[e->rm]; \
-        v->d[0] = mem_ld(p, 8); v->d[1] = 0; MEM_THEN(); \
-        w->d[0] = mem_ld(p + 8, 8); w->d[1] = 0)
+        const u64 a = mem_ld(p, 8); MEM_THEN(); \
+        const u64 b = mem_ld(p + 8, 8); SAME(); \
+        c->v[e->rd].d[0] = a; c->v[e->rd].d[1] = 0; \
+        c->v[e->rm].d[0] = b; c->v[e->rm].d[1] = 0)
 #define STPD(name, mode)            STORE(name, mode, VEC, 16, \
         mem_st(p, 8, c->v[e->rd].d[0]); MEM_THEN(); mem_st(p + 8, 8, c->v[e->rm].d[0]))
     LDPQ(LDPQ, OFF)
@@ -1152,24 +1171,25 @@ L_##name: \
 L_LDRLIT64:
     {
         const u8 *p;
-        HOST(p, PC() + e->imm, 8, DTLB_R);
+        HOST_LD(p, PC() + e->imm, 8);
         SET_LD(mem_ld(p, 8)); NEXT;
     }
 L_LDRLIT32:
     {
         const u8 *p;
-        HOST(p, PC() + e->imm, 4, DTLB_R);
+        HOST_LD(p, PC() + e->imm, 4);
         SET_LD(mem_ld(p, 4)); NEXT;
     }
 L_LDRLITV:
     {   /* SIMD&FP literal: rm = byte count 4/8/16; zero-extends into V[rd] */
         const u8 *p;
         FP_GUARD();
-        HOST(p, PC() + e->imm, e->rm, DTLB_R);
+        HOST_LD(p, PC() + e->imm, e->rm);
         V128 v;
         v.d[0] = v.d[1] = 0;
         if (e->rm == 16) mem_ld128(p, &v);
         else v.d[0] = mem_ld(p, e->rm);
+        SAME();
         c->v[e->rd] = v; NEXT;
     }
 

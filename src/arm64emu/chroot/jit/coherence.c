@@ -105,8 +105,7 @@ static int va_attach(CPU *c, JitEnv *env) {
         /* The thread has been running guest code without one, warming up
          * (jit_run), and nobody could tell it of a mapping changed since it
          * last looked: its D-TLB and its page of code are the old one's. */
-        if (__atomic_load_n(c->eng.gen_src, __ATOMIC_RELAXED) != c->eng.gen)
-            env->interrupt = 1;
+        if (dtlb_moved(c)) env->interrupt = 1;
     }
     as_unlock();
     return ok;

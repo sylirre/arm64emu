@@ -59,19 +59,40 @@ static inline DTlbEnt *dtlb_ent(const CPU *c, u64 va) {
     return &c->eng.dtlb[(va >> 12) & c->eng.dtlb_mask];
 }
 
+/* Whether the program's mappings are another generation's by now than the one
+ * the table was filled at (CpuEngine.gen_src), its entries good for nothing.
+ *
+ * Every access asks before it uses one (dtlb_hit). A load asks again when it
+ * has been made (dtlb_moved), since its thread can be taken off its CPU in
+ * between, for as long as it takes another to change the mappings and then to
+ * store what is loaded: whoever has read that must go on in the code that is
+ * mapped by now, and the page of code is looked up again where the table is
+ * found to be old, and not otherwise (tests/arm64emu/chroot/c/codereplace.c).
+ * So it is made again, the slow way, with nothing of the first one kept. A
+ * plain load of the counter will do for that: on a host that reorders loads it
+ * leaves what is in the pipeline, as on the CPU itself. A store that late is
+ * one made before the change. */
+static inline unsigned long dtlb_now(const CPU *c) {
+    return __atomic_load_n(c->eng.gen_src, __ATOMIC_ACQUIRE);
+}
+static inline bool dtlb_moved(const CPU *c) {
+    return UNLIKELY(__atomic_load_n(c->eng.gen_src, __ATOMIC_RELAXED) != c->eng.gen);
+}
+
 /* The host address of [va, va+size), of 1 to 4096 bytes, if a D-TLB entry maps
  * its page for the kind of access `need` names (DTLB_R, _W, _X) and the
- * current privilege; NULL otherwise -- a miss, a stale table, an access that
- * crosses a page, or one the entry does not permit. The crossing needs no test
- * of its own: the entry is the first byte's and the tag asked of it the last
- * byte's, which is another page's then. */
-static inline u8 *dtlb_hit(const CPU *c, u64 va, unsigned size, unsigned need) {
-    const CpuEngine *e = &c->eng;
-    if (e->gen_src && UNLIKELY(__atomic_load_n(e->gen_src, __ATOMIC_ACQUIRE) != e->gen))
-        return NULL;
+ * current privilege; NULL otherwise -- a miss, an access that crosses a page,
+ * or one the entry does not permit; and, for dtlb_hit, a stale table. The
+ * crossing needs no test of its own: the entry is the first byte's and the tag
+ * asked of it the last byte's, which is another page's then. */
+static inline u8 *dtlb_look(const CPU *c, u64 va, unsigned size, unsigned need) {
     const DTlbEnt *d = dtlb_ent(c, va);
     if (UNLIKELY(d->w[need] != dtlb_tag(c, va + size - 1))) return NULL;
     return (u8 *)(uintptr_t)(va + d->w[DTLB_ADD]);
+}
+static inline u8 *dtlb_hit(const CPU *c, u64 va, unsigned size, unsigned need) {
+    if (UNLIKELY(dtlb_now(c) != c->eng.gen)) return NULL;
+    return dtlb_look(c, va, size, need);
 }
 
 /* ---- the slow paths: the program's ------------------------------------------
@@ -174,9 +195,8 @@ static inline bool mem_read(CPU *c, u64 va, unsigned size, u64 *out) {
     const u8 *p = dtlb_hit(c, va, size, DTLB_R);
     if (LIKELY(p != NULL)) {
         const u64 v = mem_ld(p, size);
-        MEM_MADE(v);
-        *out = v;
-        return true;
+        MEM_MADE(v); MEM_THEN();
+        if (!dtlb_moved(c)) { *out = v; return true; }
     }
     return mem_read_slow(c, va, size, out);
 }
@@ -189,7 +209,12 @@ static inline bool mem_write(CPU *c, u64 va, unsigned size, u64 val) {
  * slow path's two halves are observably the same (same bytes, same fault). */
 static inline bool mem_read128(CPU *c, u64 va, V128 *out) {
     const u8 *p = dtlb_hit(c, va, 16, DTLB_R);
-    if (LIKELY(p != NULL)) { mem_ld128(p, out); return true; }
+    if (LIKELY(p != NULL)) {
+        V128 v;
+        mem_ld128(p, &v);
+        MEM_THEN();
+        if (!dtlb_moved(c)) { *out = v; return true; }
+    }
     return mem_read128_slow(c, va, out);
 }
 static inline bool mem_write128(CPU *c, u64 va, const V128 *val) {
@@ -207,6 +232,13 @@ static inline void *mem_host_ptr(CPU *c, u64 va, unsigned size, AccType acc) {
     u8 *p = dtlb_hit(c, va, size, need);
     if (LIKELY(p != NULL)) return p;
     return mem_host_ptr_slow(c, va, size, acc);
+}
+
+/* The second look (dtlb_moved) for a load that is not made again: an atomic,
+ * by such an address, or the slow path's. What it has loaded may be new, so the
+ * page of code is not to be taken for the one it was. */
+static inline void mem_loaded(CPU *c) {
+    if (dtlb_moved(c)) c->eng.fetch[0].host = c->eng.fetch[1].host = NULL;
 }
 
 /* Instruction fetch. The PC's 4-byte alignment is tested here, not only in
