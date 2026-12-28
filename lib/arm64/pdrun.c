@@ -176,13 +176,14 @@ void pd_sync(CPU *c) {
 }
 
 void pd_run(CPU *c, u64 deadline) {
+    if (UNLIKELY(!pd_cache(c))) { pd_run_uncached(c, deadline, 0); return; }
 #define ARRIVE(pc_, hot_) ((void)0)
 #else
 void pd_run_warm(CPU *c, u64 deadline, unsigned limit) {
+    if (UNLIKELY(!pd_cache(c))) { pd_run_uncached(c, deadline, limit); return; }
     /* Where a block begins, about to run it: not one that is hot. */
 #define ARRIVE(pc_, hot_) do { if (UNLIKELY(heat_hot(c, (pc_), limit))) hot_; } while (0)
 #endif
-    if (UNLIKELY(!pd_cache(c))) { cpu_step(c); return; }
     /* Range default + per-id overrides: the override is the point. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Woverride-init"

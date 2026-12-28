@@ -70,6 +70,10 @@ static inline bool heat_hot(const CPU *c, u64 pc, unsigned limit) {
     ++*h;
     return false;
 }
+/* What both do for a CPU that the host has no memory left to give a decode
+ * cache: interpret, some thousand instructions at a call, to the same ends
+ * (limit 0: pd_run, which knows no hot places). */
+void pd_run_uncached(CPU *c, u64 deadline, unsigned limit);
 /* Bring c->pc, c->cur_insn_pc and c->icount to the instruction pd_run has in
  * flight, from a signal handler that interrupted it on its own thread and will
  * not return to it; nothing to do, and harmless, where it is not running. */

@@ -17,6 +17,10 @@ which moves on to the next instruction, validates its cache entry against the
 word in memory, and `goto`s its handler. The per-handler dispatch gives each
 site its own branch-predictor slot.
 
+A CPU that the host has no memory left to give a cache — a 32-bit one with some
+hundred guest threads — is interpreted, 16384 instructions at a call
+(`pd_run_uncached`), and the memory asked for again at the next.
+
 Anything `pd_fill` leaves `PD_GENERIC` runs through `exec_a64` (the `L_GENERIC`
 handler), and so does an instruction whose handler cannot do all of it: a
 memory access the D-TLB does not answer for (one probe for the whole access, a

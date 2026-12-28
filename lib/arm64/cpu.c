@@ -5,6 +5,7 @@
  * dump. Exception entry itself is the program's (exception_take). */
 #include "cpu.h"
 #include "mem.h"
+#include "pdrun.h"
 #include "sysreg.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -282,6 +283,20 @@ StepResult cpu_step(CPU *c) {
     c->icount++;
 
     return c->stop ? STEP_HALT : STEP_OK;
+}
+
+/* The predecoded tier for a CPU without a decode cache (pdrun.h). A good while
+ * at a time: the host is asked for the memory again each time this is called,
+ * and with its address space full it takes longer to say no than hundreds of
+ * instructions do to run. Here and not beside pd_run, whose code the compiler
+ * would arrange around it. */
+void pd_run_uncached(CPU *c, u64 deadline, unsigned limit) {
+    for (int n = 0; n < 16384; n++) {
+        const u64 next = c->pc + 4;
+        cpu_step(c);
+        if (cpu_attn_pending(c) || c->icount >= deadline) return;
+        if (limit && c->pc != next && heat_hot(c, c->pc, limit)) return;
+    }
 }
 
 bool cpu_take_interrupt(CPU *c) {
