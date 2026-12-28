@@ -10,7 +10,9 @@
 #include "mem.h"
 #include "pdrun.h"
 
+#ifndef PD_WARM
 int g_pd = 1;          /* the tier is on unless the program turns it off */
+#endif
 
 /* <prefix>PD_MAX=N, a bisection knob: only PD ops <= N keep their
  * native handlers, everything above runs through exec_a64 (L_GENERIC); 0 is
@@ -50,10 +52,12 @@ static PDEnt *pd_cache(CPU *c) {
     return c->eng.pd;
 }
 
+#ifndef PD_WARM
 void pd_cache_free(CPU *c) {
     free(c->eng.pd);
     c->eng.pd = NULL;
 }
+#endif
 
 /* ---- helpers transcribed from decode.c, which is the reference ---- */
 
@@ -161,6 +165,7 @@ static inline u64 pd_extend_reg(u64 v, unsigned option, unsigned shift) {
  * exception, a stop, an interrupt it unmasked -- comes out of exec_a64 and is
  * thus seen before the next one runs; what comes from outside waits for a
  * page's worth of instructions at most. */
+#ifndef PD_WARM
 void pd_sync(CPU *c) {
     struct PDRun *r = &c->eng.run;
     const u8 *hp = r->hp;
@@ -171,6 +176,12 @@ void pd_sync(CPU *c) {
 }
 
 void pd_run(CPU *c, u64 deadline) {
+#define ARRIVE(pc_, hot_) ((void)0)
+#else
+void pd_run_warm(CPU *c, u64 deadline, unsigned limit) {
+    /* Where a block begins, about to run it: not one that is hot. */
+#define ARRIVE(pc_, hot_) do { if (UNLIKELY(heat_hot(c, (pc_), limit))) hot_; } while (0)
+#endif
     if (UNLIKELY(!pd_cache(c))) { cpu_step(c); return; }
     /* Range default + per-id overrides: the override is the point. */
 #pragma GCC diagnostic push
@@ -414,6 +425,13 @@ void pd_run(CPU *c, u64 deadline) {
         if (UNLIKELY(hp == hend)) goto run_end; \
         DISPATCH(); \
     } while (0)
+    /* On past a conditional branch. */
+#define FALL do { \
+        hp += 4; e++; \
+        if (UNLIKELY(hp == hend)) goto run_end; \
+        ARRIVE(PC(), goto run_hot); \
+        DISPATCH(); \
+    } while (0)
     /* A taken branch, by `disp` bytes. An entry is four times an
      * instruction's size, so e moves by four times what hp does. */
 #define BRANCH(disp) do { \
@@ -428,6 +446,7 @@ void pd_run(CPU *c, u64 deadline) {
         hend = run->page + 0x1000; \
         if ((uintptr_t)hend > b_) hend = (const u8 *)b_; \
         if (UNLIKELY((hp == hend) | cpu_attn_pending(c))) goto run_end; \
+        ARRIVE(PC(), goto run_hot); \
         DISPATCH(); \
     } while (0)
     /* A taken branch to the guest address `tgt`: a misaligned one is not in
@@ -446,6 +465,13 @@ void pd_run(CPU *c, u64 deadline) {
                                                                          : c->icount + 1;
     goto refetch;
 
+#ifdef PD_WARM
+run_hot:
+    c->pc = PC();
+    c->icount = ICOUNT();
+    run->hp = NULL;
+    return;
+#endif
 far:
     c->pc = far_pc;
     c->icount = ICOUNT() + 1;
@@ -472,6 +498,7 @@ decoded:
 look:
     run->hp = NULL;    /* no run: c->pc and c->icount are what they say */
     if (UNLIKELY(cpu_attn_pending(c) | (c->icount >= run->deadline))) return;
+    ARRIVE(c->pc, return);
 refetch:
     /* Start a run at c->pc. */
     {
@@ -520,25 +547,25 @@ L_BL:
     BRANCH(e->imm);
 L_BCOND:
     if (cond_holds(c, e->rd)) BRANCH(e->imm);
-    NEXT;
+    FALL;
 L_CBZ64:
     if (reg_x(c, e->rd) == 0) BRANCH(e->imm);
-    NEXT;
+    FALL;
 L_CBZ32:
     if ((u32)reg_x(c, e->rd) == 0) BRANCH(e->imm);
-    NEXT;
+    FALL;
 L_CBNZ64:
     if (reg_x(c, e->rd) != 0) BRANCH(e->imm);
-    NEXT;
+    FALL;
 L_CBNZ32:
     if ((u32)reg_x(c, e->rd) != 0) BRANCH(e->imm);
-    NEXT;
+    FALL;
 L_TBZ:
     if (!((reg_x(c, e->rd) >> e->rm) & 1)) BRANCH(e->imm);
-    NEXT;
+    FALL;
 L_TBNZ:
     if ((reg_x(c, e->rd) >> e->rm) & 1) BRANCH(e->imm);
-    NEXT;
+    FALL;
 L_BR:
     JUMP(reg_x(c, e->rn));
 L_BLR:
@@ -1162,6 +1189,8 @@ L_LDRLITV:
 #undef BASE
 #undef HOST
 #undef NEXT
+#undef FALL
+#undef ARRIVE
 #undef BRANCH
 #undef JUMP
 #undef DISPATCH

@@ -68,7 +68,8 @@ void step_diag_env(void);
 /* Once the mode knows whether a per-instruction facility is on (which needs
  * the interpreter's single step): settle the engine. --jit yields to such a
  * facility and to a host without a code generator, saying so; the predecoded
- * tier, being the default, yields to both silently. */
+ * tier, being the default, yields to the facility silently, and stays on under
+ * the JIT, for which it runs what is not worth translating yet. */
 void engine_settle(bool per_insn);
 
 /* The engine options' help entries, for each mode's OPTIONS table. */
@@ -98,7 +99,11 @@ void engine_settle(bool per_insn);
 #define HELP_ENV_TUNE \
     {"ARM64EMU_JIT_MB=N", "JIT code-cache size in MiB, per guest CPU (per " \
         "guest thread in chroot mode). Default 32, clamped to 1-128 (1-32 on " \
-        "ARM32 hosts)."}
+        "ARM32 hosts)."}, \
+    {"ARM64EMU_JIT_WARM=N", "How often --jit has to come to a piece of code " \
+        "to translate it; until then the predecoded tier runs it. Default 16, " \
+        "0-255; 0 translates everything at first sight, as does " \
+        "--no-predecode."}
 #define HELP_ENV_STEP_DIAG \
     {"ARM64EMU_PROF=1", "Hot-PC profiler: the 25 hottest PCs, printed when " \
         "the run ends -- in boot mode at exit and on SIGINT/SIGTERM; in " \

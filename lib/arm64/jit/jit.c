@@ -8,7 +8,9 @@
  * Translation unit is a basic block (ends at any branch/system instruction,
  * capped, never crossing a 4 KB guest page). Anything not translated inline
  * is a call to jit_exec1 -> exec_a64, so semantics are the interpreter's by
- * construction.
+ * construction. Code is translated once it has run a few times (run_cold);
+ * until then the predecoded tier has it. Both keep all of the guest's state in
+ * the CPU between two blocks, which is where one hands over to the other.
  *
  * Coherence:
  *  - Block identity: the lookup key is (pc << 3 | ctx) -- EL0, the MMU, the
@@ -61,6 +63,7 @@
 #include "esr.h"
 #include "predecode.h"
 #include "jit_priv.h"
+#include "pdrun.h"
 #include "ir.h"
 
 int g_jit;                          /* set by the program's command line */
@@ -581,6 +584,7 @@ static void jit_unlink_block(JitEnv *env, JBlock *b) {
     b->in_head = ~0u;
     u32 jci = jcache_index(b->pc);
     if (env->jcache[jci].code == b->code) jcache_empty(env, jci);
+    if (env->c->eng.heat) *heat_of(env->c, b->pc) = 0;     /* other code now */
 }
 
 static void drop_page(JitEnv *env, u64 page) {
@@ -621,6 +625,7 @@ void jit_drop_range(CPU *c, u64 first, u64 npages) {
 }
 
 void jit_flush(CPU *c) {
+    if (c->eng.heat) memset(c->eng.heat, 0, HEAT_SIZE);
     JitEnv *env = c->eng.jit;
     if (!env || !env->active) return;
     jit_flush_all(env);
@@ -628,6 +633,8 @@ void jit_flush(CPU *c) {
 }
 
 void jit_cpu_release(CPU *c) {
+    free(c->eng.heat);
+    c->eng.heat = NULL;
     JitEnv *env = c->eng.jit;
     if (!env) return;
     if (jstat_on()) jstat_merge(env);
@@ -641,6 +648,9 @@ void jit_cpu_release(CPU *c) {
 }
 
 void jit_cpu_forked(CPU *c) {
+    /* Nor what the parent had found worth translating: most children have
+     * little to do before they run another program. */
+    if (c->eng.heat) memset(c->eng.heat, 0, HEAT_SIZE);
     JitEnv *env = c->eng.jit;
     if (env) {
         __atomic_store_n(&c->eng.jit, NULL, __ATOMIC_RELEASE);
@@ -880,9 +890,43 @@ static int resolve_code_page(CPU *c, u64 pc, const u8 **host, u64 *page) {
     return 1;
 }
 
+/* <prefix>JIT_WARM=N: how often code is come to before it is translated; until
+ * then the predecoded tier runs it (pdrun.h, "heat"). 0 translates everything
+ * at first sight, as does a program that has that tier turned off. */
+#define JIT_WARM_DEFAULT 16
+static unsigned jit_warm(void) {
+    static int v = -1;
+    int n = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (UNLIKELY(n < 0)) {
+        const char *s = arm64_getenv("JIT_WARM");
+        n = !g_pd ? 0 : s ? atoi(s) : JIT_WARM_DEFAULT;
+        n = n < 0 ? 0 : n > 255 ? 255 : n;
+        __atomic_store_n(&v, n, __ATOMIC_RELAXED);
+    }
+    return (unsigned)n;
+}
+
+/* Run what is cold from c->pc on, if that is. False, and nothing done, where it
+ * is to be translated. */
+static bool run_cold(CPU *c, u64 deadline, unsigned warm) {
+    if (UNLIKELY(!c->eng.heat) && !(c->eng.heat = calloc(HEAT_SIZE, 1)))
+        return false;
+    if (heat_hot(c, c->pc, warm)) return false;
+    pd_run_warm(c, deadline, warm);
+    return true;
+}
+
 void jit_run(CPU *c, u64 deadline) {
     JitEnv *env = c->eng.jit;
+    const unsigned warm = jit_warm();
     if (UNLIKELY(!env)) {
+        /* No code cache and no tables before there is something to put in
+         * them: a process or a thread that is soon gone never has them. */
+        if (warm)
+            do {
+                if (cpu_attn_pending(c) || cpu_irq_pending(c) || c->icount >= deadline)
+                    return;
+            } while (run_cold(c, deadline, warm));
         env = jit_env_new(c);
         if (!env) {
             /* No code cache (W^X denial), or the program refused it. Either
@@ -1013,6 +1057,10 @@ void jit_run(CPU *c, u64 deadline) {
         env->dtlb_ctxgen = c->eng.genbits | (ctx & 3);
         u64 tag = jit_tag(pc, ctx);
         JBlock *b = jit_lookup(env, tag, hp);
+        if (!b && warm && run_cold(c, deadline, warm)) {
+            prev = NULL;
+            continue;
+        }
         if (!b) {
             b = jit_translate(env, c, pc, tag, hp, page);
             if (UNLIKELY(env->flush_count != flush_seen)) {

@@ -212,7 +212,7 @@ The generic timer and PL031 RTC follow the host wall clock by default. Set
 `ARM64EMU_RTCLOCK=0` to switch both to a deterministic instruction-count clock and a
 fixed RTC epoch, giving a bit-for-bit reproducible boot — the mode the test gates
 (`make test-arm64emu-boot`, `test-arm64emu-boot-pd`, `test-arm64emu-boot-jit`,
-`fuzz-arm64emu`) pin for cross-engine comparison.
+`test-arm64emu-boot-jit-warm`, `fuzz-arm64emu`) pin for cross-engine comparison.
 
 ### What is implemented
 
@@ -867,11 +867,14 @@ mode's Linux-boot workload. See [pd.md](pd.md).
 
 An opt-in basic-block JIT translates guest code to host x86-64, AArch64, i686
 or ARM32 code: **~500 MIPS (≈12×)** on boot mode's Linux-boot workload, >99.9%
-of instructions native in steady state. The interpreter stays the reference —
+of instructions native in steady state. Code starts in the predecoded tier and is
+translated once it has been come to a few times (`ARM64EMU_JIT_WARM`), so that
+what a program runs once costs no translation. The interpreter stays the reference —
 `make test-arm64emu-boot-jit` requires byte-identical CPU state between the
 engines on a deterministic-clock boot (`ARM64EMU_RTCLOCK=0`, which the gate
 pins), and chroot mode's `make test-arm64emu-chroot-jit` runs its whole
-differential suite under it. Design, coherence with each mode's memory (SMC
+differential suite under it, both with all code translated; the suites of the
+same names with `-warm` run it as a user has it. Design, coherence with each mode's memory (SMC
 store-tracking, block/context keying, IRQ safepoints in a full system; munmap
 and IC IVAU in user space) and debug knobs: [jit.md](jit.md) and
 [chroot/jit.md](chroot/jit.md).
@@ -932,6 +935,8 @@ lib/arm64/        the AArch64 emulation both modes run:
                   run concurrently)
   predecode.{h,c} the pre-decode classifier (word -> PDEnt) both faster tiers use
   pdrun.{h,c}     the predecoded tier, the default direct-threaded engine
+  pdwarm.c        the same built once more for the JIT, counting what it runs:
+                  code is translated once it has been come to often enough
   jit/            the JIT: jit.c (the runtime: per-CPU code cache, block
                   chaining, jump cache, invalidation by page, W^X/memfd
                   fallback), ir.h, frontend.c (per-block decode -> linear IR ->

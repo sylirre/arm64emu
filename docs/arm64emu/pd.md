@@ -3,7 +3,8 @@
 The **predecoded tier** is a direct-threaded acceleration of the **interpreter**
 path (the portable, non-JIT engine). It is the **default** engine; `--no-predecode`
 opts out to the plain `cpu_step` interpreter, which remains the correctness
-reference. `--jit`, where a native backend is available, supersedes it.
+reference. `--jit`, where a native backend is available, supersedes it, but for
+code that runs a few times: that is this tier's there too (below, "For the JIT").
 
 ## What it does
 
@@ -70,6 +71,17 @@ knows of neither, and would drop a load into XZR, and make the two halves of a
 pair in either order: `mem.h` ("the bytes of an access") has what keeps it from
 that, for `decode.c`'s accesses too.
 
+## For the JIT
+
+`pd_run_warm` (`lib/arm64/pdwarm.c`) is the same source compiled once more, with
+`PD_WARM`: the tier `--jit` runs code in before it translates it. Where a block
+of the JIT's would start (a taken branch's target, what follows a branch, a page's
+start) it counts the arrival, in a byte of a table indexed by the pc
+(`c->eng.heat`), and returns with the pc there once it has been come to
+`ARM64EMU_JIT_WARM` times; `jit_run` translates it and goes on in generated code
+([jit.md](jit.md), "Warm-up"). It is a second function, and not a test in the first,
+so that the default engine pays nothing for it.
+
 ## Why this works where a per-PC cache didn't
 
 An earlier per-PC cache of the resolved group-handler *function pointer*
@@ -104,7 +116,7 @@ moved the jumps of some handler used to show as a few percent, either way.
 
 `--jit` remains faster (~500 MIPS) where a native backend is available; the
 predecoded tier is the win for the portable path (and hosts without a JIT
-backend). `--jit` supersedes it when given.
+backend).
 
 ## Correctness / determinism
 

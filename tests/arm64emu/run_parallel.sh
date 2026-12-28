@@ -84,11 +84,13 @@ chroot-android-sim  chroot  arm64emu_asim
 chroot32            chroot  arm64emu32
 chroot              chroot  arm64emu
 chroot-jit          chroot  arm64emu
+chroot-jit-warm     chroot  arm64emu
 fuzz                boot    arm64emu
 boot-jit-a64        boot    arm64emu-a64
 boot                boot    arm64emu
 boot-pd             boot    arm64emu
 boot-jit            boot    arm64emu
+boot-jit-warm       boot    arm64emu
 embed               boot    arm64emu-embed
 EOF
 target() { if [ "$1" = fuzz ]; then echo fuzz-arm64emu; else echo "test-arm64emu-$1"; fi; }

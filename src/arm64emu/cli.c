@@ -246,5 +246,5 @@ void engine_settle(bool per_insn) {
                         "using the interpreter\n");
         g_jit = 0;
     }
-    if (g_pd && (g_jit || per_insn)) g_pd = 0;
+    if (per_insn) g_pd = 0;     /* the JIT leaves it on, for what is cold */
 }

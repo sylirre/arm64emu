@@ -27,7 +27,7 @@ cflags=$(grep -m1 -o 'BUILDFLAGS:[^*]*' tests/arm64emu/chroot/fpconsist.c | sed 
     fi
     echo "FAIL build fpconsist"; want_done 1; }
 a=$("$EMU" chroot / build/tests/arm64emu/chroot/fpconsist.bin) || { echo "FAIL fpconsist (interp rc=$?)"; want_done 1; }
-b=$("$EMU" chroot --jit / build/tests/arm64emu/chroot/fpconsist.bin) || { echo "FAIL fpconsist (jit rc=$?)"; want_done 1; }
+b=$(ARM64EMU_JIT_WARM=0 "$EMU" chroot --jit / build/tests/arm64emu/chroot/fpconsist.bin) || { echo "FAIL fpconsist (jit rc=$?)"; want_done 1; }
 if [ "$a" = "$b" ]; then
     echo "PASS fpconsist (jit == interpreter: $a)"
 else

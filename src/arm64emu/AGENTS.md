@@ -136,14 +136,18 @@ lib/arm64/                the AArch64 emulation both modes run (compiled once
                           predecoded tier's and the JIT frontend's decoder
   pdrun.h, pdrun.c        pd_run, the default computed-goto tier over the
                           CPU's decode cache of PDEnts (pinned to -O2 here)
+  pdwarm.c                pd_run_warm, the same source built once more for the
+                          JIT: it counts what it runs and stops at code come to
+                          often enough to be translated
   jit/                    the JIT (--jit, off by default):
     jit.h                 public interface: jit_run, the program's uses of a
                           CPU's JIT, and the JitCoherence it supplies
     jit_priv.h            internals shared by the runtime, the backends and
                           the program's hooks: JitEnv, the block tables
     jit.c                 the runtime: per-CPU code cache, block tables,
-                          dispatch loop, chaining, jump cache, memory slow
-                          paths, the <prefix>JIT_* knobs (ARM64EMU_JIT_* here)
+                          dispatch loop, chaining, jump cache, warm-up, memory
+                          slow paths, the <prefix>JIT_* knobs (ARM64EMU_JIT_*
+                          here)
     ir.h                  the IR: op set, virtual registers, block layout
     frontend.c            basic-block discovery + PDEnt -> IR translation
                           (guest-shaped concerns are all resolved here)
@@ -519,12 +523,13 @@ Basic testing which enough for most cases to ensure no regressions:
 
 * `make test-arm64emu-boot`: asm base suite, predecoded tier disabled
 * `make test-arm64emu-boot-pd`: asm suite on the default predecoded tier
-* `make test-arm64emu-boot-jit`: asm suite under JIT mode
+* `make test-arm64emu-boot-jit`: asm suite under JIT mode, all code translated at first sight (`ARM64EMU_JIT_WARM=0`)
+* `make test-arm64emu-boot-jit-warm`: the same with the JIT's warm-up, as a user has it: code starts in the predecoded tier and passes to translations
 
 Extras:
 
 * `make test-arm64emu-boot-pd-full`: the above plus run_bootlog_gate.sh (full 1.6B-insn boot log diff)
-* `make test-arm64emu-boot-jit-full`: same as previous but under JIT
+* `make test-arm64emu-boot-jit-full`: same as previous but under JIT, with and without its warm-up
 * `make fuzz-arm64emu`: 200 random-block seeds across interpreter/pd/jit/jit-slowmem/nofuse/novra, on an x86-64 host also `ARM64EMU_JIT_SSE=2`
 * `make test-arm64emu-boot-jit-a64`: cross-builds a static-PIE aarch64 binary (clang+lld) and runs the JIT suite under qemu-aarch64
 * `make test-arm64emu-embed`: builds the `-DANDROID_JNI` embedded configuration (`arm64emu_main`, `_exit` on fatal paths) behind a stub main and runs the asm suite against it
@@ -538,9 +543,10 @@ and initrd (`ARM64EMU_KERNEL`, `ARM64EMU_INITRD`; default `$HOME/Image.gz`,
 Basic testing which enough for most cases to ensure no regressions:
 
 * `make test-arm64emu-chroot`: full suite vs the oracle, interpreter mode.
-* `make test-arm64emu-chroot-jit`: FP jit-vs-interpreter consistency + entire suite with --jit.
+* `make test-arm64emu-chroot-jit`: FP jit-vs-interpreter consistency + entire suite with --jit, all code translated at first sight (`ARM64EMU_JIT_WARM=0`): what a test runs a few times is translated code too.
+* `make test-arm64emu-chroot-jit-warm`: the suite with --jit as a user has it, code starting in the predecoded tier.
 * `make test-arm64emu-chroot32`: suite against the 32-bit ILP32-host build (skips, with the reason named, where the host has no runnable 32-bit toolchain).
-* `make test-arm64emu-chroot32-jit`: the same build with `--jit` — the gate for the 32-bit code generators (and, where there is none yet, for the interpreter fallback).
+* `make test-arm64emu-chroot32-jit`: the same build with `--jit`, at first sight as well — the gate for the 32-bit code generators (and, where there is none yet, for the interpreter fallback).
 
 The oracle is `qemu-aarch64`, or on an AArch64 host the CPU itself when qemu
 is not installed; `ARM64EMU_ORACLE=qemu|native|recorded` pins it and `ARM64EMU_CC`
@@ -687,4 +693,5 @@ are what a session is debugged with:
 Tuning:
 
 * `ARM64EMU_JIT_MB`: JIT code-cache size in MiB per guest CPU — per guest thread in chroot mode (default 32, clamped 1–128; 1–32 on ARM32 hosts).
+* `ARM64EMU_JIT_WARM=N`: how often the JIT has to come to a piece of code to translate it (default 16, 0–255); until then the predecoded tier runs it. 0 translates everything at first sight, and so does `--no-predecode`: what to set when looking for a codegen bug in code that runs a few times.
 * `XDG_RUNTIME_DIR`, `TMPDIR`: first writable one holds the backing directories of emulated tmpfs mounts (removed when the session ends; a session killed before it could clean up is swept by the next one), plus the --shared-proc *fallback* registry file and the System V shm segment backings when the diskless broker (memfd) is unavailable and /dev/shm isn't writable (Termux). The shm backings are unlinked the moment they are created (the broker hands attachers the descriptor, never a name), so only the registry file has one — and it is refused unless it is a regular file owned by this user that nobody else can reach.

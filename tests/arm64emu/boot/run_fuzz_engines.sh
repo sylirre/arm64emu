@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Sylirre
-# Cross-engine differential fuzzing: random instruction blocks over the JIT's
-# inlined surface (tests/arm64emu/boot/scripts/fuzz_gen.c), each image run under the plain
+# Cross-engine differential fuzzing: random instruction blocks over what the
+# JIT makes code of itself (tests/arm64emu/boot/scripts/fuzz_gen.c), each image run under the plain
 # interpreter, the predecoded tier, --jit, --jit with the memory/fusing/V-cache machinery
 # individually disabled, and on an x86-64 host --jit with the code its oldest CPUs get
 # (jit_sse2). The blocks are fault-free and device-free, so every
@@ -49,7 +49,8 @@ run_cfg() { # $1=cfg $2=bin $3=outprefix
         jit_novra)   flags=--jit; envs="ARM64EMU_JIT_NOVRA=1" ;;
         jit_sse2)    flags=--jit; envs="ARM64EMU_JIT_SSE=2" ;;
     esac
-    timeout -k 5 "$ARM64EMU_TIMEOUT" env $envs ${ARM64EMU_RUNNER:-} "$EMU" boot $flags --bin "$2@0x40000000" \
+    # A block runs once: --jit is to translate it all the same.
+    timeout -k 5 "$ARM64EMU_TIMEOUT" env ARM64EMU_JIT_WARM=0 $envs ${ARM64EMU_RUNNER:-} "$EMU" boot $flags --bin "$2@0x40000000" \
         --max-insn "${MAXI_OVERRIDE:-200000}" \
         </dev/null >"$3.out" 2>"$3.err"
 }

@@ -113,7 +113,7 @@ $(OBJDIR)/arm64/native/%.o: %.c $(LIB_ARM64_CFG)
 	$(CC) $(LIB_ARM64_FLAGS) $(LIB_ARM64_PIN) $(DEPFLAGS) -c -o $@ $<
 # The predecoded tier's computed-goto dispatch regresses ~20% under -O3 and
 # LTO (the survey below): its TU stays at plain -O2 whatever CFLAGS asks.
-LIB_ARM64_PINNED := lib/arm64/pdrun.o
+LIB_ARM64_PINNED := lib/arm64/pdrun.o lib/arm64/pdwarm.o
 $(addprefix $(OBJDIR)/arm64/native/,$(LIB_ARM64_PINNED)): LIB_ARM64_PIN := -O2 -fno-lto
 
 -include $(LIB_ARM64_OBJ:.o=.d)
@@ -433,7 +433,7 @@ arm64emu_a64_buildable = command -v clang >/dev/null 2>&1 && [ -e $(ARM64EMU_A64
 
 # ---- arm64emu, boot mode ----
 
-.PHONY: test-arm64emu-boot test-arm64emu-boot-pd test-arm64emu-boot-jit \
+.PHONY: test-arm64emu-boot test-arm64emu-boot-pd test-arm64emu-boot-jit test-arm64emu-boot-jit-warm \
         test-arm64emu-boot-jit-full test-arm64emu-boot-pd-full test-arm64emu-boot-jit-a64 \
         test-arm64emu-embed fuzz-arm64emu
 
@@ -452,15 +452,24 @@ test-arm64emu-boot-pd:
 	@tests/arm64emu/boot/run_pd_consist.sh
 
 # The asm tests under --jit, then interpreter-vs-jit consistency on a
-# deterministic firmware+Linux boot (byte-identical state checkpoints).
+# deterministic firmware+Linux boot (byte-identical state checkpoints). What is
+# asked is what the translator makes of the code, so all of it is translated at
+# first sight: a test runs most of its own once. The -warm suite is the same
+# with the warm-up --jit has (ARM64EMU_JIT_WARM), code passing between the
+# predecoded tier and the JIT as it does for a user.
 test-arm64emu-boot-jit:
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
+	@ARM64EMU_JIT_WARM=0 ARM64EMU_EMU_FLAGS=--jit tests/arm64emu/boot/run_tests.sh
+	@ARM64EMU_JIT_WARM=0 tests/arm64emu/boot/run_jit_consist.sh
+test-arm64emu-boot-jit-warm:
 	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	@ARM64EMU_EMU_FLAGS=--jit tests/arm64emu/boot/run_tests.sh
 	@tests/arm64emu/boot/run_jit_consist.sh
 
 # The suites plus the full-boot log gate (docs/arm64emu/jit.md: mandatory for
-# frontend changes — the consistency checkpoints all sit inside the UEFI phase).
-test-arm64emu-boot-jit-full: test-arm64emu-boot-jit
+# frontend changes — the consistency checkpoints all sit inside the UEFI phase),
+# which boots with and without the warm-up.
+test-arm64emu-boot-jit-full: test-arm64emu-boot-jit test-arm64emu-boot-jit-warm
 	@tests/arm64emu/boot/run_bootlog_gate.sh --jit
 test-arm64emu-boot-pd-full: test-arm64emu-boot-pd
 	@tests/arm64emu/boot/run_bootlog_gate.sh --pd
@@ -481,8 +490,8 @@ fuzz-arm64emu:
 	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	@tests/arm64emu/boot/run_fuzz_engines.sh
 else
-test-arm64emu-boot test-arm64emu-boot-pd test-arm64emu-boot-jit test-arm64emu-boot-jit-full \
-test-arm64emu-boot-pd-full test-arm64emu-embed fuzz-arm64emu:
+test-arm64emu-boot test-arm64emu-boot-pd test-arm64emu-boot-jit test-arm64emu-boot-jit-warm \
+test-arm64emu-boot-jit-full test-arm64emu-boot-pd-full test-arm64emu-embed fuzz-arm64emu:
 	@echo "SKIP $@: boot mode needs a 64-bit host compiler ($(CC))"
 endif
 
@@ -492,10 +501,9 @@ test-arm64emu-boot-jit-a64:
 	@command -v qemu-aarch64 >/dev/null 2>&1 && $(arm64emu_a64_buildable) \
 	    || { echo "SKIP: qemu-aarch64 / clang / aarch64 cross libc missing"; exit 0; }; \
 	$(MAKE) --no-print-directory $(call suite_needs,arm64emu-a64) && \
-	ARM64EMU_RUNNER=qemu-aarch64 ARM64EMU_EMU=$(CURDIR)/$(BUILD)/arm64emu-a64 ARM64EMU_EMU_FLAGS=--jit \
-	    tests/arm64emu/boot/run_tests.sh && \
-	ARM64EMU_RUNNER=qemu-aarch64 ARM64EMU_EMU=$(CURDIR)/$(BUILD)/arm64emu-a64 ARM64EMU_POINTS=4000000 \
-	    tests/arm64emu/boot/run_jit_consist.sh
+	export ARM64EMU_RUNNER=qemu-aarch64 ARM64EMU_EMU=$(CURDIR)/$(BUILD)/arm64emu-a64 ARM64EMU_JIT_WARM=0 && \
+	ARM64EMU_EMU_FLAGS=--jit tests/arm64emu/boot/run_tests.sh && \
+	ARM64EMU_POINTS=4000000 tests/arm64emu/boot/run_jit_consist.sh
 
 # ---- arm64emu, chroot mode ----
 #
@@ -509,7 +517,7 @@ test-arm64emu-boot-jit-a64:
 # `EMU chroot [options] <rootfs> <program>`. A wrapper standing in for it
 # (--jit, the seccomp filter) passes the mode word on, its options after it.
 
-.PHONY: test-arm64emu-chroot test-arm64emu-chroot-jit test-arm64emu-chroot32 \
+.PHONY: test-arm64emu-chroot test-arm64emu-chroot-jit test-arm64emu-chroot-jit-warm test-arm64emu-chroot32 \
         test-arm64emu-chroot32-jit test-arm64emu-chroot-android-sim \
         test-arm64emu-chroot-seccomp test-arm64emu-chroot-pack test-arm64emu-chroot-env \
         test-arm64emu-chroot-native
@@ -526,9 +534,11 @@ test-arm64emu-chroot:
 	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	bash tests/arm64emu/chroot/run_tests.sh $(BUILD)/arm64emu
 
-# $(call arm64emu_jit_wrapper,EMU,SCRIPT): SCRIPT runs EMU with --jit.
+# $(call arm64emu_jit_wrapper,EMU,SCRIPT,WARM): SCRIPT runs EMU with --jit, and
+# with ARM64EMU_JIT_WARM=WARM, if that is given, where the environment has none.
 arm64emu_jit_wrapper = mkdir -p $(ARM64EMU_CHROOT_TESTS); \
-	printf '\#!%s\nm=$$1; shift; exec %s "$$m" --jit "$$@"\n' "$$(command -v sh)" \
+	printf '\#!%s\n%sm=$$1; shift; exec %s "$$m" --jit "$$@"\n' "$$(command -v sh)" \
+	    '$(if $(3),export ARM64EMU_JIT_WARM="$${ARM64EMU_JIT_WARM-$(3)}"; )' \
 	    "$(CURDIR)/$(1)" > $(2); \
 	chmod +x $(2)
 
@@ -537,11 +547,17 @@ arm64emu_jit_wrapper = mkdir -p $(ARM64EMU_CHROOT_TESTS); \
 # Random-input FP consistency (jit vs interpreter, same host) runs first — the
 # FP corner semantics are host-C by design and have no external oracle. On an
 # AArch64 host this is also the only thing that ever executes backend_a64.c.
+# As in test-arm64emu-boot-jit, everything is translated at first sight, and the
+# -warm suite has the warm-up --jit has.
 test-arm64emu-chroot-jit:
 	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
 	sh tests/arm64emu/chroot/run_consist.sh $(BUILD)/arm64emu
-	$(call arm64emu_jit_wrapper,$(BUILD)/arm64emu,$(ARM64EMU_CHROOT_TESTS)/jit_emu.sh)
+	$(call arm64emu_jit_wrapper,$(BUILD)/arm64emu,$(ARM64EMU_CHROOT_TESTS)/jit_emu.sh,0)
 	bash tests/arm64emu/chroot/run_tests.sh $(ARM64EMU_CHROOT_TESTS)/jit_emu.sh
+test-arm64emu-chroot-jit-warm:
+	@$(MAKE) --no-print-directory $(call suite_needs,arm64emu)
+	$(call arm64emu_jit_wrapper,$(BUILD)/arm64emu,$(ARM64EMU_CHROOT_TESTS)/jitwarm_emu.sh)
+	bash tests/arm64emu/chroot/run_tests.sh $(ARM64EMU_CHROOT_TESTS)/jitwarm_emu.sh
 
 # The ILP32-host build needs a 32-bit toolchain for THIS host *and* a 32-bit
 # runtime able to execute what it produces: gcc -m32 plus multilib on x86-64,
@@ -576,7 +592,7 @@ test-arm64emu-chroot32-jit:
 	    set -e; \
 	    $(MAKE) --no-print-directory $(call suite_needs,arm64emu32); \
 	    sh tests/arm64emu/chroot/run_consist.sh $(BUILD)/arm64emu32; \
-	    $(call arm64emu_jit_wrapper,$(BUILD)/arm64emu32,$(ARM64EMU_CHROOT_TESTS)/jit32_emu.sh); \
+	    $(call arm64emu_jit_wrapper,$(BUILD)/arm64emu32,$(ARM64EMU_CHROOT_TESTS)/jit32_emu.sh,0); \
 	    ARM64EMU_EMU_CC="$(ARM64EMU_M32CC)" ARM64EMU_EMU_CFLAGS="$(ARM64EMU_ILP32_FLAGS)" \
 	      bash tests/arm64emu/chroot/run_tests.sh $(ARM64EMU_CHROOT_TESTS)/jit32_emu.sh; \
 	else \
@@ -689,13 +705,15 @@ help:
 	@echo '  test                     the main suites: boot, chroot, chroot-native'
 	@echo '  test-arm64emu-boot       boot mode: asm suite, plain interpreter'
 	@echo '  test-arm64emu-boot-pd    predecoded tier + consistency'
-	@echo '  test-arm64emu-boot-jit   --jit + consistency'
+	@echo '  test-arm64emu-boot-jit   --jit + consistency, all code translated at first sight'
+	@echo '  test-arm64emu-boot-jit-warm  the same with the warm-up --jit has'
 	@echo '  test-arm64emu-boot-{pd,jit}-full  the same plus the full-boot log gate'
 	@echo '  test-arm64emu-boot-jit-a64  AArch64 JIT backend under qemu-user'
 	@echo '  test-arm64emu-embed      the embedded configuration'
 	@echo '  fuzz-arm64emu            cross-engine differential fuzzing'
 	@echo '  test-arm64emu-chroot     chroot mode: differential suite, interpreter'
-	@echo '  test-arm64emu-chroot-jit FP consistency + suite with --jit'
+	@echo '  test-arm64emu-chroot-jit FP consistency + suite with --jit, as above'
+	@echo '  test-arm64emu-chroot-jit-warm  the suite with the warm-up --jit has'
 	@echo '  test-arm64emu-chroot32[-jit]  the same on the ILP32-host build'
 	@echo '  test-arm64emu-chroot-android-sim  Android-behavior build'
 	@echo '  test-arm64emu-chroot-seccomp  suite under an Android-Oreo seccomp filter'

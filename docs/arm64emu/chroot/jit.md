@@ -46,7 +46,8 @@ size (default 32, max 128).
 
 ## Architecture
 
-**Pipeline.** For each guest basic block, on first execution:
+**Pipeline.** For each guest basic block, once it has been come to a few times
+(the predecoded tier has it until then: [../jit.md](../jit.md), "Warm-up"):
 `mem_ifetch` → `pd_fill` (the predecode classifier, reused as the JIT's
 decoder) → a small linear IR (`lib/arm64/jit/ir.h`) → one backward liveness pass
 (dead-flag elimination, producer/consumer flag fusion) → single-pass emission
@@ -71,7 +72,7 @@ stop at the limit exactly.
 
 **Per-thread everything.** Each guest thread runs its own CPU, and each CPU has
 its own `JitEnv` (`c->eng.jit`): code cache, block table, chain-edge list, jump
-cache, and D-TLB view. There are no locks in
+cache, and D-TLB view, from its first translation on. There are no locks in
 the JIT runtime and generated code is never written by another thread. This
 mirrors the interpreter's per-CPU decode cache / D-TLB design; the cost is
 that a heavily-threaded guest re-translates hot code per thread.
@@ -377,6 +378,11 @@ flushed with `__builtin___clear_cache` (both views when dual-mapped).
 
 ## Testing
 
+- Most of what a test does it does a few times, which the warm-up would leave to
+  the predecoded tier. So the suites that are to find a wrong translation run
+  with `ARM64EMU_JIT_WARM=0`, everything translated at first sight, and so does
+  `insnfuzz` in any suite; `make test-arm64emu-chroot-jit-warm` is the
+  suite with `--jit` as a user has it, for what passes between the engines.
 - `make test-arm64emu-chroot-jit` first runs `tests/arm64emu/chroot/run_consist.sh` (random-input FP
   consistency, jit vs. interpreter on the same host — the FP corner semantics
   are host-C by design and have no qemu oracle), then the entire differential
@@ -428,9 +434,12 @@ Debug/bisection knobs (all off by default):
   class. The raw-word `fe_*` families (atomics, FP/SIMD, load/store extras,
   bitfields, LD1, RBIT, ADC/SBC) are gated by pseudo-ids just above `PD_NOPS_`
   in that same order.
-- `ARM64EMU_JIT_SLOWMEM=1` forces every inline memory op (and fused run) down its
-  slow helper branch — it separates fast-path codegen bugs from the surrounding
-  register-sync machinery.
+- `ARM64EMU_JIT_WARM=0` translates everything at first sight: a bug in the code of
+  something that runs a few times shows only then. If a failure goes away with it,
+  it is in what passes between the engines.
+- `ARM64EMU_JIT_SLOWMEM=1` has the runtime do every inline memory op (and run) — it
+  separates bugs of the inline probe and access from those of the sites, that is of
+  what is said to be in which register.
 - `ARM64EMU_JIT_NOVRA=1` disables the V-register cache (recipes load/store `c->v[]`
   per op); `ARM64EMU_JIT_NOFUSE=1` disables D-TLB probe sharing; `ARM64EMU_JIT_NOFP16=1`
   (AArch64) forces the half-precision surface through the interpreter helper;

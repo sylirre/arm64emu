@@ -52,13 +52,17 @@ static unsigned long g_jit_inval_gen = 1;
  * back to the interpreter is slow; running the wrong instructions is not a
  * trade we get to make. */
 static int va_attach(CPU *c, JitEnv *env) {
-    (void)c;
     int ok = -1;
     env->mode_gen = __atomic_load_n(&g_jit_inval_gen, __ATOMIC_ACQUIRE);
     as_lock();
     for (int i = 0; i < JIT_ENVS_MAX; i++) {
         if (!g_jit_envs[i]) { g_jit_envs[i] = env; ok = 0; break; }
     }
+    /* The thread has been running guest code without one, warming up
+     * (jit_run), and nobody could tell it of a mapping changed since it last
+     * looked: its D-TLB and its page of code are the old one's. */
+    if (__atomic_load_n(c->eng.gen_src, __ATOMIC_RELAXED) != c->eng.gen)
+        env->interrupt = 1;
     as_unlock();
     return ok;
 }

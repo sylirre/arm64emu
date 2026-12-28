@@ -87,6 +87,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make test-arm64emu-boot-jit
 
+      - name: JIT with its warm-up
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: make test-arm64emu-boot-jit-warm
+
       - name: Embedded configuration
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make test-arm64emu-embed
@@ -111,6 +115,7 @@ jobs:
           - { what: 'interpreter, Android seccomp', suite: test-arm64emu-chroot-seccomp, program: arm64emu }
           - { what: 'interpreter, 32-bit', suite: test-arm64emu-chroot32, program: arm64emu32, m32: true }
           - { what: JIT, suite: test-arm64emu-chroot-jit, program: arm64emu }
+          - { what: 'JIT with its warm-up', suite: test-arm64emu-chroot-jit-warm, program: arm64emu }
           # The i686 code generator is compiled in by host #ifdef, so this one
           # is the only thing anywhere that EXECUTES backend_x86_32.c: the
           # AArch64 runner's 32-bit build is armhf, whose CPU cannot run
@@ -232,6 +237,7 @@ jobs:
           - { what: 'interpreter, native oracle', suite: test-arm64emu-chroot }
           - { what: 'interpreter, Android seccomp', suite: test-arm64emu-chroot-seccomp }
           - { what: JIT, suite: test-arm64emu-chroot-jit }
+          - { what: 'JIT with its warm-up', suite: test-arm64emu-chroot-jit-warm }
     steps:
       - uses: actions/checkout@v7
 

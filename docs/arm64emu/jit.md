@@ -7,8 +7,10 @@ Opt-in, off by default. Translates guest basic blocks to host native code
 (x86-64 first-class; the AArch64 backend passes the full suite and
 byte-identical consistency checkpoints under qemu-user emulation —
 `make test-arm64emu-boot-jit-a64` — but has not run on real ARM hardware).
-The interpreter remains the default execution mode and the reference
-semantics: anything the translator does not handle inline executes by
+What has not run a few times yet is not translated: the predecoded tier, the
+default without `--jit`, has it until then ("Warm-up", below).
+The interpreter remains the reference semantics: anything the translator does
+not handle inline executes by
 calling `exec_a64`, and `make test-arm64emu-boot-jit` requires interpreter-vs-JIT
 byte-identical CPU state on a deterministic-clock boot (`ARM64EMU_RTCLOCK=0`, which
 the gate pins; the runtime default is now the host wall clock).
@@ -55,6 +57,32 @@ instruction expands to at most `IR_MAX_OPS_PER_INSN` IR ops (`ir.h`), and
 `IRO_JMP` before translating another instruction. The bound is derived from
 `DCZVA_STORES`, the same constant the DC ZVA expansion counts with, because
 DC ZVA is the outlier that broke the original guessed reserve of 8.
+
+## Warm-up
+
+Translating a block costs what some twenty runs of it in the predecoded tier
+do, and much of a program does not run that often: a quarter of the blocks of an
+`npm --version` run once and half of them sixteen times or fewer, in the children
+of a shell script three quarters. So
+`jit_run` hands code it has no translation of to `pd_run_warm` (`run_cold`),
+which is `pd_run`'s source compiled a second time with a counter in it
+(`lib/arm64/pdwarm.c`): each arrival at the start of a block, which is any
+target of a branch, counts in `c->eng.heat`, and an arrival at one come to
+`ARM64EMU_JIT_WARM` times (16) returns, for `jit_run` to translate it. Both engines
+keep the whole of the guest's state in the CPU between two blocks, so there is
+nothing to convert; the FP state is synchronized with the host's on each side
+(`fpcr_host_sync`).
+
+- A CPU gets its code cache and tables with its first translation. A process or
+  a thread that is soon gone never has them.
+- The counters are 16384 bytes, a CPU's own, one for all code 64 KB apart: a
+  wrong count makes a translation come early, which costs what one costs.
+- What is rewritten is cold again: `jit_drop_range` clears the counters of the
+  blocks it drops, a flush and a fork all of them.
+- 0 translates everything at first sight, and so does `--no-predecode`, which
+  leaves no tier to warm up in. The suites and the fuzzers that look for a wrong
+  translation run that way (`test-arm64emu-*-jit`), as most of what a test does
+  it does a few times; the `-warm` ones have the hand-over to test.
 
 ## Full-system deltas
 
@@ -205,14 +233,15 @@ fault, and the block ends.
   instructions, past many timer IRQs) are byte-identical; a divergence
   there is a real bug, not this deviation.
 - **Where in a slice an interrupt is taken** depends on the translations: a
-  slice ends at a block's entry, a block whose host code exceeds its budget
+  slice ends at a block's entry, code that is cold is in the predecoded tier,
+  whose slices end elsewhere, a block whose host code exceeds its budget
   (`JIT_BLOCK_MAX_BYTES`) is cut in half, and a line that is up as the guest
   unmasks it is seen at once or at the slice's end, as that exit is chained or
   not. So two builds whose encodings differ in length, or one build at two
   sizes of the code cache, may print other timestamps from some point of a boot
-  on. To compare two encoders, take that away: with `JIT_INSN_MAX_BYTES` 256,
-  no thrash guard and no look at the raw lines in `jit_run`, a boot is the same
-  to the byte with either, at any cache size.
+  on. To compare two encoders, take that away: with `ARM64EMU_JIT_WARM=0`,
+  `JIT_INSN_MAX_BYTES` 256, no thrash guard and no look at the raw lines in
+  `jit_run`, a boot is the same to the byte with either, at any cache size.
 - **Same-page self-modification.** A store into the *currently running*
   block's page invalidates the page's translations but lets the stale
   tail run to the block end (≤128 instructions) — architecturally
@@ -227,6 +256,8 @@ fault, and the block ends.
 ## Knobs (debug/bisection, all off by default)
 
 - `ARM64EMU_JIT_MB=N` — code cache size (default 32, max 128).
+- `ARM64EMU_JIT_WARM=N` — how often code is come to before it is translated
+  (default 16, 0 = at first sight).
 - `ARM64EMU_JIT_STATS=1|/path` — rank instruction words still executed via the
   exec_a64 helper (what to inline next), plus a summary line of lifetime
   flushes / translations / dispatcher round trips.
@@ -245,22 +276,27 @@ fault, and the block ends.
 
 ## Verification
 
-`make test-arm64emu-boot-jit` runs the m1–m12 suite under `--jit` (the SIMD/crypto
+`make test-arm64emu-boot-jit` runs the asm suite under `--jit` with all of its
+code translated (`ARM64EMU_JIT_WARM=0`; the SIMD/crypto
 batteries were built as QEMU differentials, so they double as the FP
 oracle) and `tests/arm64emu/boot/run_jit_consist.sh`: the deterministic firmware+Linux
 boot (the harness pins `ARM64EMU_RTCLOCK=0`) stopped at 1M/4M/16M/64M/300M
 instructions, requiring byte-identical
 serial output *and* final CPU state between modes. Divergence playbook:
 binary-search `--max-insn` for the first divergent state (both modes are
-deterministic; beware hangs — use `timeout`), then `ARM64EMU_JIT_PDMAX` to
+deterministic; beware hangs — use `timeout`), `ARM64EMU_JIT_WARM=0` to have
+the warm-up out of it, then `ARM64EMU_JIT_PDMAX` to
 isolate the instruction class, `ARM64EMU_JIT_SLOWMEM/NOFUSE/NOVRA` to isolate
 machinery, `ARM64EMU_JIT_DUMP` + objdump to read the block. The full gates also
 include `net_smoke.sh` under `ARM64EMU_EMU_FLAGS=--jit` and an Alpine ISO boot to
-the login prompt.
+the login prompt. `make test-arm64emu-boot-jit-warm` is the same suite and
+checkpoints with the warm-up a user has.
 
 One gate is mandatory for any frontend change: the **full 1.6B-insn boot
 log compared against the interpreter's** — scripted as
-`tests/arm64emu/boot/run_bootlog_gate.sh` (`make test-arm64emu-boot-jit-full`; also takes `--pd`). It
+`tests/arm64emu/boot/run_bootlog_gate.sh` (`make test-arm64emu-boot-jit-full`: a boot
+all translated and one with the warm-up, each against the interpreter's; also
+takes `--pd`). It
 strips the `[ ts ]` printk prefixes and the clock-derived audit stamps;
 anything still differing fails the gate. The consistency
 checkpoints all sit inside the UEFI phase, and a translation bug in an

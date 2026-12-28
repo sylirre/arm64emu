@@ -120,6 +120,8 @@ typedef struct CpuEngine {
      * them along. */
     struct PDEnt *pd;
     struct JitEnv *jit;
+    u8 *heat;               /* how often code not translated yet was come to
+                             * (pdrun.h, "heat") */
     /* Where pd_run is (pdrun.c, "direct-threaded dispatch"): it keeps the pc
      * and the count of instructions in registers, and pd_sync makes c->pc,
      * c->cur_insn_pc and c->icount of these for whoever interrupts it. hp is

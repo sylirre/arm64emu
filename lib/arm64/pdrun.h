@@ -32,8 +32,10 @@
 #define PD_MASK (PD_SIZE - 1)
 
 extern int g_pd;                   /* the tier is on (default); the program
-                                    * turns it off on request, and for the JIT
-                                    * and the per-instruction diagnostics */
+                                    * turns it off on request, and for the
+                                    * per-instruction diagnostics. The JIT has
+                                    * it run what is cold, if it is on ("heat",
+                                    * below) */
 
 /* Run instructions back-to-back through the CPU's decode cache
  * (direct-threaded dispatch), the cache allocated on the first call (c->eng.pd).
@@ -43,6 +45,31 @@ extern int g_pd;                   /* the tier is on (default); the program
  * the code is not straight -- a taken branch, a page's end, an instruction
  * exec_a64 ran -- so within a page's worth of instructions. */
 void pd_run(CPU *c, u64 deadline);
+/* ---- heat ----
+ * Under the JIT the tier runs what is not worth a translation yet. In a large
+ * program a quarter of the blocks run once and half of them sixteen times or
+ * fewer, in a shell's children three quarters, and translating one costs what
+ * some twenty runs of it do here, its decoding included. pd_run_warm is pd_run
+ * (pdwarm.c) that counts, in c->eng.heat, how often it comes to each place code
+ * jumps to or goes on at past a conditional branch, and that returns, before it
+ * runs it, at one come to `limit` times already: that is the JIT's, translated
+ * or to be. Code 64 KB apart shares a count. So a program that has run a lot of
+ * it soon has everything translated at first sight, which is as it should be: a
+ * table that told them apart, and lost the count of what was translated to
+ * what was not, was slower the larger the program. */
+#define HEAT_SIZE 16384u
+void pd_run_warm(CPU *c, u64 deadline, unsigned limit);
+
+static inline u8 *heat_of(const CPU *c, u64 pc) {
+    return &c->eng.heat[(pc >> 2) & (HEAT_SIZE - 1)];
+}
+/* Count an arrival at pc; true, and not counted, at one that has had `limit`. */
+static inline bool heat_hot(const CPU *c, u64 pc, unsigned limit) {
+    u8 *h = heat_of(c, pc);
+    if (*h >= limit) return true;
+    ++*h;
+    return false;
+}
 /* Bring c->pc, c->cur_insn_pc and c->icount to the instruction pd_run has in
  * flight, from a signal handler that interrupted it on its own thread and will
  * not return to it; nothing to do, and harmless, where it is not running. */

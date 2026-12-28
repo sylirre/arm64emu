@@ -5921,7 +5921,8 @@ fi
 # chaos: fully random instruction words, where qemu is NOT an oracle (we still
 # execute some unallocated encodings it rejects, and do not implement
 # MTE/SM3/SM4/I8MM). Instead the three engines -- decode cache, plain decoder,
-# JIT -- must agree with each other. That is the invariant a classifier bug
+# JIT, which is to translate them though they run once (ARM64EMU_JIT_WARM=0)
+# -- must agree with each other. That is the invariant a classifier bug
 # breaks: pd_fill is both the decode cache's classifier and the JIT frontend's
 # decoder, so a guard missing from it changes architectural behaviour in two
 # engines while --no-predecode keeps the old one. --jit degrades to the
@@ -5940,7 +5941,7 @@ if [ -n "$AGCC" ]; then
         fi
         c_pd=$(timeout -k 5 120 "$EMU" chroot / "$ifb" chaos 1 15000 2>/dev/null)
         c_np=$(timeout -k 5 120 "$EMU" chroot --no-predecode / "$ifb" chaos 1 15000 2>/dev/null)
-        c_jit=$(timeout -k 5 120 "$EMU" chroot --jit / "$ifb" chaos 1 15000 2>/dev/null)
+        c_jit=$(ARM64EMU_JIT_WARM=0 timeout -k 5 120 "$EMU" chroot --jit / "$ifb" chaos 1 15000 2>/dev/null)
         if [ -n "$c_pd" ] && [ "$c_pd" = "$c_np" ] && [ "$c_pd" = "$c_jit" ]; then
             pass=$((pass+1)); echo "PASS insnfuzz: chaos (engines agree)"
         else
@@ -5958,7 +5959,7 @@ if [ -n "$AGCC" ]; then
         # interpreter and leave the comparison comparing nothing.
         s_pd=$(timeout -k 5 180 "$EMU" chroot / "$ifb" seq 3 6000 2>/dev/null)
         s_np=$(timeout -k 5 180 "$EMU" chroot --no-predecode / "$ifb" seq 3 6000 2>/dev/null)
-        s_jit=$(timeout -k 5 180 "$EMU" chroot --jit / "$ifb" seq 3 6000 2>/dev/null)
+        s_jit=$(ARM64EMU_JIT_WARM=0 timeout -k 5 180 "$EMU" chroot --jit / "$ifb" seq 3 6000 2>/dev/null)
         if [ -n "$s_pd" ] && [ "$s_pd" = "$s_np" ] && [ "$s_pd" = "$s_jit" ]; then
             pass=$((pass+1)); echo "PASS insnfuzz: seq (engines agree)"
         else

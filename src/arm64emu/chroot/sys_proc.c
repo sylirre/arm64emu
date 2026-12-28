@@ -946,10 +946,12 @@ static void futex_wake_addr(CPU *c, u64 va) {
 static void cpu_adopt(CPU *c, const CPU *from) {
     struct PDEnt *pd = c->eng.pd;
     struct JitEnv *jit = c->eng.jit;
+    u8 *heat = c->eng.heat;
     *c = *from;
     as_cpu_attach(c);
     c->eng.pd = pd;
     c->eng.jit = jit;
+    c->eng.heat = heat;
     c->host_fzmode = HOST_FZMODE_UNKNOWN;
 }
 

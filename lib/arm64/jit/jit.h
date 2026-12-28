@@ -47,11 +47,13 @@ int jit_backend_available(void);
  * so it can retire up to this many instructions past it. */
 #define JIT_MAX_BLOCK_INSNS 128
 
-/* Run translated code until the CPU asks for attention, icount reaches
+/* Run guest code until the CPU asks for attention, icount reaches
  * `deadline` (cpu.h, "Run control") -- up to a block late -- or an
- * instruction fetch faults: the same return contract as pd_run. The first
- * call on a CPU sets its JIT up; where that fails the JIT turns itself off
- * (jit_on) and the call returns having run nothing. */
+ * instruction fetch faults: the same return contract as pd_run. Code that has
+ * run a few times is translated; until then the predecoded tier runs it, if
+ * the program has left it on (pdrun.h, "heat"). The first code to be
+ * translated has the CPU's JIT set up; where that fails the JIT turns itself
+ * off (jit_on) and the call returns. */
 void jit_run(CPU *c, u64 deadline);
 
 /* The deadline to give jit_run, at most `want`, where the run loop must stop
