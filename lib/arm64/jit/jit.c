@@ -690,14 +690,11 @@ u32 jit_exec1(CPU *c, u64 pc, u32 insn) {
     return c->pc != pc + 4;
 }
 
-/* IC IVAU, Xt: executes the instruction (a no-op in sysreg.c, kept for
- * fidelity), then lets the program drop what the line's page holds. Always
- * ends the block: the page may be the running block's own, and everything
- * after this point in it was fetched before the rewrite. */
+/* IC IVAU, Xt: executing it has the program drop what the line's page holds
+ * (sysreg.c). Always ends the block: the page may be the running block's own,
+ * and everything after this point in it was fetched before the rewrite. */
 u32 jit_exec1_ic(CPU *c, u64 pc, u32 insn) {
-    u64 va = reg_x(c, insn & 31);
     jit_exec1(c, pc, insn);
-    c->eng.ops->jit->ic_ivau(c, va);
     return 1;
 }
 

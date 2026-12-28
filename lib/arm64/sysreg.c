@@ -8,6 +8,7 @@
 #include "sysreg.h"
 #include "esr.h"
 #include "mem.h"
+#include "jit.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -159,6 +160,9 @@ static void sys_op(CPU *c, u32 insn, unsigned op1, unsigned CRn, unsigned CRm,
                 if (!mem_write(c, base + i, 8, 0)) return;
             return;
         }
+        /* IC IVAU: of the JIT's concern, whichever engine executes it. */
+        if (CRm == 5 && op2 == 1 && jit_on())
+            c->eng.ops->jit->ic_ivau(c, reg_x(c, Rt));
         return;   /* IC/DC clean/invalidate: no-op (flat memory) */
     }
     (void)insn; (void)op1;

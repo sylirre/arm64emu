@@ -125,7 +125,8 @@ flash CFI programming invalidate the same way. `IC IVAU` resolves its
 target line's page (non-faulting — the instruction is a no-op in
 sysreg.c and never faults) and drops that one page's surviving blocks;
 since store-tracking already invalidated at the store, this is
-belt-and-braces and near-always a bitmap-gated no-op. It must never
+belt-and-braces and near-always a bitmap-gated no-op. One the interpreter
+executes reaches the same hook (`sysreg_exec`). It must never
 escalate to a full flush: a boot issues one `IC IVAU` per cache line of
 every executable page it faults in (~278k in the reference boot), and
 full-flushing on each cost ~43% of total runtime before this was made
