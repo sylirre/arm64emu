@@ -14,7 +14,11 @@
  * registers are then the ones at the fault; or put the page there and return, so
  * that the case ends as if nothing had been. A line has the instruction each
  * fault was at, and a hash of all registers and of the memory. With the name of
- * a case for an argument, all of it. */
+ * a case for an argument, all of it.
+ *
+ * No store lies across the edge: whether the half that is on the page is
+ * written before the other one faults is left to the CPU. qemu writes it, and
+ * GitHub's AArch64 machines, which are the oracle there, do not. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
@@ -102,8 +106,8 @@ enum { UP, DOWN };
     X(ldr_ds, UP, 8, "ldr d0,[x0]\n ldr s1,[x0,#8]\n str d2,[x0,#16]\n ldr h3,[x0,#24]\n" \
                      "str b4,[x0,#33]") \
     X(postinc_q, UP, 16, "ldr q0,[x0],#16\n str q1,[x0],#16\n ldp d2,d3,[x0],#16") \
-    X(ld1_st1, UP, 16, "ld1 {v0.16b},[x0],#16\n st1 {v1.2d,v2.2d},[x0]\n ld1 {v3.s}[1],[x0]\n" \
-                       "ld1r {v4.8h},[x0]") \
+    X(ld1_st1, UP, 32, "ld1 {v0.16b,v1.16b},[x0],#32\n st1 {v1.2d,v2.2d},[x0]\n" \
+                       "ld1 {v3.s}[1],[x0]\n ld1r {v4.8h},[x0]") \
     X(below, DOWN, 8, "ldr x1,[x0,#24]\n str x2,[x0,#16]\n ldr x3,[x0,#8]\n str x4,[x0]\n" \
                       "ldur x5,[x0,#-8]") \
     X(predec, DOWN, 8, "ldr x1,[x0,#-8]!\n str x2,[x0,#-8]!\n ldr x3,[x0,#-8]!\n str x4,[x0,#-8]!") \

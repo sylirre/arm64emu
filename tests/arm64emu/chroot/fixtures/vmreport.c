@@ -161,8 +161,11 @@ int main(int argc, char **argv, char **envp) {
     Snap a, b, c;
     (void)argc;
 
-    snap(&a);          /* warm: the first read of each file is the one that
-                          allocates, and every page it touches stays touched */
+    /* Warm: the first read of each file is the one that allocates, and every
+     * page it touches stays touched. An emulator without mincore(2) answers
+     * with its host process's figures, whose translator is at work until this
+     * code has run some times (ARM64EMU_JIT_WARM, 16). */
+    for (int i = 0; i < 20; i++) snap(&a);
     snap(&a);
 
     /* The four views are of one address space. */
