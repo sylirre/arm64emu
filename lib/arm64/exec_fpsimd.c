@@ -4005,10 +4005,22 @@ static void crypto_aes(CPU *c, u32 insn) {
 }
 
 /* Carryless (polynomial, GF(2)) multiplies for PMULL/PMULL2. */
+/* Four bits of a at a time, by a table of b's sixteen multiples. A bit at a
+ * time took a branch no CPU can predict for each, and was faster or slower by
+ * half with where the compiler had put it. */
 static void pmull64(u64 a, u64 b, u64 *lo, u64 *hi) {
-    u64 rl = 0, rh = 0;
-    for (int i = 0; i < 64; i++)
-        if ((a >> i) & 1) { rl ^= b << i; if (i) rh ^= b >> (64 - i); }
+    u64 ml[16] = { 0, b }, mh[16] = { 0, 0 }, rl = 0, rh = 0;
+    for (int i = 2; i < 16; i += 2) {
+        ml[i] = ml[i / 2] << 1;
+        mh[i] = mh[i / 2] << 1 | ml[i / 2] >> 63;
+        ml[i + 1] = ml[i] ^ b;
+        mh[i + 1] = mh[i];
+    }
+    for (int s = 60; s >= 0; s -= 4) {
+        const unsigned n = (a >> s) & 15;
+        rh = (rh << 4 | rl >> 60) ^ mh[n];
+        rl = rl << 4 ^ ml[n];
+    }
     *lo = rl; *hi = rh;
 }
 static u16 pmull8(u8 a, u8 b) {
