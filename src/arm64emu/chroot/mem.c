@@ -954,6 +954,28 @@ const Region *as_next_region(AddrSpace *as, u64 va) {
  * either way: retired backing is quarantined until as_destroy (execve/exit). */
 static long g_host_pagesz;
 
+/* Make [p, p+len) of anonymous private host backing read as zeroes, cheaply:
+ * whole host pages go back to the host (MADV_DONTNEED on such a mapping: the
+ * next touch finds a fresh zero page, and nothing is touched now), and only
+ * the partial ones at either end -- there are none unless the host's pages
+ * are bigger than the guest's -- are written. A memset of the range would
+ * have the host commit memory the guest has just said it does not want, and
+ * in a fork child it would break copy-on-write on every page of it. The host
+ * refuses pages it holds locked (an mlock of the guest's), whichever region
+ * of the allocation the lock is for: those are written after all. */
+void host_zero_backing(u8 *p, size_t len) {
+    if (!g_host_pagesz) g_host_pagesz = sysconf(_SC_PAGESIZE);
+    const uintptr_t hpm = (uintptr_t)g_host_pagesz - 1;
+    const uintptr_t s = (uintptr_t)p, e = s + len;
+    const uintptr_t lo = (s + hpm) & ~hpm, hi = e & ~hpm;
+    if (lo < hi && madvise((void *)lo, hi - lo, MADV_DONTNEED) == 0) {
+        memset(p, 0, lo - s);
+        memset((void *)hi, 0, e - hi);
+    } else {
+        memset(p, 0, len);
+    }
+}
+
 /* A guest length the host cannot even name. The guest address space is 47 bits
  * wide whatever the host is, so an ILP32 host can be asked for a mapping no
  * size_t of its own can express: mmap(2) and mremap(2) take a size_t, the high
@@ -1958,7 +1980,6 @@ int guest_remap_dup_impl(AddrSpace *as, u64 addr, u64 len, u64 dst) {
  *
  * The guest used to be told EINVAL for the flag itself, as a kernel before
  * 5.7 was. */
-static void host_zero_backing(u8 *p, size_t len);
 /* Anonymous memory holding a copy of a file's bytes: the loader's image. */
 static int image_copy(const Region *r) {
     return r->path && !r->hostmap && !r->shared;
@@ -2351,27 +2372,6 @@ int guest_fork_advise(AddrSpace *as, u64 addr, u64 len, u32 set, u32 clear,
     if (next < end) hole = 1;
     region_merge_range(as, addr, end);   /* advice that undid an earlier split */
     return hole ? -ENOMEM : 0;
-}
-
-/* Zero `len` bytes of anonymous private host backing at `p`, cheaply: the
- * host-page-aligned interior is discarded (MADV_DONTNEED on a private
- * anonymous mapping makes the next touch a fresh zero page, and touches
- * nothing now), and only the partial host pages at either end -- there are
- * none unless the host's pages are bigger than the guest's -- are written. A
- * memset of the whole range would break copy-on-write on every page of it in
- * the child, which for a large wiped region is the copy fork is meant to
- * avoid. */
-static void host_zero_backing(u8 *p, size_t len) {
-    if (!g_host_pagesz) g_host_pagesz = sysconf(_SC_PAGESIZE);
-    uintptr_t hp = (uintptr_t)g_host_pagesz;
-    uintptr_t lo = ((uintptr_t)p + hp - 1) & ~(hp - 1);
-    uintptr_t hi = ((uintptr_t)p + len) & ~(hp - 1);
-    if (hi > lo && madvise((void *)lo, hi - lo, MADV_DONTNEED) == 0) {
-        memset(p, 0, lo - (uintptr_t)p);
-        memset((void *)hi, 0, (uintptr_t)p + len - hi);
-    } else {
-        memset(p, 0, len);
-    }
 }
 
 void as_fork_child(AddrSpace *as) {
@@ -2890,20 +2890,6 @@ static uintptr_t __attribute__((cold)) as_fault_fill(CPU *c, u64 va) {
 /* How much of a stack's room is made accessible at once, at least. */
 #define GROW_RW_STEP ((uintptr_t)64 << 10)
 
-/* Zero `n` bytes a stack grows back over: backing a munmap took off its
- * bottom keeps its bytes, being released only whole (hmap_unref), and a
- * grown page must be the zero page a kernel hands out. Whole host pages go
- * back to the host, which refills them on the next touch. */
-static void host_zero(u8 *p, size_t n) {
-    uintptr_t hpm = (uintptr_t)g_host_pagesz - 1;
-    uintptr_t s = (uintptr_t)p, e = s + n;
-    uintptr_t a = (s + hpm) & ~hpm, b = e & ~hpm;
-    if (a >= b) { memset(p, 0, n); return; }
-    memset(p, 0, a - s);
-    if (madvise((void *)a, b - a, MADV_DONTNEED) != 0) memset((void *)a, 0, b - a);
-    memset((void *)b, 0, e - b);
-}
-
 /* Give growsdown region `r` `grow` more bytes of host backing directly below
  * its slice -- r->host - grow onward is then its own, zeroed -- or fail (-1)
  * with nothing changed. Caller holds as_lock. */
@@ -2950,7 +2936,10 @@ static int region_grow_down(AddrSpace *as, Region *r, u64 grow) {
         /* In the allocation: make the host pages accessible down to the
          * new start -- 64 KiB at a time at least, so a stack growing a page
          * per fault is not an mprotect per page -- and clear whatever an
-         * earlier slice left above the pages that were never accessible. */
+         * earlier slice left above the pages that were never accessible:
+         * backing a munmap took off the stack's bottom keeps its bytes, being
+         * released only whole (hmap_unref), and a grown page must be the zero
+         * page a kernel hands out. */
         uintptr_t lo = want & ~hpm, rw = (uintptr_t)hm->rw_lo;
         if (lo < rw) {
             uintptr_t batch = rw - (uintptr_t)hm->base > GROW_RW_STEP
@@ -2962,7 +2951,7 @@ static int region_grow_down(AddrSpace *as, Region *r, u64 grow) {
         }
         uintptr_t fresh = (uintptr_t)hm->fresh_hi;
         uintptr_t stale = want > fresh ? want : fresh;
-        if (stale < host) host_zero((u8 *)stale, host - stale);
+        if (stale < host) host_zero_backing((u8 *)stale, host - stale);
         if (want < fresh) hm->fresh_hi = (u8 *)want;
         return 0;
     }

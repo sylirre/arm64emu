@@ -385,6 +385,9 @@ int  guest_remap_dontunmap(AddrSpace *as, u64 addr, u64 len, u64 dst);
  * mapped parts have been advised (madvise_walk_vmas). Caller holds as_lock. */
 int  guest_fork_advise(AddrSpace *as, u64 addr, u64 len, u32 set, u32 clear,
                        int anon_only);
+/* Zero anonymous private host backing (a region's own, whatever protection the
+ * guest gave it) by handing its pages back to the host where it takes them. */
+void host_zero_backing(u8 *p, size_t len);
 /* The child side of fork (not vfork): drop every RF_DONTFORK region and zero
  * every RF_WIPEONFORK one. The forking thread is the only one here. */
 void as_fork_child(AddrSpace *as);

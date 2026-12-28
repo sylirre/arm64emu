@@ -183,6 +183,8 @@ void prof_dump(const char *title) {
     funlockfile(stderr);
 }
 void prof_reset(void) {
+    if (!g_prof) return;    /* never counted in: a fork child that cleared it
+                             * all the same would write 1 MB, 256 pages */
     memset(g_prof_tab, 0, sizeof g_prof_tab);
 }
 

@@ -50,6 +50,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1922,6 +1923,7 @@ int procfs_mem_fallocate(CPU *c, int fd, int mode, s64 off, s64 len, s64 *ret) {
 /* Does this status line carry exactly this key? ("Seccomp" must not match
  * "Seccomp_filters:", so the colon is part of the test.) */
 static int is_key(const char *line, const char *key) {
+    if (*line != *key) return 0;      /* most are told apart by this alone */
     size_t n = strlen(key);
     return !strncmp(line, key, n) && line[n] == ':';
 }
@@ -2519,6 +2521,49 @@ static char task_state_view(s32 tid, s32 tgid, char host) {
     return host;
 }
 
+/* The text of a view on its way into its file, gathered so that it takes one
+ * write rather than one or two a line: a status file has some sixty, and a
+ * guest that polls one -- a sanitizer, a language runtime counting its
+ * threads, ps over every process -- paid for the lot at each read. */
+typedef struct {
+    int    fd;
+    size_t n;
+    char   b[4096];      /* a status file is under 2 KB, its groups aside */
+} PfOut;
+
+static void pfo_flush(PfOut *o) {
+    for (size_t done = 0; done < o->n; ) {
+        ssize_t w = write(o->fd, o->b + done, o->n - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;       /* no room behind the file: it stays short */
+        done += (size_t)w;
+    }
+    o->n = 0;
+}
+
+static void pfo_put(PfOut *o, const char *p, size_t n) {
+    while (n) {
+        if (o->n == sizeof o->b) pfo_flush(o);
+        size_t k = sizeof o->b - o->n;
+        if (k > n) k = n;
+        memcpy(o->b + o->n, p, k);
+        o->n += k;
+        p += k;
+        n -= k;
+    }
+}
+
+/* One line, or a piece of one: at most 127 bytes, which every format here
+ * keeps far below. */
+static void __attribute__((format(printf, 2, 3))) pfo_printf(PfOut *o, const char *fmt, ...) {
+    char ln[128];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(ln, sizeof ln, fmt, ap);
+    va_end(ap);
+    if (n > 0) pfo_put(o, ln, (size_t)n < sizeof ln ? (size_t)n : sizeof ln - 1);
+}
+
 /* Guest view of /proc/<pid>/status: pass the host file through, rewriting the
  * lines that describe the EMULATOR rather than the guest and dropping the ones
  * that describe the host's architecture. Everything else -- State, FDSize,
@@ -2690,6 +2735,9 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
      * saw are appended after it. Appended rather than spliced into the
      * kernel's exact position: every reader keys on the line name. */
     int saw_nnp = 0, saw_sec = 0, saw_scflt = 0;
+    PfOut o;
+    o.fd = fd;
+    o.n = 0;
 
     for (char *p = buf; *p; ) {
         char *nl = strchr(p, '\n');
@@ -2703,7 +2751,7 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
         if (!strncmp(p, "x86_", 4)) goto next_line;
 
         if (is_key(p, "TracerPid")) {
-            dprintf(fd, "TracerPid:\t%d\n", (int)ptrace_tracer_of(tid));
+            pfo_printf(&o, "TracerPid:\t%d\n", (int)ptrace_tracer_of(tid));
             goto next_line;
         }
         if (is_key(p, "State")) {
@@ -2711,14 +2759,14 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
             while (*v == ' ' || *v == '\t') v++;
             char st = task_state_view(tid, tgid, *v);
             if (st != *v) {
-                dprintf(fd, "State:\t%s\n", st == 't' ? "t (tracing stop)" :
-                                            st == 'Z' ? "Z (zombie)" : "T (stopped)");
+                pfo_printf(&o, "State:\t%s\n", st == 't' ? "t (tracing stop)" :
+                                               st == 'Z' ? "Z (zombie)" : "T (stopped)");
                 goto next_line;
             }
         }
         if (ended && status_live_line(p)) goto next_line;
         if (ended && is_key(p, "FDSize")) {
-            dprintf(fd, "FDSize:\t0\n");
+            pfo_printf(&o, "FDSize:\t0\n");
             goto next_line;
         }
         /* The parent as the guest may see it (sys_proc.c proc_ppid_view): a
@@ -2727,24 +2775,24 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
          * Every guest process's file, since the one whose parent is not a
          * guest is precisely the one another guest reads to find out. */
         if (is_key(p, "PPid")) {
-            dprintf(fd, "PPid:\t%d\n", (int)proc_ppid_view((s32)strtol(p + 5, NULL, 10)));
+            pfo_printf(&o, "PPid:\t%d\n", (int)proc_ppid_view((s32)strtol(p + 5, NULL, 10)));
             goto next_line;
         }
         if (nforeign && is_key(p, "Threads")) {
             int t = (int)strtol(p + 8, NULL, 10) - nforeign;
-            dprintf(fd, "Threads:\t%d\n", t > 0 ? t : 1);
+            pfo_printf(&o, "Threads:\t%d\n", t > 0 ? t : 1);
             goto next_line;
         }
         if (blkknown && is_key(p, "SigBlk")) {
-            dprintf(fd, "SigBlk:\t%016llx\n", (unsigned long long)blk);
+            pfo_printf(&o, "SigBlk:\t%016llx\n", (unsigned long long)blk);
             goto next_line;
         }
         if (scknown && is_key(p, "Seccomp")) {
-            dprintf(fd, "Seccomp:\t%u\n", scmode);
+            pfo_printf(&o, "Seccomp:\t%u\n", scmode);
             goto next_line;
         }
         if (scknown && is_key(p, "Seccomp_filters")) {
-            dprintf(fd, "Seccomp_filters:\t%u\n", scfilters);
+            pfo_printf(&o, "Seccomp_filters:\t%u\n", scfilters);
             goto next_line;
         }
         if (pm_ok) {
@@ -2760,30 +2808,30 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
                 u64 v = (k >= VM_RSSFIRST && k <= VM_RSSLAST)
                             ? rss_line_kb(&pm, mi, k, p, &budget)
                             : vm_value_kb(&pm, mi, k);
-                dprintf(fd, "%s:\t%8llu kB\n", vm_keys[k],
-                        (unsigned long long)v);
+                pfo_printf(&o, "%s:\t%8llu kB\n", vm_keys[k],
+                           (unsigned long long)v);
                 vseen |= 1u << k;
                 goto next_line;
             }
         }
         if (self) {
-            if (is_key(p, "SigPnd")) { dprintf(fd, "SigPnd:\t%016llx\n", (unsigned long long)pnd); goto next_line; }
-            if (is_key(p, "ShdPnd")) { dprintf(fd, "ShdPnd:\t%016llx\n", 0ULL); goto next_line; }
-            if (is_key(p, "SigIgn")) { dprintf(fd, "SigIgn:\t%016llx\n", (unsigned long long)ign); goto next_line; }
-            if (is_key(p, "SigCgt")) { dprintf(fd, "SigCgt:\t%016llx\n", (unsigned long long)cgt); goto next_line; }
-            if (is_key(p, "NoNewPrivs")) { dprintf(fd, "NoNewPrivs:\t%d\n", m->no_new_privs ? 1 : 0); goto next_line; }
+            if (is_key(p, "SigPnd")) { pfo_printf(&o, "SigPnd:\t%016llx\n", (unsigned long long)pnd); goto next_line; }
+            if (is_key(p, "ShdPnd")) { pfo_printf(&o, "ShdPnd:\t%016llx\n", 0ULL); goto next_line; }
+            if (is_key(p, "SigIgn")) { pfo_printf(&o, "SigIgn:\t%016llx\n", (unsigned long long)ign); goto next_line; }
+            if (is_key(p, "SigCgt")) { pfo_printf(&o, "SigCgt:\t%016llx\n", (unsigned long long)cgt); goto next_line; }
+            if (is_key(p, "NoNewPrivs")) { pfo_printf(&o, "NoNewPrivs:\t%d\n", m->no_new_privs ? 1 : 0); goto next_line; }
         }
         if (fakeroot) {
-            if (is_key(p, "CapPrm")) { dprintf(fd, "CapPrm:\t%s\n", capfull); goto next_line; }
-            if (is_key(p, "CapEff")) { dprintf(fd, "CapEff:\t%s\n", capfull); goto next_line; }
+            if (is_key(p, "CapPrm")) { pfo_printf(&o, "CapPrm:\t%s\n", capfull); goto next_line; }
+            if (is_key(p, "CapEff")) { pfo_printf(&o, "CapEff:\t%s\n", capfull); goto next_line; }
         }
         if (m->fake_id && self && (is_key(p, "Uid") || is_key(p, "Gid"))) {
             if (p[0] == 'U')
-                dprintf(fd, "Uid:\t%u\t%u\t%u\t%u\n",
-                        cr.ruid, cr.euid, cr.suid, cr.fsuid);
+                pfo_printf(&o, "Uid:\t%u\t%u\t%u\t%u\n",
+                           cr.ruid, cr.euid, cr.suid, cr.fsuid);
             else
-                dprintf(fd, "Gid:\t%u\t%u\t%u\t%u\n",
-                        cr.rgid, cr.egid, cr.sgid, cr.fsgid);
+                pfo_printf(&o, "Gid:\t%u\t%u\t%u\t%u\n",
+                           cr.rgid, cr.egid, cr.sgid, cr.fsgid);
             goto next_line;
         }
         if (m->fake_id && (is_key(p, "Uid") || is_key(p, "Gid"))) {
@@ -2793,30 +2841,28 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
                        &id[0], &id[1], &id[2], &id[3]) == 4) {
                 for (int i = 0; i < 4; i++)
                     id[i] = is_uid ? remap_uid(m, id[i]) : remap_gid(m, id[i]);
-                dprintf(fd, "%s\t%u\t%u\t%u\t%u\n", is_uid ? "Uid:" : "Gid:",
-                        id[0], id[1], id[2], id[3]);
+                pfo_printf(&o, "%s\t%u\t%u\t%u\t%u\n", is_uid ? "Uid:" : "Gid:",
+                           id[0], id[1], id[2], id[3]);
                 goto next_line;
             }
         }
         if (m->fake_id && is_key(p, "Groups")) {
             /* The kernel's spelling is "Groups:\t" and then "%u " per group,
              * trailing space and all; readers that split on it notice. */
-            dprintf(fd, "Groups:\t");
+            pfo_printf(&o, "Groups:\t");
             for (int i = 0; self && i < cr.ngroups; i++)
-                dprintf(fd, "%u ", cr.groups[i]);
+                pfo_printf(&o, "%u ", cr.groups[i]);
             const char *g = p + 7;
             u32 gid; int adv;
             while (!self && sscanf(g, " %u%n", &gid, &adv) == 1) {
-                dprintf(fd, "%u ", remap_gid(m, gid));
+                pfo_printf(&o, "%u ", remap_gid(m, gid));
                 g += adv;
             }
-            dprintf(fd, "\n");
+            pfo_printf(&o, "\n");
             goto next_line;
         }
-        {
-            ssize_t w = write(fd, p, strlen(p)); (void)w;
-            if (nl) { w = write(fd, "\n", 1); (void)w; }
-        }
+        pfo_put(&o, p, strlen(p));
+        if (nl) pfo_put(&o, "\n", 1);
     next_line:
         if (!next) break;
         p = next;
@@ -2850,12 +2896,13 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
             } else {
                 continue;   /* VmHWM / VmRSS: no host figure, nothing to bound */
             }
-            dprintf(fd, "%s:\t%8llu kB\n", vm_keys[k], (unsigned long long)v);
+            pfo_printf(&o, "%s:\t%8llu kB\n", vm_keys[k], (unsigned long long)v);
         }
     if (self && !saw_nnp)
-        dprintf(fd, "NoNewPrivs:\t%d\n", m->no_new_privs ? 1 : 0);
-    if (scknown && !saw_sec) dprintf(fd, "Seccomp:\t%u\n", scmode);
-    if (scknown && !saw_scflt) dprintf(fd, "Seccomp_filters:\t%u\n", scfilters);
+        pfo_printf(&o, "NoNewPrivs:\t%d\n", m->no_new_privs ? 1 : 0);
+    if (scknown && !saw_sec) pfo_printf(&o, "Seccomp:\t%u\n", scmode);
+    if (scknown && !saw_scflt) pfo_printf(&o, "Seccomp_filters:\t%u\n", scfilters);
+    pfo_flush(&o);
     free(buf);
     return 0;
 }

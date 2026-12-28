@@ -213,18 +213,23 @@ guest feature probe into a false "supported". The third argument is an `int`,
 so the high half of the register carries no advice: `0x1_0000_0004` is
 `MADV_DONTNEED`. `tests/arm64emu/chroot/fixtures/madvadvice.c` covers the lot.
 
-The discard itself has to match the kernel's zero-on-reuse guarantee, not
-merely free memory: Go's page allocator treats a scavenged span as
-already-zero on reuse, so emulating `MADV_DONTNEED` as a no-op left stale heap
-data where the GC expected zeroes. Anonymous ranges are zeroed in their
-backing (which a kernel does whatever protection the mapping carries —
-discarding is not writing); a private file mapping hands the discard to the
-host so the re-fault comes from the file, and only where host pages are guest
-sized, since a bigger one would take neighbouring guest pages with it. Either
-way the discard is then published to the JIT like a mapping change
-(`jit_invalidate_range`): the bytes under a translated block may just have
-become zeroes, or the file's own code again, and a kernel owes the guest that
-without any cache maintenance on its part (`docs/arm64emu/chroot/jit.md`).
+The discard itself has to match the kernel's zero-on-reuse guarantee, not merely
+free memory: Go's page allocator treats a scavenged span as already-zero on
+reuse, so emulating `MADV_DONTNEED` as a no-op left stale heap data where the GC
+expected zeroes. Anonymous ranges come to read as zeroes in their backing (which
+a kernel does whatever protection the mapping carries — discarding is not
+writing), and by giving its pages back to the host (`host_zero_backing`,
+`mem.c`): only the partial host pages at either end, and memory the host holds
+locked, are written. Writing zeroes over all of it, as this once did, made the
+host commit memory the guest had never touched at the moment it gave it up — 8
+MB at each thread's exit, where glibc hands back the stack
+(`tests/arm64emu/chroot/fixtures/madvgive.c`). A private file mapping hands the
+discard to the host so the re-fault comes from the file, and only where host
+pages are guest sized, since a bigger one would take neighbouring guest pages
+with it. Either way the discard is then published to the JIT like a mapping
+change (`jit_invalidate_range`): the bytes under a translated block may just
+have become zeroes, or the file's own code again, and a kernel owes the guest
+that without any cache maintenance on its part (`docs/arm64emu/chroot/jit.md`).
 
 The fork-inheritance advice is not a hint either: a kernel copies an address
 space vma by vma, leaving out one marked `VM_DONTCOPY` and handing the child an

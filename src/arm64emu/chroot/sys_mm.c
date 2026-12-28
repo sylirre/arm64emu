@@ -875,8 +875,9 @@ SYSDEF(madvise) {
      * a pure no-op left the scavenged pages holding stale heap data, so a reused
      * span kept a live pointer in its inline-mark region and the GC read it as a
      * mark -> "sweep increased allocation count" / "marked free object". Discard
-     * the range by zeroing its backing to match the kernel's zero-on-reuse
-     * guarantee. Only whole guest pages inside the range are cleared.
+     * the range by having its backing read as zeroes, to match the kernel's
+     * zero-on-reuse guarantee (host_zero_backing). Only whole guest pages
+     * inside the range are cleared.
      *
      * MADV_DONTNEED_LOCKED is MADV_DONTNEED for a range that is mlocked,
      * which a kernel refuses the plain advice on (above); it discards locked
@@ -931,8 +932,11 @@ SYSDEF(madvise) {
                  * PROT_NONE one reads back as zeroes just the same -- and the
                  * host backing of an anonymous region is always writable
                  * (guest_map_anon), which is what the software-enforced guest
-                 * protection is layered on top of. */
-                memset(r->host + (va - r->start), 0, (size_t)(stop - va));
+                 * protection is layered on top of. The pages go back to the
+                 * host, as the guest meant them to: written with zeroes, they
+                 * were 8 MB for the host to find at every thread's exit,
+                 * where glibc gives most of a stack back this way. */
+                host_zero_backing(r->host + (va - r->start), (size_t)(stop - va));
             }
         }
         va = stop;

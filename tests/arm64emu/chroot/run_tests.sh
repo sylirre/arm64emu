@@ -4203,6 +4203,13 @@ check_fixture procstatmt $'single=ok\nconcurrent bad=0\ndone' \
 # checking because qemu emulates MADV_DONTNEED and ignores every other advice,
 # answering 0 to all of these; the values are a real kernel's.
 check_fixture madvhole $'hole_dontneed=-12\nhole_free=-12\nhole_willneed=-12\nhole_normal=-12\nunmapped=-12\ndiscarded=00\nwhole_space=-12\ndone'
+# Anonymous memory given up with MADV_DONTNEED leaves the resident set, a
+# thread's stack at its exit included (glibc gives it back that way): the
+# emulator used to write zeroes over the whole range instead, 8 MB a thread
+# that had touched next to none of it. With what must stay as it was: the
+# bytes beside a range that ends inside a host page, and a locked range.
+# Self-checking: the resident set under qemu-user is qemu's.
+check_fixture madvgive $'touched=1\ndontneed=0 given_back=1\nzero=1\nthreads=1\ninside=0 1 1 1\nlocked=0 -1 1\nlocked_too=0 1 1\ndone'
 # Which madvise advice values the kernel takes, and the order it judges them
 # in: an unknown advice is EINVAL before the range is looked at, so it beats
 # both the empty-length success and the hole's ENOMEM. MADV_HWPOISON and
