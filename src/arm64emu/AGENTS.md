@@ -443,7 +443,8 @@ tests/arm64emu/boot/
     m17_at_unpriv.S       LDTR/STTR EL0 view + AT S1E*R/W -> PAR_EL1
     m18_fptrap.S          CPACR_EL1.FPEN traps (EC 0x07), EL0 drop
     m19_v84ext.S          LRCPC2 / JSCVT / FLAGM+FLAGM2 (dual-mode)
-    m20_ext_simd.S        RDM / DotProd / FCMA / FHM + FRINTX/I (dual-mode)
+    m20_ext_simd.S        RDM / DotProd / FCMA / FHM, FP16's scalar AdvSIMD
+                          arithmetic + FRINTX/I (dual-mode)
     m21_mops.S            FEAT_MOPS CPYx/CPYFx/SETx contract (dual-mode)
     m22_fpsr.S            FPSR cumulative flags, QC, FCMP-vs-FCMPE (dual-mode)
     m23_jitpar.S          engine-parity regressions found by the fuzzer

@@ -57,6 +57,42 @@ static uint64_t src[2], a[2], b[2];
                (unsigned long long)hi, (unsigned long long)lo);              \
     } while (0)
 
+/* Scalar saturating left shift by immediate, over operands at either end of
+ * the element and around where the shift begins to saturate: the whole result
+ * register (but for the element it is zero) and QC. */
+static void shift_row(const char *name, const uint64_t *r, const int *qc, int n) {
+    printf("%-16s", name);
+    for (int i = 0; i < n; i++)
+        printf(" %llx%s%s", (unsigned long long)r[2 * i], r[2 * i + 1] ? "!" : "",
+               qc[i] ? "*" : "");
+    printf("\n");
+}
+#define SHI(insn, t, bits, sh)                                               \
+    do {                                                                     \
+        const uint64_t top = 1ULL << ((bits) - 1), lim = top >> (sh);        \
+        const uint64_t in[] = { 0, 1, 2, lim - 1, lim, lim + 1, 2 * lim - 1, \
+                                2 * lim, top - 1, top, top + 1, 2 * top - 1, \
+                                0 - lim, 0 - lim - 1, 0x9669a55a78877fe1ULL }; \
+        enum { N = sizeof in / sizeof in[0] };                               \
+        uint64_t r[2 * N]; int qc[N];                                        \
+        for (int i = 0; i < N; i++) {                                        \
+            uint64_t v[2] = { in[i], ONES }, fpsr;                           \
+            /* what is above the element is not its business */              \
+            if ((bits) < 64) v[0] = (in[i] & (2 * top - 1)) | 0xa5ULL << ((bits) & 63); \
+            __asm__ __volatile__("msr fpsr, xzr\n\t" "ldr q0, [%1]\n\t"     \
+                                 "movi v3.16b, #0xff\n\t"                   \
+                                 insn " " t "3, " t "0, #" #sh "\n\t"       \
+                                 "mrs %0, fpsr\n\t" "str q3, [%2]"          \
+                                 : "=&r"(fpsr) : "r"(v), "r"(&r[2 * i])      \
+                                 : "v0", "v3", "memory");                    \
+            qc[i] = (int)((fpsr >> 27) & 1);                                 \
+        }                                                                    \
+        shift_row(insn "." t " #" #sh, r, qc, N);                            \
+    } while (0)
+#define SHI3(t, bits, sh)                                                    \
+    do { SHI("sqshl", t, bits, sh); SHI("uqshl", t, bits, sh);               \
+         SHI("sqshlu", t, bits, sh); } while (0)
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
 
@@ -173,6 +209,13 @@ int main(void) {
         "sqshl v3.4s, v0.4s, v1.4s");
     QC("no:sqshl 0 wide",  (a[0]=a[1]=0, b[0]=b[1]=0x2a0000002aULL),
         "sqshl v3.4s, v0.4s, v1.4s");
+
+    /* The scalar immediate forms. Of the scalar shifts by immediate that keep
+     * the width these alone have B, H and S elements; those were SIGILL. */
+    SHI3("b", 8, 0);   SHI3("b", 8, 1);   SHI3("b", 8, 4);   SHI3("b", 8, 7);
+    SHI3("h", 16, 0);  SHI3("h", 16, 1);  SHI3("h", 16, 9);  SHI3("h", 16, 15);
+    SHI3("s", 32, 0);  SHI3("s", 32, 1);  SHI3("s", 32, 21); SHI3("s", 32, 31);
+    SHI3("d", 64, 0);  SHI3("d", 64, 1);  SHI3("d", 64, 42); SHI3("d", 64, 63);
 
     /* must NOT set QC */
     QC("no:sqadd",    (a[0]=a[1]=SMALL, b[0]=b[1]=SMALL), "sqadd v3.16b, v0.16b, v1.16b");

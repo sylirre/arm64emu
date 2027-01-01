@@ -6,7 +6,8 @@
  * space) plus reserved AdvSIMD-copy imm5/imm4/Q combinations (gated in both
  * the interpreter and the JIT frontend), the sizes the AdvSIMD
  * three-different group does not allocate, modified immediates with bit 11
- * set, CASP's odd registers, and CAS and CASP with bits 14:10 not all ones.
+ * set, the gaps of the scalar AdvSIMD groups, CASP's odd registers, and CAS
+ * and CASP with bits 14:10 not all ones.
  * Each probe prints "sigill" or "ran"; qemu is the oracle, so a divergence in
  * either direction — an encoding we still accept, or one we over-tightened —
  * shows as a diff. */
@@ -137,6 +138,22 @@ int main(void) {
     PROBE("fcvtl, size=2",       0x0EA17820);
     PROBE("frecpx h, bit23=0",   0x5E79F820);
 
+    /* ---- unallocated: scalar AdvSIMD, beside what is allocated ----
+     * The half-precision three-same page has no FADD in its scalar form, and
+     * only the saturating left shifts have elements narrower than 64 bits.
+     * Bit 31 is clear in the whole of the scalar space. */
+    PROBE("fadd h, three-same",  0x5E401420);
+    PROBE("fmul h, three-same",  0x7E401C20);
+    PROBE("faddp h, bit23=1",    0x5EB0D820);
+    PROBE("fmla h, size=1",      0x5F401020);
+    PROBE("shl b",               0x5F095420);
+    PROBE("srshr h",             0x5F1F2420);
+    PROBE("sqshlu s, U=0",       0x5F216420);
+    PROBE("sqadd b, bit31=1",    0xDE200C20);
+    PROBE("fabd h, bit31=1",     0xFEC01420);
+    PROBE("fmul h, [0], bit31=1", 0xDF009020);
+    PROBE("sqshl b, bit31=1",    0xDF097420);
+
     /* ---- unallocated: LSE atomic-memory-operation page with V=1 ----
      * The page is defined for V (bit 26) == 0 only. These are gated in the
      * JIT frontend as well as the decoder, and a lax gate does not merely
@@ -201,6 +218,11 @@ int main(void) {
     PROBE("fmov v.2d",           0x6F00F420);
     PROBE("fcvtn v.4h",          0x0E216820);
     PROBE("fcvtl v.4s",          0x0E217820);
+    PROBE("sqadd b",             0x5E200C20);
+    PROBE("sqshl b, #1",         0x5F097420);
+    PROBE("uqshl h, #15",        0x7F1F7420);
+    PROBE("sqshlu s, #1",        0x7F216420);
+    PROBE("shl d, #1",           0x5F415420);
     PROBE("movz w, lsl #16",     0x52A00020);  /* hw=1: the allowed neighbour */
     PROBE("extr w, #31",         0x1382FC20);
     PROBE("ldrsw x0, [x1]",      0xB9800020);  /* size=2 opc=2: the valid one */

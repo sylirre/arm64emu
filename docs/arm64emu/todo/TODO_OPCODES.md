@@ -55,6 +55,20 @@ quiet/signaling FCMP-vs-FCMPE IOC split (m22).
   SQSHL/SQRSHL by at least the element width returned 0 instead of
   saturating — the negative bound `min >> sh` decays to -1 and never reaches
   0, so a source of exactly -1 slipped past it. See `m22_fpsr.S` 63-86.)
+- **The 2027-01-01 batch**: 214 encodings the advertised features include and
+  the interpreter refused, so that a guest got SIGILL in all three engines.
+  46 are FEAT_FP16's AdvSIMD *scalar* arithmetic: FABD, FMULX, FRECPS, FRSQRTS
+  and the compares FCMEQ/GE/GT, FACGE/GT on `Hd,Hn,Hm`; FADDP, FMAXP, FMINP,
+  FMAXNMP, FMINNMP of a `.2h`; FMUL, FMULX, FMLA, FMLS by element. gcc -O2
+  makes `fabd h,h,h` of `__builtin_fabsf16(a - b)`. The other 168 are plain
+  ARMv8.0, the B, H and S forms of scalar SQSHL, UQSHL and SQSHLU by
+  immediate. With them went a value bug they share with every FMAXNM/FMINNM:
+  a signaling NaN beside a number gave the number, not the NaN quieted; and
+  the across-lanes reductions of FMAX & co went lane after lane where the
+  architecture reduces each half first, which shows with several NaNs. Values
+  and FPSR were compared with a Cortex-X3 and qemu over every FPCR.FZ/FZ16
+  setting. `c/fp16_scsimd.c`, `c/simd_sat.c`, `c/fminmax_nan.c`,
+  `c/fp16_across.c`, `m10_simd_scalar.S`, `m20_ext_simd.S`.
 
 **How gaps surface at runtime:** FP/SIMD fall-throughs log
 `[fpsimd] UNIMPL 0x… at pc=…`; integer/system fall-throughs log only with `-d`.
@@ -63,8 +77,13 @@ quiet/signaling FCMP-vs-FCMPE IOC split (m22).
 
 ## 1. Holes inside the advertised baseline
 
-None known. §1.1–§1.9 are all closed (numbers retired, kept for cross-doc
-references).
+None. §1.1–§1.9 are all closed (numbers retired, kept for cross-doc
+references). "None known" stood here while 214 encodings were missing: a list
+of gaps anybody met is not a survey. So ask the CPU: run every combination of
+bits 23:10 under each top byte of the FP/SIMD data-processing space (16 of them,
+262,144 words) and under 0xce on hardware or `qemu-aarch64 -cpu max` and here,
+and compare which raise SIGILL. On 2027-01-01 what ran on a Cortex-X3 and not
+here was BF16, I8MM, FRINT32/64 and SM3/SM4 (section 2), nothing else.
 
 ---
 
@@ -81,6 +100,7 @@ never flip an ID nibble before the implementation is differential-tested.
 | FEAT_MTE | ADDG/SUBG (`dp_immediate` t==0x23 → UNDEF), IRG/GMI/SUBP, STG/LDG family, SETG* (UNDEFs inside the MOPS space) | debugging ecosystems. |
 | SVE/SVE2, SME | whole 0x04/0x24 encoding majors (`exec_a64` default → UNDEF) | out of scope for now; huge. |
 | BF16/I8MM | BFDOT/BFMMLA/SMMLA… | ML. |
+| FEAT_FRINTTS | FRINT32Z/X, FRINT64Z/X, scalar and vector | float-to-int range checks; compilers ask for it by name. |
 | FEAT_LRCPC3 | LDAPUR/STLUR SIMD&FP forms, LDAP/STL post-index | niche; LRCPC2 already covers the C++11 story. |
 
 **Deliberately omitted** (keep): SM3/SM4 — decodes reserved in the 0xce space,
@@ -172,6 +192,10 @@ One more came from a compiler warning (GCC 14, `-Warray-bounds`, 2026-12-23):
   with ones only, and any other word ran as if it had them. The JIT frontend
   inlines CAS, for one CPU and for concurrent threads, and asks it in both.
   `m16_laxdecode.S` checks 55-62, `undef_enc.c`.
+
+On 2027-01-01 the scalar AdvSIMD groups began to ask bit 31, which is clear in
+all of that space: 10,517 combinations of bits 23:10 under the top bytes 0xde,
+0xdf, 0xfe and 0xff ran as if it were. `undef_enc.c`.
 
 Every probe was cross-checked against qemu-aarch64 with a valid neighbour to
 catch over-tightening.

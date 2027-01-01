@@ -54,6 +54,8 @@ The frontend refuses these so host semantics can never leak
 - **The whole FMAX/FMIN/FMAXNM/FMINNM family**, element-wise and pairwise:
   ARM's NaN and ±0 ordering is in the interpreter's `fop_d`/`fop_s`, and no
   host min/max matches it.
+- **The AdvSIMD scalar half-precision arithmetic**: three-same, pairwise and by
+  element on `h` registers (`fabd h0, h1, h2`).
 - **FCMPE/FCCMPE** (signaling compares), and half-precision FMADD on x86
   (double rounding through single).
 - **x86 only** (`be_vop_ok` divergences are per-backend and intentional):

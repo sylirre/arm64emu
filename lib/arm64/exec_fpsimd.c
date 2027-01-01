@@ -202,9 +202,8 @@ static u16  fp_rd_h(CPU *c, unsigned n) { return c->v[n].h[0]; }
 static void fp_wr_h(CPU *c, unsigned d, u16 h) { c->v[d].d[0] = h; c->v[d].d[1] = 0; }
 
 /* IEEE-754 binary16 <-> binary32/64 conversion in pure integer arithmetic.
- * The host is not assumed to have _Float16, so these avoid host FP16 support.
- * Only FCVT uses half precision so far (the rest of the FP16 surface stays on
- * the on-demand UNDEF path). */
+ * The host is not assumed to have _Float16, so these avoid host FP16 support:
+ * all of FEAT_FP16's arithmetic is done in double and narrowed once. */
 
 /* binary16 -> binary32, exact (every half value is representable as a single). */
 /* ---------------- FPSR cumulative exception flags ----------------
@@ -3743,9 +3742,10 @@ static void simd_shift_imm(CPU *c, u32 insn) {
     c->v[Rd] = r;
 }
 
-/* AdvSIMD scalar shift by immediate — the 64-bit D-form SHL / SSHR / USHR.
- * Emitted by libc float formatting (e.g. `SHL d,d,#52` to assemble a mantissa).
- * Only esize=64 is defined for these scalar same-width shifts (immh top bit set). */
+/* AdvSIMD scalar shift by immediate. Emitted by libc float formatting (e.g.
+ * `SHL d,d,#52` to assemble a mantissa). Of the same-width shifts only the
+ * saturating left ones (SQSHL/UQSHL/SQSHLU) have B, H and S forms; the others
+ * are defined for esize=64 alone (immh top bit set). */
 static void simd_scalar_shift(CPU *c, u32 insn) {
     unsigned U = BIT(29), immh = BITS(22, 19), immb = BITS(18, 16);
     unsigned opc = BITS(15, 11), Rn = BITS(9, 5), Rd = BITS(4, 0);
@@ -3798,6 +3798,17 @@ static void simd_scalar_shift(CPU *c, u32 insn) {
         c->v[Rd] = r; return;
     }
 
+    /* Saturating left shift: SQSHL/UQSHL (0x0e), SQSHLU (0x0c, U=1; signed ->
+     * unsigned) — scalar B/H/S/D form. Mirrors the vector cases. */
+    if (opc == 0x0e || (opc == 0x0c && U)) {
+        u64 emask = (esize == 64) ? ~0ULL : ((1ULL << esize) - 1);
+        u64 e = velem_get(&c->v[Rn], size, 0);
+        int sh = (int)(immhb - esize);
+        u64 nv = (opc == 0x0c) ? sqshlu_sat(c, sx(e, esize), sh, emask)
+                               : vreg_shift(c, e, sh, esize, !U, 0, 1);
+        V128 r; r.d[0] = r.d[1] = 0; velem_set(&r, size, 0, nv & emask); c->v[Rd] = r; return;
+    }
+
     if (!(immh & 8)) { fpsimd_undef(c, insn); return; }   /* remaining same-width shifts are 64-bit */
     u64 a = c->v[Rn].d[0], v;
     int rsh = -(int)(128 - immhb);                                          /* right-shift amount */
@@ -3818,10 +3829,6 @@ static void simd_scalar_shift(CPU *c, u32 insn) {
         case (1 << 5) | 0x04: v = vreg_shift(c, a, rsh, 64, 0, 1, 0); break;   /* URSHR */
         case (0 << 5) | 0x06: v = c->v[Rd].d[0] + vreg_shift(c, a, rsh, 64, 1, 1, 0); break; /* SRSRA */
         case (1 << 5) | 0x06: v = c->v[Rd].d[0] + vreg_shift(c, a, rsh, 64, 0, 1, 0); break; /* URSRA */
-        case (0 << 5) | 0x0e: v = vreg_shift(c, a, (int)(immhb - 64), 64, 1, 0, 1); break;    /* SQSHL  */
-        case (1 << 5) | 0x0e: v = vreg_shift(c, a, (int)(immhb - 64), 64, 0, 0, 1); break;    /* UQSHL  */
-        case (1 << 5) | 0x0c:                                            /* SQSHLU (signed -> unsigned) */
-            v = sqshlu_sat(c, (s64)a, (int)(immhb - 64), ~0ULL); break;
         default: fpsimd_undef(c, insn); return;
     }
     c->v[Rd].d[0] = v; c->v[Rd].d[1] = 0;
@@ -4275,6 +4282,31 @@ static void simd_scalar_three_same(CPU *c, u32 insn) {
     velem_set(&r, size, 0, v & emask); c->v[Rd] = r;
 }
 
+/* AdvSIMD scalar three-same (FP16): FMULX, FRECPS/FRSQRTS, FABD and the mask
+ * compares on Hd,Hn,Hm. The encoding page of simd_three_same_fp16 (bit22=1,
+ * bit21=0, 3-bit opcode in bits[13:11]) and its key, but these nine only: the
+ * scalar FADD & co are in the scalar floating-point group (exec_fp_scalar). */
+static void simd_scalar_three_same_fp16(CPU *c, u32 insn) {
+    unsigned U = BIT(29), a = BIT(23), op3 = BITS(13, 11);
+    unsigned Rm = BITS(20, 16), Rn = BITS(9, 5), Rd = BITS(4, 0);
+    unsigned op = 0, key3 = 0;                         /* a FOP_, or a compare's fp3_cmp_d key */
+    switch ((U << 4) | (a << 3) | op3) {
+        case 0x03: op = FOP_MULX;   break;             /* FMULX   */
+        case 0x07: op = FOP_RECPS;  break;             /* FRECPS  */
+        case 0x0f: op = FOP_RSQRTS; break;             /* FRSQRTS */
+        case 0x1a: op = FOP_ABD;    break;             /* FABD    */
+        case 0x04: case 0x14: case 0x1c:               /* FCMEQ / FCMGE / FCMGT */
+        case 0x15: case 0x1d:                          /* FACGE / FACGT */
+            key3 = (U << 6) | (a << 5) | 0x18 | op3; break;
+        default: fpsimd_undef(c, insn); return;
+    }
+    double x = f16_to_f64(c, c->v[Rn].h[0]), y = f16_to_f64(c, c->v[Rm].h[0]);
+    V128 r; r.d[0] = r.d[1] = 0;
+    r.h[0] = key3 ? (fp3_cmp_d(c, key3, x, y) ? 0xffffu : 0)
+                  : f64_to_f16(c, fop_d(c, op, x, y, 0));
+    c->v[Rd] = r;
+}
+
 static void simd_scalar_pairwise(CPU *c, u32 insn) {
     unsigned U = BIT(29), opc = BITS(16, 12), Rn = BITS(9, 5), Rd = BITS(4, 0);
     V128 r; r.d[0] = r.d[1] = 0;
@@ -4284,6 +4316,14 @@ static void simd_scalar_pairwise(CPU *c, u32 insn) {
         unsigned fop = (opc == 0x0d) ? FOP_ADD : (opc == 0x0f) ? (a ? FOP_MIN : FOP_MAX) : (a ? FOP_MINNM : FOP_MAXNM);
         if (sz) vset_d(&r, 0, fop_d(c, fop, vget_d(&c->v[Rn], 0), vget_d(&c->v[Rn], 1), 0));
         else    vset_s(&r, 0, fop_s(c, fop, vget_s(&c->v[Rn], 0), vget_s(&c->v[Rn], 1), 0));
+        c->v[Rd] = r; return;
+    }
+    /* The same five on a pair of halves (FP16): U=0, sz(bit22)=0. */
+    if (U == 0 && BIT(22) == 0 && (opc == 0x0c || opc == 0x0f || (opc == 0x0d && !BIT(23)))) {
+        unsigned a = BIT(23);
+        unsigned fop = (opc == 0x0d) ? FOP_ADD : (opc == 0x0f) ? (a ? FOP_MIN : FOP_MAX) : (a ? FOP_MINNM : FOP_MAXNM);
+        double x = f16_to_f64(c, c->v[Rn].h[0]), y = f16_to_f64(c, c->v[Rn].h[1]);
+        r.h[0] = f64_to_f16(c, fop_d(c, fop, x, y, 0));
         c->v[Rd] = r; return;
     }
     fpsimd_undef(c, insn);
@@ -4315,6 +4355,12 @@ static void simd_scalar_indexed(CPU *c, u32 insn) {
         unsigned Rm = BITS(20, 16);
         if (size == 3)      vset_d(&r, 0, fop_d(c, op, vget_d(&c->v[Rn], 0), vget_d(&c->v[Rm], H), vget_d(&c->v[Rd], 0)));
         else if (size == 2) vset_s(&r, 0, fop_s(c, op, vget_s(&c->v[Rn], 0), vget_s(&c->v[Rm], (H<<1)|L), vget_s(&c->v[Rd], 0)));
+        else if (size == 0) {                            /* half: Vm limited to v0-v15, idx = H:L:M */
+            double x = f16_to_f64(c, c->v[Rn].h[0]);
+            double e = f16_to_f64(c, c->v[Rm & 15].h[(H << 2) | (L << 1) | M]);
+            int mla = (op == FOP_MLA || op == FOP_MLS);  /* only these unpack Vd */
+            r.h[0] = f64_to_f16(c, fop_d(c, op, x, e, mla ? f16_to_f64(c, c->v[Rd].h[0]) : 0));
+        }
         else { fpsimd_undef(c, insn); return; }
         c->v[Rd] = r; return;
     }
@@ -4418,6 +4464,9 @@ void exec_fpsimd(CPU *c, u32 insn) {
     /* Scalar floating-point (bit30=0 distinguishes from scalar AdvSIMD). */
     if ((insn & 0x7f000000) == 0x1e000000) { exec_fp_scalar(c, insn); return; }
     if ((insn & 0x7f000000) == 0x1f000000) { exec_fp_dp3(c, insn);    return; }
+    /* Scalar AdvSIMD (bit30=1, bits 28:25=1111) has bit31=0 throughout; none of
+     * its tests below looks at the bit. */
+    if ((insn & 0xde000000) == 0xde000000) { fpsimd_undef(c, insn); return; }
 
     /* AdvSIMD across-lanes reductions (ADDV/UMAXV/UMINV/...): bits[11:10]=10. */
     if (BIT(31) == 0 && BITS(28, 24) == 0x0e && BITS(21, 17) == 0x18 && BIT(11) == 1 && BIT(10) == 0) {
@@ -4471,6 +4520,7 @@ void exec_fpsimd(CPU *c, u32 insn) {
         if (BIT(21) == 1 && BITS(11, 10) == 0)                     { simd_scalar_three_diff(c, insn); return; }
         if (BITS(21, 17) == 0x18 && BIT(11) == 1 && BIT(10) == 0)  { simd_scalar_pairwise(c, insn); return; }
         if (BIT(21) == 0 && BIT(15) == 1 && BIT(10) == 1)          { simd_scalar_three_same_extra(c, insn); return; }
+        if (BITS(22, 21) == 2 && BITS(15, 14) == 0 && BIT(10) == 1) { simd_scalar_three_same_fp16(c, insn); return; }
     }
     if (BITS(28, 24) == 0x1f && BIT(10) == 0) { simd_scalar_indexed(c, insn); return; }
     /* AdvSIMD three-different (whole group: ADDL/SUBL/ADDW/SUBW/ADDHN/SUBHN/
@@ -4517,7 +4567,7 @@ void exec_fpsimd(CPU *c, u32 insn) {
     if (BIT(31) == 0 && BITS(28, 23) == 0x1e && BIT(10) == 1 && BITS(22, 19) != 0) {
         simd_shift_imm(c, insn); return;
     }
-    /* AdvSIMD scalar shift by immediate (bit30=1): D-form SHL/SSHR/USHR. */
+    /* AdvSIMD scalar shift by immediate (bit30=1): immh != 0. */
     if (BITS(28, 23) == 0x3e && BIT(10) == 1 && BITS(22, 19) != 0) { simd_scalar_shift(c, insn); return; }
     /* AdvSIMD copy (DUP/INS/UMOV/SMOV). */
     if (BIT(31) == 0 && BITS(28, 21) == 0x70 && BIT(15) == 0 && BIT(10) == 1) {

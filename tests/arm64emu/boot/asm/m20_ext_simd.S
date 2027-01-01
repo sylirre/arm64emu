@@ -3,7 +3,8 @@
 /* M20 self-test: ARMv8.1-8.4 AdvSIMD extensions — FEAT_RDM SQRDMLAH/SQRDMLSH
  * (vector, scalar, by-element; INT_MIN^2 and rounding-tips-saturation
  * corners), FEAT_DotProd SDOT/UDOT, FEAT_FCMA FCMLA/FCADD, FEAT_FHM
- * FMLAL/FMLSL, plus the vector FRINTX/FRINTI FPCR.RMode pin. x0=0 on
+ * FMLAL/FMLSL, the FEAT_FP16 scalar AdvSIMD arithmetic (three-same,
+ * pairwise, by element), plus the vector FRINTX/FRINTI FPCR.RMode pin. x0=0 on
  * success, else failing-check id. Expected values are precomputed from the
  * ARM ARM pseudocode; the same file builds as a Linux user binary with
  * -DUSERMODE (exit code = x0) to cross-check every value against real
@@ -16,6 +17,16 @@
     ldr     x9, =\val
     cmp     \reg, x9
     b.ne    fail
+.endm
+
+/* A scalar half result: the rest of Vd, ones before, comes back zero. */
+.macro CKH val, id, insn:vararg
+    movi    v0.16b, #0xff
+    \insn
+    mov     x2, v0.d[0]
+    CKX     x2, \val, \id
+    mov     x2, v0.d[1]
+    CKX     x2, 0, \id
 .endm
 
 .text
@@ -350,6 +361,45 @@ _start:
     mov     x2, v0.d[1]
     CKX     x2, 0xc2a4000042740000, 68
 
+    /* ============ FEAT_FP16: scalar three-same, pairwise, by element ============ */
+    ldr     x10, =h_n
+    ldr     q1, [x10]                    /* 1.5, -3.0, ... */
+    ldr     x10, =h_m
+    ldr     q2, [x10]                    /* -2.5, 4.0, 2.0, +inf, ..., 3.0 */
+    ldr     x10, =h_s
+    ldr     q3, [x10]                    /* 1.0, signaling NaN, ... */
+    movi    v4.2d, #0
+    CKH     0x4400, 70, fabd    h0, h1, h2       /* |1.5 - -2.5| */
+    CKH     0xc380, 71, fmulx   h0, h1, h2
+    CKH     0x45c0, 72, frecps  h0, h1, h2       /* 2 - 1.5 * -2.5 */
+    CKH     0x42c0, 73, frsqrts h0, h1, h2       /* (3 - 1.5 * -2.5) / 2 */
+    CKH     0xffff, 74, fcmeq   h0, h1, h1
+    CKH     0xffff, 75, fcmge   h0, h1, h2
+    CKH     0x0000, 76, fcmgt   h0, h2, h1
+    CKH     0x0000, 77, facge   h0, h1, h2
+    CKH     0xffff, 78, facgt   h0, h2, h1
+    CKH     0xbe00, 79, faddp   h0, v1.2h
+    CKH     0x3e00, 80, fmaxp   h0, v1.2h
+    CKH     0xc200, 81, fminp   h0, v1.2h
+    CKH     0x7f01, 82, fmaxnmp h0, v3.2h        /* the NaN, quieted: not 1.0 */
+    CKH     0x7f01, 83, fminnmp h0, v3.2h
+    CKH     0x4480, 84, fmul    h0, h1, v2.h[7]
+    CKH     0x4000, 85, fmulx   h0, h4, v2.h[3]  /* 0 * inf is 2 */
+    ldr     x10, =h_d
+    ldr     q5, [x10]                    /* 1.0 below ones */
+    mov     v0.16b, v5.16b
+    fmla    h0, h1, v2.h[7]                      /* 1 + 1.5 * 3 */
+    mov     x2, v0.d[0]
+    CKX     x2, 0x4580, 86
+    mov     x2, v0.d[1]
+    CKX     x2, 0, 86
+    mov     v0.16b, v5.16b
+    fmls    h0, h1, v2.h[7]                      /* 1 - 1.5 * 3 */
+    mov     x2, v0.d[0]
+    CKX     x2, 0xc300, 87
+    mov     x2, v0.d[1]
+    CKX     x2, 0, 87
+
     /* ============ vector FRINTX/FRINTI honor FPCR.RMode ============ */
     mrs     x4, fpcr
     movz    x5, #0x00C0, lsl #16         /* RMode = 0b11 (toward zero) */
@@ -408,4 +458,9 @@ h4_d:   .quad 0x538052405a405640         /* .4h pairs (100,200) (50,60) */
 h8_m:   .quad 0x4980488047004500, 0x4dc04cc04c404a80  /* (5,7)(9,11)(13,17)(19,23) */
 h8_n:   .quad 0xc0003c0042004000, 0x4600c20045004400  /* (2,3)(1,-2)(4,5)(-3,6) */
 h8_d:   .quad 0x538052405a405640, 0x4900488048004700  /* (100,200)(50,60)(7,8)(9,10) */
+.balign 16
+h_n:    .hword 0x3e00, 0xc200, 0x4000, 0x3800, 0x3c00, 0x3c00, 0x3c00, 0x3c00
+h_m:    .hword 0xc100, 0x4400, 0x4000, 0x7c00, 0x3c00, 0x3c00, 0x3c00, 0x4200
+h_s:    .hword 0x3c00, 0x7d01, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000
+h_d:    .hword 0x3c00, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff
 f_r:    .word 0x3FC00000, 0xBFC00000    /* 1.5f, -1.5f */

@@ -275,8 +275,7 @@ Inlined per a per-host fidelity table (`be_vop_ok`):
 - **scalar FP**: FADD/FSUB/FMUL/FDIV/FNMUL, the FMADD/FMSUB/FNMADD/FNMSUB
   family — fused (AArch64 replays `fmadd`; x86-64 uses FMA3 231-forms with
   the addend preloaded, helper without FMA3), FSQRT/FABS/FNEG/FMOV(+imm,
-  +gpr), FMAX/FMIN(NM) (x86-64: `maxsd` *is* the interpreter's ternary),
-  FCMP/FCMPE, FCCMP/FCCMPE, FCSEL, every scalar FRINT mode (same FRINTA and
+  +gpr), FCMP/FCMPE, FCCMP/FCCMPE, FCSEL, every scalar FRINT mode (same FRINTA and
   RMode rules as the vector forms), and the conversions SCVTF/UCVTF,
   FCVTZS/FCVTZU and FCVT S↔D. On x86-64 FCVTZS/FCVTZU
   NaN-gate to 0 before the saturation clamps, matching the interpreter's
@@ -307,7 +306,8 @@ Inlined per a per-host fidelity table (`be_vop_ok`):
   FRECPE/FRSQRTE/FRECPX pages — all x86-64-declined. As with the s/d forms,
   half `FMAX/FMIN(NM)` and the MIN/MAX-flavored pairwise reductions
   stay interpreter helpers so ARM's NaN propagation and ±0 ordering are
-  exact.
+  exact. The AdvSIMD *scalar* half arithmetic -- three-same, pairwise and by
+  element, on `h` registers -- is the interpreter's on every host.
 
 The AArch64 backend re-emits the guest word itself with the register fields
 renumbered onto the V-register cache's host registers, so its semantics are the

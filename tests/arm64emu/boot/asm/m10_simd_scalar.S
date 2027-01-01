@@ -611,6 +611,86 @@ _start:
 	CKX x0, 0x0000000000000000, 111
 	umov x0, v0.d[1]
 	CKX x0, 0x0000000000000000, 1111
+	/* sqshl b0, b1, #1 */
+	adr x10, SqlB
+	ld1 {v1.16b}, [x10]
+	sqshl b0, b1, #1
+	umov x0, v0.d[0]
+	CKX x0, 0x000000000000007f, 112
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1112
+	/* sqshl b0, b1, #1 */
+	adr x10, SqlBn
+	ld1 {v1.16b}, [x10]
+	sqshl b0, b1, #1
+	umov x0, v0.d[0]
+	CKX x0, 0x0000000000000080, 113
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1113
+	/* uqshl b0, b1, #3 */
+	adr x10, SqlB
+	ld1 {v1.16b}, [x10]
+	uqshl b0, b1, #3
+	umov x0, v0.d[0]
+	CKX x0, 0x00000000000000ff, 114
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1114
+	/* sqshlu b0, b1, #1 */
+	adr x10, SqlBn
+	ld1 {v1.16b}, [x10]
+	sqshlu b0, b1, #1
+	umov x0, v0.d[0]
+	CKX x0, 0x0000000000000000, 115
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1115
+	/* sqshl h0, h1, #5 */
+	adr x10, SqlH
+	ld1 {v1.16b}, [x10]
+	sqshl h0, h1, #5
+	umov x0, v0.d[0]
+	CKX x0, 0x0000000000002460, 116
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1116
+	/* uqshl h0, h1, #9 */
+	adr x10, SqlH
+	ld1 {v1.16b}, [x10]
+	uqshl h0, h1, #9
+	umov x0, v0.d[0]
+	CKX x0, 0x000000000000ffff, 117
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1117
+	/* sqshlu h0, h1, #9 */
+	adr x10, SqlH
+	ld1 {v1.16b}, [x10]
+	sqshlu h0, h1, #9
+	umov x0, v0.d[0]
+	CKX x0, 0x000000000000ffff, 118
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1118
+	/* sqshl s0, s1, #31 */
+	adr x10, SqlS
+	ld1 {v1.16b}, [x10]
+	sqshl s0, s1, #31
+	umov x0, v0.d[0]
+	CKX x0, 0x0000000080000000, 119
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1119
+	/* uqshl s0, s1, #4 */
+	adr x10, SqlS
+	ld1 {v1.16b}, [x10]
+	uqshl s0, s1, #4
+	umov x0, v0.d[0]
+	CKX x0, 0x00000000ffffffff, 120
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1120
+	/* sqshlu s0, s1, #11 */
+	adr x10, SqlS2
+	ld1 {v1.16b}, [x10]
+	sqshlu s0, s1, #11
+	umov x0, v0.d[0]
+	CKX x0, 0x0000000000006000, 121
+	umov x0, v0.d[1]
+	CKX x0, 0x0000000000000000, 1121
 	movz x0, #0
 	b done
 fail:
@@ -655,3 +735,8 @@ FixSn: .word 0xc0d00000, 0x00000000, 0x00000000, 0x00000000
 FixD: .word 0x00000000, 0x405ef000, 0x00000000, 0x00000000
 SqluP: .word 0x00001000, 0x00000000, 0x00000000, 0x00000000
 SqluN: .word 0xffffffff, 0xffffffff, 0x00000000, 0x00000000
+SqlB: .word 0xa5a5a57e, 0xffffffff, 0x00000000, 0x00000000
+SqlBn: .word 0xa5a5a59c, 0xffffffff, 0x00000000, 0x00000000
+SqlH: .word 0xa5a50123, 0xffffffff, 0x00000000, 0x00000000
+SqlS: .word 0xffffffff, 0xa5a5a5a5, 0x00000000, 0x00000000
+SqlS2: .word 0x0000000c, 0xa5a5a5a5, 0x00000000, 0x00000000

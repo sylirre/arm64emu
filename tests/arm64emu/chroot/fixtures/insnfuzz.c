@@ -259,6 +259,9 @@ static const Tmpl templates[] = {
     { 0x5ee20c23, 0 },   /* sqadd d3, d1, d2 */
     { 0x7ea22c23, 0 },   /* uqsub s3, s1, s2 */
     { 0x5e224c23, 0 },   /* sqshl b3, b1, b2 */
+    { 0x5f0b7423, 0 },   /* sqshl b3, b1, #3 */
+    { 0x7f157423, 0 },   /* uqshl h3, h1, #5 */
+    { 0x7f2b6423, 0 },   /* sqshlu s3, s1, #11 */
     { 0x5e614823, 0 },   /* sqxtn h3, s1 */
     { 0x5e62b423, 0 },   /* sqdmulh h3, h1, h2 */
     /* ---- fp ---- */

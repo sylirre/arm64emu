@@ -435,9 +435,8 @@ static int fe_fpsimd(IRBlock *ir, u32 insn, u64 pc) {
             vclass = VC_FELEM;
     } else if ((insn & 0xDF000400u) == 0x5F000000u) {
         /* AdvSIMD scalar x indexed element (bit10=0): the FP subset in S/D.
-         * The half form is not implemented by the interpreter (UNDEF), and
-         * the saturating integer families keep the helper. A .d lane with L
-         * (bit 21) set is unallocated. */
+         * The half form (size 0) and the saturating integer families keep the
+         * helper. A .d lane with L (bit 21) set is unallocated. */
         unsigned U = (insn >> 29) & 1, opc = (insn >> 12) & 0xf;
         unsigned size = (insn >> 22) & 3, L = (insn >> 21) & 1;
         if ((opc == 0x9 || (!U && (opc == 0x1 || opc == 0x5))) &&
