@@ -531,8 +531,10 @@ static int ended_link(const char *t) {
 
 /* See machine.h. */
 static int fd_split;   /* 0 one table for all, 1 not, 2 not and no thread-self */
+static void tmpfs_split(void);
 void self_fd_split(void) {
     __atomic_store_n(&fd_split, procfs_no_thread_self() ? 2 : 1, __ATOMIC_RELEASE);
+    tmpfs_split();
 }
 const char *self_fd_dir(void) {
     int how = __atomic_load_n(&fd_split, __ATOMIC_ACQUIRE);
@@ -975,68 +977,135 @@ static int join_host(const char *host, const char *rem, char *out) {
  * `active` is CAS'd 0 -> -1 to claim, filled, then published with a store to 1;
  * a reader gates on observing active == 1, which also orders the guest/host
  * writes preceding the publish (release/acquire, cross-process via the shared
- * mapping + atomics). g_nbinds is a monotonic high-water bound. If the mmap
- * fails, the pointers keep addressing a private static table (per-process). */
+ * mapping + atomics). g_nbinds is a monotonic high-water bound.
+ *
+ * The region holds more than the session's table. A guest with a mount
+ * namespace of its own has a table of its own (bindtab_unshare), and who wants
+ * to know whether a directory is still mounted anywhere has to look at all of
+ * them (tmpfs_collect, below), so they are all here, where every process of the
+ * session has them mapped: g_tabs[0] is the session's, the others are handed
+ * out. Demand-zero pages, each: what no namespace uses costs address space. If
+ * the mmap fails, the pointers keep addressing a private static table
+ * (per-process). */
 static struct BindTab {
     int n;
     unsigned nextseq;       /* stack position handed to the next mount */
-    int tmpfs;              /* a tmpfs was mounted: there is a directory to
-                             * remove at the session's end (below) */
     struct Bind e[BIND_MAX];
 } g_bindtab_fallback;
+#define BINDTAB_N (sizeof(void *) == 8 ? 32 : 8)
+static struct BindTab *g_tabs = &g_bindtab_fallback;
+static int g_ntabs = 1;
 static struct Bind *g_binds = g_bindtab_fallback.e;
 static int *g_nbinds = &g_bindtab_fallback.n;
 static unsigned *g_bindseq = &g_bindtab_fallback.nextseq;
-static int *g_tmpfs_made = &g_bindtab_fallback.tmpfs;   /* the session's, also
-                             * in a process with a table of its own */
 
+/* What the session's processes tell each other about its emulated tmpfs
+ * mounts, in front of the tables ("when a tmpfs goes", below). All of it
+ * atomic, none of it a lock. */
+static struct TmpfsShare {
+    u32 made;               /* a tmpfs was mounted: there is a directory to
+                             * remove at the session's end */
+    u32 untracked;          /* somebody may be using one unseen: none is
+                             * removed before that end */
+    u32 split;              /* a thread has a descriptor table of its own */
+    u32 tabs;               /* g_tabs below this were ever used */
+    u32 seq;                /* numbers the directories */
+    u32 gen;                /* uses given up so far, ... */
+    u32 moving;             /* ...and being given up now */
+    u32 owed;               /* an unmounted one is there yet: whoever gives up
+                             * the use of one looks whether it can go */
+    u32 mute;               /* looks yet to come after a process died without
+                             * a word */
+} g_tmpfs_fallback = { .untracked = 1, .tabs = 1 }, *g_tsh = &g_tmpfs_fallback;
+#define TMPFS_SHARE_SIZE 4096
+
+/* ARM64EMU_TMPFS_DELAY=STEP:MS: one step of what follows is held for so long,
+ * where it has an emulated tmpfs to do with, so that the suite can have a tmpfs
+ * unmounted in the middle of it: `lookup`, a path between its walk and its pin;
+ * `mount`, one of something in a tmpfs, before it is in the table; `copy`, a
+ * namespace's, between an entry read and its copy made; `look`, the search for
+ * users (tmpfs_collect), before each process and before the tables. */
+static struct { char step[8]; int ms; } g_tmpfs_delay;
+static void tmpfs_hold_up(const char *step, const char *host);
+
+static int bind_snap_in(const struct Bind *e, const char *pfx, char *guest_out,
+                        char *host_out, size_t *glen_out, unsigned *seq_out,
+                        unsigned *hroot_out);
 static int bind_snap(int i, const char *pfx, char *guest_out, char *host_out,
                      size_t *glen_out, unsigned *seq_out, unsigned *hroot_out);
+static struct BindTab *bindtab_claim(int *k, void **lock);
+static void bindtab_moved(int k, void *lock, int alone, int undone);
 
 void bindtab_init(void) {
-    void *p = mmap(NULL, sizeof(struct BindTab), PROT_READ | PROT_WRITE,
-                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    _Static_assert(sizeof(struct TmpfsShare) <= TMPFS_SHARE_SIZE, "its room");
+    void *p = mmap(NULL, TMPFS_SHARE_SIZE + BINDTAB_N * sizeof(struct BindTab),
+                   PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return;   /* keep the private fallback */
-    struct BindTab *t = p;
-    g_binds = t->e;
-    g_nbinds = &t->n;
-    g_bindseq = &t->nextseq;
-    g_tmpfs_made = &t->tmpfs;
+    g_tsh = p;
+    g_tsh->tabs = 1;
+    g_tabs = (struct BindTab *)(void *)((char *)p + TMPFS_SHARE_SIZE);
+    g_ntabs = (int)BINDTAB_N;
+    g_binds = g_tabs->e;
+    g_nbinds = &g_tabs->n;
+    g_bindseq = &g_tabs->nextseq;
 }
 
 /* A guest that asked for a mount namespace of its own (clone/unshare with
- * CLONE_NEWNS) gets a private copy of the table, in a fresh shared region: its
+ * CLONE_NEWNS) gets a private copy of the table, one of the region's: its
  * own fork children keep sharing it -- a fork does not leave the namespace --
  * while its mounts, and the re-rooting bubblewrap does with them, stay
  * invisible to the rest of the session. Session-wide sharing is otherwise the
  * right default (the `mount` command runs as a child of the shell that must
  * see the result), so this is the one place it is broken.
  *
- * The previous region is deliberately left mapped: sibling threads may be
- * reading it through g_binds right now, and it is demand-zero pages of a
- * process that unshares at most a handful of times. */
-void bindtab_unshare(void) {
-    void *p = mmap(NULL, sizeof(struct BindTab), PROT_READ | PROT_WRITE,
-                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return;   /* keep sharing rather than fail the guest */
-    struct BindTab *t = p;
+ * The table it had is deliberately left as it is: sibling threads may be
+ * reading it through g_binds right now. `alone` says there are none.
+ *
+ * A mount taken off the table being copied must not live on in the copy only
+ * because it was read just before: whoever took it off has looked at the
+ * tables since and may have removed its directory. So each entry is looked at
+ * again once its copy can be seen, and the copy taken back if it has gone. */
+void bindtab_unshare(int alone) {
+    int k = -1, undone = 0;
+    void *lock = NULL;
+    struct BindTab *t = bindtab_claim(&k, &lock);
+    if (!t) return;                /* keep sharing rather than fail the guest */
     int n = __atomic_load_n(g_nbinds, __ATOMIC_SEQ_CST);
     if (n > BIND_MAX) n = BIND_MAX;
+    /* A dead namespace's entries, if it had the table before. Who still reads
+     * them here -- nobody lives by them -- is told by the slot's seqlock, which
+     * goes on from where it was (bind_add). */
+    for (int i = 0; i < BIND_MAX; i++)
+        __atomic_store_n(&t->e[i].active, 0, __ATOMIC_SEQ_CST);
     for (int i = 0; i < n; i++) {
+        struct Bind *e = &t->e[i];
         unsigned sq;
-        if (!bind_snap(i, NULL, t->e[i].guest, t->e[i].host, NULL, &sq,
-                       &t->e[i].hroot)) continue;
-        t->e[i].ro = __atomic_load_n(&g_binds[i].ro, __ATOMIC_SEQ_CST);
-        t->e[i].locked = __atomic_load_n(&g_binds[i].locked, __ATOMIC_SEQ_CST);
-        t->e[i].seq = sq;
-        t->e[i].lock = 0;     /* fresh region: nothing has ever written here */
-        t->e[i].active = 1;   /* private region: no other reader yet */
+        __atomic_fetch_add(&e->lock, 1, __ATOMIC_RELAXED);   /* odd */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        int got = bind_snap(i, NULL, e->guest, e->host, NULL, &sq, &e->hroot);
+        if (got) {
+            e->ro = __atomic_load_n(&g_binds[i].ro, __ATOMIC_SEQ_CST);
+            e->locked = __atomic_load_n(&g_binds[i].locked, __ATOMIC_SEQ_CST);
+            e->seq = sq;
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_fetch_add(&e->lock, 1, __ATOMIC_RELAXED);   /* even */
+        if (!got) continue;
+        tmpfs_hold_up("copy", e->host);
+        __atomic_store_n(&e->active, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_binds[i].active, __ATOMIC_SEQ_CST) != 1 ||
+            __atomic_load_n(&g_binds[i].seq, __ATOMIC_SEQ_CST) != sq) {
+            __atomic_store_n(&e->active, 0, __ATOMIC_SEQ_CST);
+            undone = 1;
+        }
     }
-    t->n = n;
+    __atomic_store_n(&t->n, n, __ATOMIC_SEQ_CST);
     t->nextseq = __atomic_load_n(g_bindseq, __ATOMIC_SEQ_CST);
     g_binds = t->e;
     g_nbinds = &t->n;
     g_bindseq = &t->nextseq;
+    bindtab_moved(k, lock, alone, undone);
 }
 
 /* --- tmpfs backing directories --------------------------------------------
@@ -1046,10 +1115,12 @@ void bindtab_unshare(void) {
  * original reappearing on umount. bubblewrap builds its whole sandbox scaffold
  * in such a tmpfs, so this is what makes it (and flatpak-style helpers) run.
  *
- * The directories live under one per-invocation session directory, which the
- * session's last process removes, all of them at once; what a session killed
- * before it could do that left behind is swept by the next invocation, which
- * can tell that it is over ("how long a tmpfs lasts", below).
+ * The directories live under one per-invocation session directory. One that is
+ * unmounted goes as soon as nobody uses it any more ("when a tmpfs goes",
+ * below); the rest the session's last process removes, all of them at once;
+ * and what a session killed before it could do that left behind is swept by
+ * the next invocation, which can tell that it is over ("how long a tmpfs
+ * lasts", next).
  * Backing store choice mirrors the IPC broker's fallback (proctab.c): real
  * tmpfs where the host has an ownerless one, app-writable dirs on Android. */
 static const char *tmpfs_base(void) {
@@ -1134,8 +1205,9 @@ int a64_mfdfile(int cloexec) {
     return fd;
 }
 
-/* How long a tmpfs lasts: as long as the mount table that shows it, which is
- * until the last process of the session is gone. The first one's death says
+/* How long a tmpfs lasts: unless it is unmounted, as long as the mount table
+ * that shows it, which is until the last process of the session is gone (or of
+ * the mount namespace whose table it is). The first one's death says
  * nothing -- a daemon outlives it and goes on using the mount -- and no process
  * can keep count of the others, since a SIGKILL takes one away without a word.
  * The kernel can: all the processes of a session hold one lock between them,
@@ -1148,7 +1220,9 @@ int a64_mfdfile(int cloexec) {
  * alone, and the lock is gone when the last process is, however it went.
  * Anybody can ask whether a session's byte is locked: a process on its way out,
  * to learn whether it was the last (tmpfs_session_leave), and the start of
- * another session, about every directory it finds (tmpfs_sweep_stale).
+ * another session, about every directory it finds (tmpfs_sweep_stale). The
+ * bytes after it are the mount namespaces': the processes of the one that has
+ * table k (bindtab_claim) hold the lock on the k-th in the same way.
  *
  * The directory's name says what to ask:
  *
@@ -1159,7 +1233,8 @@ int a64_mfdfile(int cloexec) {
  * neither may take them for free. A session that gets no such lock -- a kernel
  * before 3.15 has none -- is "arm64emu-tmpfs.<uid>.<root pid>" and is judged by
  * its first process alone. None of its processes can tell that it is the last,
- * so its directory is left for the next start. */
+ * so its directory is left for the next start, with what was not unmounted; and
+ * none that a namespace is over, whose mounts stay until then as well. */
 #ifndef F_OFD_GETLK
 #define F_OFD_GETLK 36
 #define F_OFD_SETLK 37
@@ -1169,6 +1244,10 @@ static struct {
     char name[80];        /* the session directory's */
     void *lock;           /* the mapping that keeps the lock */
     u64 at, dev;          /* the byte it is on, 0 if there is none; the device */
+    int tab;              /* the mount table we live by: g_tabs[tab], -1 for one
+                           * that is not there */
+    void *tablock;        /* the mapping that keeps its lock, NULL for the
+                           * session's */
 } g_tmpfs;
 
 /* Is byte `at` of /dev/zero locked? 1 or 0, or -1 when that cannot be told:
@@ -1192,6 +1271,10 @@ static int tmpfs_lock_held(u64 at, u64 dev) {
 void tmpfs_session_lock(struct Machine *m) {
     unsigned uid = (unsigned)getuid(), pid = (unsigned)getpid();
     snprintf(g_tmpfs.name, sizeof g_tmpfs.name, "arm64emu-tmpfs.%u.%u", uid, pid);
+    const char *hold = getenv("ARM64EMU_TMPFS_DELAY");
+    if (!hold || sscanf(hold, "%7[a-z]:%d", g_tmpfs_delay.step, &g_tmpfs_delay.ms) != 2 ||
+        g_tmpfs_delay.ms < 0 || g_tmpfs_delay.ms > 10000)
+        g_tmpfs_delay.ms = 0;
     if (!m->fake_id || getenv("ARM64EMU_TMPFS_FORCE_OLD")) return;
     int fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
@@ -1219,7 +1302,51 @@ void tmpfs_session_lock(struct Machine *m) {
  * broker) does not count. */
 void tmpfs_session_forget(void) {
     if (g_tmpfs.lock) munmap(g_tmpfs.lock, 1);
-    g_tmpfs.lock = NULL;
+    if (g_tmpfs.tablock) munmap(g_tmpfs.tablock, 1);
+    g_tmpfs.lock = g_tmpfs.tablock = NULL;
+}
+
+/* A table for a mount namespace of its own (bindtab_unshare): *k its number,
+ * *lock what keeps the lock on that number's byte. Nobody has to give one
+ * back: a table is free when its byte is, and taking that lock, which no one
+ * else can have then, is the claim. Without such locks there is no telling when
+ * a namespace is over, and a table is handed out once. None left: one of the
+ * namespace's own, which nobody else can look at, and so no tmpfs is removed
+ * before the session's end any more. NULL if that cannot be had either. */
+static struct BindTab *bindtab_claim(int *k, void **lock) {
+    struct TmpfsShare *sh = g_tsh;
+    if (g_ntabs > 1 && g_tmpfs.at) {
+        int got = 0;
+        fdwin_enter();   /* the lock's descriptor: ours, briefly (machine.h) */
+        int fd = open("/dev/zero", O_RDWR | O_CLOEXEC);
+        for (int i = 1; fd >= 0 && !got && i < g_ntabs; i++) {
+            struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
+                                .l_start = (off_t)(g_tmpfs.at + (u64)i), .l_len = 1 };
+            if (fcntl(fd, F_OFD_SETLK, &fl) != 0) continue;
+            void *p = mmap(NULL, 1, PROT_NONE, MAP_PRIVATE, fd, 0);
+            if (p == MAP_FAILED) break;
+            *lock = p;
+            *k = got = i;
+        }
+        if (fd >= 0) close(fd);
+        fdwin_leave();
+        if (got) {
+            u32 cur = __atomic_load_n(&sh->tabs, __ATOMIC_SEQ_CST);
+            while ((u32)got >= cur &&
+                   !__atomic_compare_exchange_n(&sh->tabs, &cur, (u32)got + 1, 1,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            return &g_tabs[got];
+        }
+    } else if (g_ntabs > 1 && __atomic_load_n(&sh->tabs, __ATOMIC_SEQ_CST) < (u32)g_ntabs) {
+        u32 i = __atomic_fetch_add(&sh->tabs, 1, __ATOMIC_SEQ_CST);
+        if (i < (u32)g_ntabs) { *k = (int)i; return &g_tabs[i]; }
+    }
+    void *p = mmap(NULL, sizeof(struct BindTab), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    tmpfs_untracked();
+    return p;
 }
 
 /* Recursively delete the entry `name` inside the already-open directory
@@ -1258,7 +1385,9 @@ static int rm_dir_open(int dirfd, const char *name) {
 }
 
 static void rm_rf_at(int dirfd, const char *name, int depth, int top) {
-    static unsigned moved;   /* to the top: by the one thread that is at this */
+    /* Moved to the top, by every thread that is at this: the others' only make
+     * for a pass too many. And what those are called there. */
+    static unsigned moved, named;
     int fd = rm_dir_open(dirfd, name);
     if (fd < 0) {
         /* Not a directory (or a symlink to one): drop the name itself. A real
@@ -1274,8 +1403,10 @@ static void rm_rf_at(int dirfd, const char *name, int depth, int top) {
     if (depth == RM_DEPTH) {
         char up[40];
         close(fd);
-        snprintf(up, sizeof up, "deep.%d.%u", (int)getpid(), moved);
-        if (renameat(dirfd, name, top, up) == 0) moved++;
+        snprintf(up, sizeof up, "deep.%d.%u", (int)getpid(),
+                 __atomic_fetch_add(&named, 1, __ATOMIC_RELAXED));
+        if (renameat(dirfd, name, top, up) == 0)
+            __atomic_fetch_add(&moved, 1, __ATOMIC_RELAXED);
         return;
     }
     DIR *d = fdopendir(fd);
@@ -1283,7 +1414,7 @@ static void rm_rf_at(int dirfd, const char *name, int depth, int top) {
     if (!depth) top = fd;
     unsigned before;
     do {
-        before = moved;
+        before = __atomic_load_n(&moved, __ATOMIC_RELAXED);
         rewinddir(d);
         struct dirent *de;
         while ((de = readdir(d))) {
@@ -1295,58 +1426,421 @@ static void rm_rf_at(int dirfd, const char *name, int depth, int top) {
             else
                 unlinkat(fd, de->d_name, 0);
         }
-    } while (!depth && moved != before);
+    } while (!depth && __atomic_load_n(&moved, __ATOMIC_RELAXED) != before);
     closedir(d);                       /* closes fd */
     unlinkat(dirfd, name, AT_REMOVEDIR);
 }
 
-/* Fresh empty directory to back one tmpfs mount. */
-int tmpfs_dir_new(char *host_out) {
+/* The session's directory, opened without following a link and only if it is a
+ * private one of ours: its base is world-writable, so "it exists" is not "we
+ * made it". A descriptor, or -errno. Everything in it is reached relative to
+ * that, so the name cannot be swapped for a symlink between the check and the
+ * use. In a window (machine.h). */
+static int tmpfs_sess_open(const char *base) {
+    char sess[PATH_MAX];
+    int r = snprintf(sess, sizeof sess, "%s/%s", base, g_tmpfs.name);
+    if (r <= 0 || r >= PATH_MAX) return -ENAMETOOLONG;
+    int sfd = open(sess, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return -errno;
+    struct stat st;
+    r = fstat(sfd, &st) != 0 ? -errno :
+        st.st_uid != getuid() || (st.st_mode & (S_IRWXG | S_IRWXO)) ? -EACCES : 0;
+    if (r < 0) { close(sfd); return r; }
+    return sfd;
+}
+
+/* Fresh empty directory to back one tmpfs mount. *hold receives a descriptor
+ * on it, for the caller to give back (tmpfs_unhold) when the mount is in the
+ * table. Until then it is what says that somebody wants the directory, which
+ * comes by the name a collector looks at (tmpfs_collect) only once it is open:
+ * it is made under another and renamed. */
+int tmpfs_dir_new(char *host_out, int *hold) {
     char sess[PATH_MAX];
     const char *base = tmpfs_base();
     if (!base) return -EACCES;
     int r = snprintf(sess, sizeof sess, "%s/%s", base, g_tmpfs.name);
     if (r <= 0 || r >= PATH_MAX) return -ENAMETOOLONG;
-    __atomic_store_n(g_tmpfs_made, 1, __ATOMIC_SEQ_CST);
-    if (mkdir(sess, 0700) != 0 && errno != EEXIST) return -errno;
+    __atomic_store_n(&g_tsh->made, 1, __ATOMIC_SEQ_CST);
     /* EEXIST is the ordinary case -- a sibling process of this session got
-     * here first -- but the base is world-writable, so "it exists" is not
-     * "we made it": open it without following and insist it is a private
-     * directory of ours before creating anything inside. Every leaf is then
-     * made relative to that fd, so the session name cannot be swapped for a
-     * symlink between the check and the mkdir. */
-    fdwin_enter();   /* the session directory's fd: ours, briefly (machine.h) */
-    int sfd = open(sess, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (sfd < 0) { r = -errno; fdwin_leave(); return r; }
-    struct stat st;
-    if (fstat(sfd, &st) != 0) { r = -errno; close(sfd); fdwin_leave(); return r; }
-    if (st.st_uid != getuid() || (st.st_mode & (S_IRWXG | S_IRWXO))) {
-        close(sfd);
-        fdwin_leave();
-        return -EACCES;
-    }
-    /* The counter only has to be unique within this process; mkdirat resolves
-     * a collision with a sibling process by failing, and we retry. Bumped
-     * atomically all the same: guest threads mount concurrently, and two
-     * landing on the same value would spend a retry each on the same name --
-     * and `seq++` on a shared int is a data race whatever it costs. */
-    static int seq;
+     * here first. */
+    if (mkdir(sess, 0700) != 0 && errno != EEXIST) return -errno;
+    fdwin_enter();   /* the descriptors here: ours, briefly (machine.h) */
+    int sfd = tmpfs_sess_open(base);
+    if (sfd < 0) { fdwin_leave(); return sfd; }
+    /* The counter is the session's, so a name is taken only where that is not
+     * shared (bindtab_init) or the directory is an earlier session's, judged by
+     * a pid that is ours now. */
+    r = -ENOSPC;
     for (int tries = 0; tries < 4096; tries++) {
-        char leaf[64];
-        snprintf(leaf, sizeof leaf, "%d.%d", (int)getpid(),
-                 __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
+        char leaf[32], tmp[40];
+        snprintf(leaf, sizeof leaf, "%d.%u", (int)getpid(),
+                 __atomic_fetch_add(&g_tsh->seq, 1, __ATOMIC_RELAXED));
+        snprintf(tmp, sizeof tmp, "new.%s", leaf);
         int n = snprintf(host_out, PATH_MAX, "%s/%s", sess, leaf);
-        if (n <= 0 || n >= PATH_MAX) { close(sfd); fdwin_leave(); return -ENAMETOOLONG; }
-        if (mkdirat(sfd, leaf, 0755) == 0) { close(sfd); fdwin_leave(); return 0; }
-        if (errno != EEXIST) { r = -errno; close(sfd); fdwin_leave(); return r; }
+        if (n <= 0 || n >= PATH_MAX) { r = -ENAMETOOLONG; break; }
+        if (faccessat(sfd, leaf, F_OK, 0) == 0) continue;
+        if (mkdirat(sfd, tmp, 0755) != 0) {
+            if (errno == EEXIST) continue;
+            r = -errno;
+            break;
+        }
+        int fd = openat(sfd, tmp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0 || renameat(sfd, tmp, sfd, leaf) != 0) {
+            r = -errno;
+            if (fd >= 0) close(fd);
+            unlinkat(sfd, tmp, AT_REMOVEDIR);
+            break;
+        }
+        *hold = fdheld_add(fd);
+        r = 0;
+        break;
     }
     close(sfd);
     fdwin_leave();
-    return -ENOSPC;
+    return r;
+}
+
+/* When a tmpfs goes: as soon as it is mounted nowhere and nobody is in it. A
+ * kernel refuses to unmount one that is in use, or, asked for MNT_DETACH, takes
+ * it out of the tree and lets it go when the last use ends. Here the unmount
+ * always succeeds, and the directory goes the second way: a program whose
+ * working directory it was goes on working there. (It used to stay until the
+ * session's end, whoever had unmounted it, and a long session that mounts and
+ * unmounts, or runs one sandbox after another, kept every file of every one.)
+ *
+ * What counts as a use:
+ *
+ *   - a mount, in the table of any namespace that is not over: of the directory,
+ *     or of something in it, which a `mount --bind` and a pivot_root make;
+ *   - a descriptor or a working directory in it, of any process of the
+ *     registry's: what /proc/<pid>/fd and cwd lead to. That includes the
+ *     emulator's own descriptors, so a path being looked up is a use as well.
+ *     Of those, one that lasts says when it is given up (fdheld_close); one that
+ *     is there for an instant does not, and is waited out by looking again.
+ *
+ * Nobody counts them, since a SIGKILL takes a user away without a word. They
+ * are looked for (tmpfs_collect) each time one may have been the last: an
+ * unmount, and, while an unmounted directory is there (`owed`), a close, a
+ * chdir, an execve or an exit that gives one up, and the reaping of a process
+ * that died without a word. The end of a namespace is the unmount of all it had
+ * mounted (bubblewrap's every mount goes that way). Of a sandbox that is killed
+ * the process reaped is often not the last: that is a child of it, killed with
+ * it, still dying by then and nobody's here to wait for. So the next few
+ * children reaped, whatever they died of, are a reason to look as well.
+ *
+ * There is no lock to do it under -- a process that is stopped or killed would
+ * keep it -- so a look can miss a use that changes its place meanwhile: a
+ * directory opened by the name that is then unmounted, a descriptor that became
+ * a working directory, or a child's. What is found unused counts only if
+ * nothing of the kind happened from the look's beginning to its end: no use was
+ * given up (`gen`, and `moving` while one is) and no process was born
+ * (proctab_census). Or else it looks again. And whoever looks a name up sees by
+ * `gen` whether an unmount came in between, and looks it up again
+ * (path_resolve_pin), so that it has the tmpfs or what was under it, and no
+ * name in a directory about to go.
+ *
+ * In doubt the directory stays, until the next look or the session's end: a
+ * process that cannot be looked at, or was given no place in the registry, a
+ * namespace whose table nobody can see. One use is not seen and not in doubt: a
+ * directory's descriptor on its way through a socket, which its sender has
+ * closed and nobody has received. */
+struct TmpfsLeaf { char name[32]; u8 used, mounted; };
+struct TmpfsScan { struct TmpfsLeaf *v; int n, any, unsure; };
+enum { TMPFS_AGAIN, TMPFS_IN_USE, TMPFS_DONE };
+
+static void tmpfs_split(void) { __atomic_store_n(&g_tsh->split, 1, __ATOMIC_SEQ_CST); }
+void tmpfs_untracked(void) { __atomic_store_n(&g_tsh->untracked, 1, __ATOMIC_SEQ_CST); }
+
+/* A process is gone without having said so itself: a look at this reap and at
+ * the next two. Memory alone: the capture handler reaps too. */
+void tmpfs_mute_death(void) { __atomic_store_n(&g_tsh->mute, 3, __ATOMIC_SEQ_CST); }
+
+/* The tmpfs of this session that the host's `path` is in, or is: where its
+ * name begins in it, and how long that is. NULL: in none. By the session's
+ * name and not by the base's, which /proc spells without the links in it. */
+static const char *tmpfs_leaf_of(const char *path, size_t *len) {
+    size_t sl = strlen(g_tmpfs.name);
+    for (const char *p = path; sl && (p = strstr(p, g_tmpfs.name)); p += sl)
+        if (p > path && p[-1] == '/' && p[sl] == '/' &&
+            p[sl + 1] >= '0' && p[sl + 1] <= '9') {
+            *len = strspn(p + sl + 1, "0123456789.");
+            return p + sl + 1;
+        }
+    return NULL;
+}
+
+/* See g_tmpfs_delay. `host`: the file the step is about, NULL for a step that
+ * is about them all. */
+static void tmpfs_hold_up(const char *step, const char *host) {
+    size_t l;
+    int ms = g_tmpfs_delay.ms;
+    if (!ms || strcmp(step, g_tmpfs_delay.step) || (host && !tmpfs_leaf_of(host, &l)))
+        return;
+    struct timespec t = { ms / 1000, ms % 1000 * 1000000L };
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) ;
+}
+
+static void tmpfs_mark(struct TmpfsScan *s, const char *path, int mounted) {
+    size_t l;
+    const char *nm = tmpfs_leaf_of(path, &l);
+    if (!nm) return;
+    s->any = 1;
+    for (int i = 0; i < s->n; i++)
+        if (strlen(s->v[i].name) == l && !memcmp(s->v[i].name, nm, l)) {
+            if (mounted) s->v[i].mounted = 1;
+            else s->v[i].used = 1;
+            return;
+        }
+}
+
+static void tmpfs_scan_link(struct TmpfsScan *s, int dfd, const char *name) {
+    char buf[PATH_MAX];
+    ssize_t n = readlinkat(dfd, name, buf, sizeof buf - 1);
+    if (n < 0) {
+        if (errno == EACCES || errno == EPERM) s->unsure = 1;   /* not: closed */
+        return;
+    }
+    buf[n] = 0;
+    tmpfs_mark(s, buf, 0);
+}
+
+static void tmpfs_scan_fds(struct TmpfsScan *s, const char *dir) {
+    fdwin_enter();   /* the listing's descriptor: ours, briefly (machine.h) */
+    DIR *d = opendir(dir);
+    if (!d) s->unsure |= errno != ENOENT && errno != ESRCH;   /* but: gone */
+    else {
+        struct dirent *de;
+        while ((de = readdir(d)))
+            if (de->d_name[0] != '.') tmpfs_scan_link(s, dirfd(d), de->d_name);
+        closedir(d);
+    }
+    fdwin_leave();
+}
+
+/* What the process `proc` ("/proc/<pid>", "/proc/self") has in them. */
+static void tmpfs_scan_proc(struct TmpfsScan *s, const char *proc) {
+    char p[80];
+    snprintf(p, sizeof p, "%s/fd", proc);
+    tmpfs_scan_fds(s, p);
+    snprintf(p, sizeof p, "%s/cwd", proc);
+    tmpfs_scan_link(s, AT_FDCWD, p);
+    if (!__atomic_load_n(&g_tsh->split, __ATOMIC_SEQ_CST)) return;
+    snprintf(p, sizeof p, "%s/task", proc);
+    fdwin_enter();
+    DIR *d = opendir(p);
+    if (!d) s->unsure |= errno != ENOENT && errno != ESRCH;
+    else {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            snprintf(p, sizeof p, "%.24s/task/%.16s/fd", proc, de->d_name);
+            tmpfs_scan_fds(s, p);
+        }
+        closedir(d);
+    }
+    fdwin_leave();
+}
+
+/* Is the namespace over that has table `k`? */
+static int bindtab_over(int k) {
+    if (k <= 0 || !g_tmpfs.at) return 0;
+    fdwin_enter();
+    int r = tmpfs_lock_held(g_tmpfs.at + (u64)k, g_tmpfs.dev) == 0;
+    fdwin_leave();
+    return r;
+}
+
+/* The directories there are, by name. */
+static void tmpfs_scan_list(struct TmpfsScan *s, const char *base) {
+    fdwin_enter();
+    int sfd = tmpfs_sess_open(base);
+    DIR *d = sfd >= 0 ? fdopendir(sfd) : NULL;
+    if (!d) {
+        if (sfd != -ENOENT) s->unsure = 1;
+        if (sfd >= 0) close(sfd);
+        fdwin_leave();
+        return;
+    }
+    struct dirent *de;
+    int cap = 0;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9' ||
+            strlen(de->d_name) >= sizeof s->v->name) continue;
+        if (s->n == cap) {
+            int nc = cap ? cap * 2 : 16;
+            struct TmpfsLeaf *nv = realloc(s->v, (size_t)nc * sizeof *nv);
+            if (!nv) { s->unsure = 1; break; }
+            s->v = nv;
+            cap = nc;
+        }
+        memset(&s->v[s->n], 0, sizeof *s->v);
+        strcpy(s->v[s->n++].name, de->d_name);
+    }
+    closedir(d);   /* closes sfd */
+    fdwin_leave();
+}
+
+/* One look at all of it, in the one order that will do -- the directories,
+ * then who is in them, then where they are mounted: a mount is made with its
+ * source open, and that closed when it is in the table. */
+static int tmpfs_collect(const char *base) {
+    struct TmpfsShare *sh = g_tsh;
+    struct TmpfsScan s = { 0 };
+    int born = 0, r = TMPFS_DONE;
+    u32 gen = __atomic_load_n(&sh->gen, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&sh->moving, __ATOMIC_SEQ_CST)) return TMPFS_AGAIN;
+    u64 census = proctab_census(&born);
+    if (born) return TMPFS_AGAIN;
+    tmpfs_scan_list(&s, base);
+    if (!s.n) goto out;
+    for (int i = 0, n = proctab_slots(); i < n; i++) {
+        char proc[32];
+        s32 pid = proctab_running_at(i);
+        if (!pid) continue;
+        snprintf(proc, sizeof proc, "/proc/%d", (int)pid);
+        tmpfs_hold_up("look", NULL);
+        int unsure = s.unsure;
+        s.unsure = 0;
+        tmpfs_scan_proc(&s, proc);
+        /* One killed that nobody has waited for has nothing, which the host
+         * says by refusing to show it. */
+        s.unsure = unsure || (s.unsure && !proctab_zombie(pid));
+    }
+    tmpfs_hold_up("look", NULL);
+    u32 tabs = __atomic_load_n(&sh->tabs, __ATOMIC_SEQ_CST);
+    for (int k = 0; k < g_ntabs && (u32)k < tabs; k++) {
+        if (bindtab_over(k)) continue;
+        for (int i = 0; i < BIND_MAX; i++) {
+            char host[PATH_MAX];
+            if (bind_snap_in(&g_tabs[k].e[i], NULL, NULL, host, NULL, NULL, NULL))
+                tmpfs_mark(&s, host, 1);
+        }
+    }
+    if (proctab_census(&born) != census || born ||
+        __atomic_load_n(&sh->moving, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&sh->gen, __ATOMIC_SEQ_CST) != gen) {
+        r = TMPFS_AGAIN;
+        goto out;
+    }
+    for (int i = 0; i < s.n; i++) {
+        if (s.v[i].mounted) continue;
+        if (s.v[i].used || s.unsure) { r = TMPFS_IN_USE; continue; }
+        fdwin_enter();
+        int sfd = tmpfs_sess_open(base);
+        if (sfd >= 0) { rm_rf_at(sfd, s.v[i].name, 0, -1); close(sfd); }
+        fdwin_leave();
+    }
+out:
+    if (s.unsure) r = TMPFS_IN_USE;
+    free(s.v);
+    return r;
+}
+
+/* Remove what is unmounted and unused. Whatever cannot go yet is owed: said
+ * before the look, so that who gives one up during it says so, and taken back
+ * if nothing is left and nobody began another look since. */
+static void tmpfs_reclaim(void) {
+    struct TmpfsShare *sh = g_tsh;
+    const char *base = tmpfs_base();
+    if (!base || !__atomic_load_n(&sh->made, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&sh->untracked, __ATOMIC_SEQ_CST) || !proctab_slots())
+        return;
+    u32 v;
+    do v = __atomic_add_fetch(&sh->owed, 1, __ATOMIC_SEQ_CST); while (!v);
+    for (int t = 0, used = 0; t < 50; t++) {
+        int r = tmpfs_collect(base);
+        if (r == TMPFS_DONE) {
+            __atomic_compare_exchange_n(&sh->owed, &v, 0, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST);
+            return;
+        }
+        if (r == TMPFS_IN_USE && ++used == 3) return;
+        nanosleep(&(struct timespec){ 0, 200000 }, NULL);
+    }
+}
+
+void tmpfs_settle(void) {
+    u32 v = __atomic_load_n(&g_tsh->mute, __ATOMIC_SEQ_CST);
+    /* Lost to another one: that looks, or a death since has it looked for. */
+    if (v && __atomic_compare_exchange_n(&g_tsh->mute, &v, v - 1, 0, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_SEQ_CST))
+        tmpfs_reclaim();
+}
+
+/* A use given up, between these two. */
+static void tmpfs_move_begin(void) {
+    __atomic_add_fetch(&g_tsh->moving, 1, __ATOMIC_SEQ_CST);
+}
+static void tmpfs_move_end(void) {
+    __atomic_add_fetch(&g_tsh->gen, 1, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&g_tsh->moving, 1, __ATOMIC_SEQ_CST);
+}
+
+enum { LETGO_NOT_OWED, LETGO_ELSEWHERE, LETGO_OURS };
+int tmpfs_letgo(int fd) {
+    if (!__atomic_load_n(&g_tsh->owed, __ATOMIC_SEQ_CST)) return LETGO_NOT_OWED;
+    struct TmpfsScan s = { 0 };
+    if (fd == TMPFS_LETGO_ALL) tmpfs_scan_proc(&s, "/proc/self");
+    else if (fd == TMPFS_LETGO_CWD) tmpfs_scan_link(&s, AT_FDCWD, "/proc/self/cwd");
+    else {
+        char link[64];
+        snprintf(link, sizeof link, "%s/%d", self_fd_dir(), fd);
+        tmpfs_scan_link(&s, AT_FDCWD, link);
+    }
+    if (!s.any) return LETGO_ELSEWHERE;
+    tmpfs_move_begin();
+    return LETGO_OURS;
+}
+void tmpfs_letgone(int was) {
+    if (was == LETGO_OURS) tmpfs_move_end();
+    else if (was == LETGO_ELSEWHERE) return;
+    /* Not owed a moment ago: a look that began since may have seen it. */
+    else if (!__atomic_load_n(&g_tsh->owed, __ATOMIC_SEQ_CST)) return;
+    tmpfs_reclaim();
+}
+
+unsigned tmpfs_gen(void) { return __atomic_load_n(&g_tsh->gen, __ATOMIC_SEQ_CST); }
+
+int tmpfs_hold(const char *host, unsigned gen, int *hold) {
+    size_t l;
+    *hold = -1;
+    if (!tmpfs_leaf_of(host, &l)) return 0;
+    fdwin_enter();
+    int fd = open(host, O_PATH | O_NOFOLLOW | O_CLOEXEC), e = errno;
+    if (fd >= 0) fdheld_add(fd);
+    fdwin_leave();
+    if (tmpfs_gen() != gen) { fdheld_close(fd); return -EAGAIN; }
+    if (fd < 0) return -e;
+    *hold = fd;
+    return 0;
+}
+void tmpfs_unhold(int hold, int unused) {
+    if (hold < 0) return;
+    fdheld_close(hold);
+    if (unused || __atomic_load_n(&g_tsh->owed, __ATOMIC_SEQ_CST)) tmpfs_reclaim();
+}
+
+/* We live by another table now (bindtab_unshare), `undone` if a mount was
+ * taken back from it. The one before is let go of, unless a sibling thread may
+ * be reading it yet: then it is ours as long as we are. */
+static void bindtab_moved(int k, void *lock, int alone, int undone) {
+    int was = g_tmpfs.tab;
+    void *waslock = g_tmpfs.tablock;
+    g_tmpfs.tab = k;
+    g_tmpfs.tablock = lock;
+    if (waslock && alone) {
+        munmap(waslock, 1);
+        undone |= bindtab_over(was);
+    }
+    if (undone) tmpfs_reclaim();
 }
 
 /* The last thing a process does before it ends: let go of the session's lock
- * and, if nobody else has it, remove the session's directory.
+ * and, if nobody else has it, remove the session's directory; if somebody has,
+ * only what this process was the last to use ("when a tmpfs goes") -- the
+ * mounts of a namespace it was the last of, and what it has open or is in. It
+ * has them yet, but the registry has it down for one that has ended, which no
+ * look goes by.
  *
  * No child may come of this process any more. A sibling thread's fork would
  * make one that does not hold the lock, and it may do so after this has found
@@ -1354,17 +1848,32 @@ int tmpfs_dir_new(char *host_out) {
  * for, is never closed; and since the thread that waits has every lock of the
  * emulator's by then, nothing that takes one may come after this. */
 void tmpfs_session_leave(void) {
-    if (!g_tmpfs.at || !__atomic_load_n(g_tmpfs_made, __ATOMIC_SEQ_CST)) return;
-    fdwin_enter();
-    void *lock = __atomic_exchange_n(&g_tmpfs.lock, NULL, __ATOMIC_ACQ_REL);
-    while (!lock) pause();   /* a sibling is ending the process, and is at it */
-    munmap(lock, 1);
-    if (tmpfs_lock_held(g_tmpfs.at, g_tmpfs.dev) != 0) return;
-    const char *base = tmpfs_base();
-    int bfd = base ? open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
-    if (bfd < 0) return;
-    rm_rf_at(bfd, g_tmpfs.name, 0, -1);
-    close(bfd);
+    if (!__atomic_load_n(&g_tsh->made, __ATOMIC_SEQ_CST)) return;
+    int last = 0;
+    if (__atomic_load_n(&g_tsh->owed, __ATOMIC_SEQ_CST)) {
+        struct TmpfsScan s = { 0 };
+        tmpfs_scan_proc(&s, "/proc/self");
+        last = s.any;
+    }
+    if (g_tmpfs.at) {
+        fdwin_enter();
+        void *lock = __atomic_exchange_n(&g_tmpfs.lock, NULL, __ATOMIC_ACQ_REL);
+        while (!lock) pause();   /* a sibling is ending the process, and is at it */
+        munmap(lock, 1);
+        if (tmpfs_lock_held(g_tmpfs.at, g_tmpfs.dev) == 0) {
+            const char *base = tmpfs_base();
+            int bfd = base ? open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+            if (bfd < 0) return;
+            rm_rf_at(bfd, g_tmpfs.name, 0, -1);
+            close(bfd);
+            return;
+        }
+        if (g_tmpfs.tablock) {
+            munmap(g_tmpfs.tablock, 1);
+            last |= bindtab_over(g_tmpfs.tab);
+        }
+    }
+    if (last) tmpfs_reclaim();
 }
 
 /* Is the session over whose directory is named "arm64emu-tmpfs.<uid>." and
@@ -1435,9 +1944,9 @@ void tmpfs_sweep_stale(void) {
  * is what the caller strips off the guest path. Returns 1 on a consistent live
  * snapshot, 0 otherwise -- and a mount a concurrent umount removes under the
  * reader is exactly as legitimate an outcome as one removed just before it. */
-static int bind_snap(int i, const char *pfx, char *guest_out, char *host_out,
-                     size_t *glen_out, unsigned *seq_out, unsigned *hroot_out) {
-    const struct Bind *e = &g_binds[i];
+static int bind_snap_in(const struct Bind *e, const char *pfx, char *guest_out,
+                        char *host_out, size_t *glen_out, unsigned *seq_out,
+                        unsigned *hroot_out) {
     for (int tries = 0; tries < 64; tries++) {
         if (__atomic_load_n(&e->active, __ATOMIC_SEQ_CST) != 1) return 0;
         unsigned l1 = __atomic_load_n(&e->lock, __ATOMIC_RELAXED);
@@ -1469,6 +1978,13 @@ static int bind_snap(int i, const char *pfx, char *guest_out, char *host_out,
         return 1;
     }
     return 0;
+}
+
+/* ...slot i of our own table. */
+static int bind_snap(int i, const char *pfx, char *guest_out, char *host_out,
+                     size_t *glen_out, unsigned *seq_out, unsigned *hroot_out) {
+    return bind_snap_in(&g_binds[i], pfx, guest_out, host_out, glen_out, seq_out,
+                        hroot_out);
 }
 
 /* The selection: the slot whose mount point covers `canon`, -1 for none. The
@@ -1571,6 +2087,7 @@ int bind_add(struct Machine *m, const char *guest_canon, const char *host,
     (void)m;
     if (strlen(guest_canon) + 1 > PATH_MAX || strlen(host) + 1 > PATH_MAX)
         return -ENAMETOOLONG;
+    tmpfs_hold_up("mount", host);
     for (int i = 0; i < BIND_MAX; i++) {
         int expect = 0;
         if (!__atomic_compare_exchange_n(&g_binds[i].active, &expect, -1,
@@ -1644,11 +2161,17 @@ int bind_remove(struct Machine *m, const char *guest_canon) {
     /* do_umount: MNT_LOCKED is EINVAL, detach or not. */
     if (__atomic_load_n(&g_binds[i].locked, __ATOMIC_SEQ_CST) & BIND_LOCKED)
         return -EINVAL;
+    /* A tmpfs, or something in one: what may have been its last use. */
+    char host[PATH_MAX];
+    size_t l;
+    int tmpfs = bind_snap(i, NULL, NULL, host, NULL, NULL, NULL) &&
+                tmpfs_leaf_of(host, &l) != NULL;
+    if (tmpfs) tmpfs_move_begin();
     int expect = 1;                         /* lose a race with a concurrent umount */
-    if (!__atomic_compare_exchange_n(&g_binds[i].active, &expect, 0,
-                                     0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-        return -EINVAL;
-    return 0;
+    int ok = __atomic_compare_exchange_n(&g_binds[i].active, &expect, 0,
+                                         0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (tmpfs) { tmpfs_move_end(); tmpfs_reclaim(); }
+    return ok ? 0 : -EINVAL;
 }
 
 /* Canonical guest path -> host path: a bind wins, then the special zones, then
@@ -2269,6 +2792,7 @@ int fdheld_add(int fd) {
 
 void fdheld_close(int fd) {
     if (fd < 0) return;
+    int lg = tmpfs_letgo(fd);   /* a use as any other ("when a tmpfs goes") */
     fdwin_enter();
     /* Forget first, close second: the moment the number is free another
      * thread's open may take it and register it, and it must not find this
@@ -2279,6 +2803,7 @@ void fdheld_close(int fd) {
     pthread_mutex_unlock(&fdheld_lock);
     close(fd);
     fdwin_leave();
+    tmpfs_letgone(lg);
 }
 
 /* Forget a held descriptor WITHOUT closing it: it is about to become the
@@ -3130,8 +3655,8 @@ static int fast_final_ok(const PathPin *p, unsigned flags, const char *gpath) {
     return readlinkat(p->dfd, p->name, tgt, sizeof tgt - 1) < 0;
 }
 
-int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
-                     unsigned flags, PathPin *pin, char *canon_out) {
+static int path_resolve_pin1(struct Machine *m, int dirfd, const char *gpath,
+                             unsigned flags, PathPin *pin, char *canon_out) {
     char canon[PATH_MAX];
     /* Unpinned to begin with. The caller hands over a bare `PathPin pin;` off
      * its stack, and path_pin -- which is what normally establishes the state
@@ -3188,5 +3713,20 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
         return r;
     }
     if (canon_out) strcpy(canon_out, canon);
+    tmpfs_hold_up("lookup", pin->host);
     return path_pin(m, canon, pin->host, pin);
+}
+
+/* A mount taken away on the way from the name to the pin: where that was a
+ * tmpfs its directory may be going ("when a tmpfs goes"), and what was found
+ * in it, or not found any more, is no answer. So once more, by what is mounted
+ * now. An unmount later than this finds the pin. */
+int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
+                     unsigned flags, PathPin *pin, char *canon_out) {
+    for (int t = 0;; t++) {
+        unsigned gen = tmpfs_gen();
+        int r = path_resolve_pin1(m, dirfd, gpath, flags, pin, canon_out);
+        if (tmpfs_gen() == gen || t == 32) return r;
+        path_unpin(pin);
+    }
 }

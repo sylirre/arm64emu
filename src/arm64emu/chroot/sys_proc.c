@@ -2245,6 +2245,8 @@ static int chld_autoreaped(struct Machine *m, s32 pid, int looked) {
     struct CloneKid *ck = clonekid_live(m, pid);
     if (ck && ck_notice_sig(ck) != SIGCHLD) return 0;   /* never at its death */
     proctab_reaped(pid);   /* gone, as the kernel's reaping leaves it */
+    tmpfs_settle();        /* ...and its namespace's mounts with it, if it left
+                            * that to us (path.c, "when a tmpfs goes") */
     if (looked) {
         siginfo_t x;
         KRusage kru;
@@ -3069,7 +3071,7 @@ SYSDEF(clone) {
         /* A mount namespace of its own means its mounts -- and the re-rooting
          * bubblewrap performs with them -- must not reach the rest of the
          * session, so the child moves onto a private copy of the bind table. */
-        if (flags & G_CLONE_NEWNS) bindtab_unshare();
+        if (flags & G_CLONE_NEWNS) bindtab_unshare(1);
         if (flags & G_CLONE_NEWNET) m->fake_netns = 1;
         /* Same for CLONE_NEWUSER: the child now expects to write the id maps
          * of "its" namespace once (sys_procfs.c), which the host would refuse
@@ -3485,10 +3487,12 @@ static void exec_close_cloexec(struct Machine *m) {
         cl[n++] = fd;
     }
     if (d) closedir(d);
+    int lg = n ? tmpfs_letgo(TMPFS_LETGO_ALL) : 0;
     for (size_t i = 0; i < n; i++) {
         fd_track_close(m, cl[i]);
         close(cl[i]);
     }
+    if (n) tmpfs_letgone(lg);
     if (cl != stack) free(cl);
 }
 
@@ -5255,6 +5259,7 @@ SYSDEF(wait4) {
                 sig_host_update(c->m, SIGCHLD);   /* maybe its last traced child */
             ck_wait4_reaped(c->m, (s32)pid, status, &ru);
             proctab_reaped((s32)pid);   /* its zombie's slot goes with it */
+            tmpfs_settle();             /* (chld_autoreaped) */
             children_reaped((s64)ru.ru_maxrss, tv_us(ru.ru_utime), tv_us(ru.ru_stime));
         }
         if (a1) {
@@ -5503,6 +5508,7 @@ static u64 waitid_found(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4) {
                 sig_host_update(c->m, SIGCHLD);   /* see wait4 */
             ck_waitid_reaped(c->m, &si, &ru);
             proctab_reaped((s32)si.si_pid);
+            tmpfs_settle();   /* (chld_autoreaped) */
             children_reaped((s64)ru.maxrss, (s64)ru.utime_sec * 1000000 + ru.utime_usec,
                             (s64)ru.stime_sec * 1000000 + ru.stime_usec);
         }
@@ -5592,7 +5598,8 @@ SYSDEF(unshare) {
         self_fd_split();
         if (unshare(CLONE_FILES) < 0) return host_err();
     }
-    if (a0 & G_CLONE_NEWNS) bindtab_unshare();
+    if (a0 & G_CLONE_NEWNS)
+        bindtab_unshare(__atomic_load_n(&c->m->as.nthreads, __ATOMIC_ACQUIRE) <= 1);
     if (a0 & G_CLONE_NEWNET) c->m->fake_netns = 1;
     if (a0 & G_CLONE_NEWUSER) {
         struct Machine *m = c->m;

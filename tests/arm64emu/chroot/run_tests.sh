@@ -5871,6 +5871,90 @@ if [ -n "$AGCC" ]; then
 fi
 fi
 
+# ---- an emulated tmpfs that was unmounted: its host directory goes as soon as
+# nobody uses it, and not before (path.c, "when a tmpfs goes"). It used to stay
+# until the session's end. The guest looks at the host's directories itself and
+# counts them (tmpfsgone.c); what is left at the end of each session is looked at
+# here. One row for who may still have one; one for the old kernel's tier, where
+# nobody can tell that a mount namespace is over and what it had mounted stays;
+# and one for each step a tmpfs can be unmounted in the middle of, which the
+# emulator is held up in meanwhile (ARM64EMU_TMPFS_DELAY). They spend their time
+# waiting, each in a session of its own, so they run side by side. ----
+if want fixture/tmpfsgone; then
+if [ -n "$AGCC" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/tmpfsgone.bin \
+            tests/arm64emu/chroot/fixtures/tmpfsgone.c 2>/dev/null; then
+        tg=$(mktemp -d) tg_base=
+        for cand in /dev/shm "${XDG_RUNTIME_DIR:-}" "${TMPDIR:-}" /data/local/tmp /tmp; do
+            [ -n "$cand" ] && [ -w "$cand" ] && { tg_base=$cand; break; }
+        done
+        tg_run() {     # tg_run ROW VAR=VAL [STEP MS]: a session, in the background
+            mkdir "$tg/$1"
+            local row=$1 var=$2; shift 2
+            env "$var" timeout -k 5 120 "$EMU" chroot --fake-id / \
+                "$PWD/build/tests/arm64emu/chroot/fixtures/tmpfsgone.bin" "$tg/$row" "$tg_base" "$@" \
+                > "$tg/$row.out" 2>"$tg/$row.err" &
+        }
+        tg_said() {    # tg_said ROW: what it found, and what it left
+            local pid d n=0
+            pid=$(sed -n 's/^session //p' "$tg/$1.out")
+            grep -v '^session ' "$tg/$1.out"
+            for d in "$tg_base/arm64emu-tmpfs.$(id -u).${pid:-none}"{,.*}; do [ -e "$d" ] && n=1; done
+            [ $n = 0 ] && echo "at its end: removed" || echo "at its end: left"
+        }
+        tg_held='mounted: T 1, then 0
+a working directory, changed: L 1, then 0
+a working directory, changed by descriptor: T 1, then 0
+a descriptor, closed: T 1, then 0
+a file'"'"'s descriptor, replaced: T 1, then 0
+a descriptor, closed by an execve: 1, then 0
+another'"'"'s working directory, ended: T 1, then 0
+another'"'"'s working directory, killed: T 1, then 0
+beside a zombie: T 1, then 0
+two working directories, ended: T 1, then 0
+a mount of a directory in it: T 1, then 0'
+        tg_ofd=0
+        a64_emu_syscall_ok ofd-lock && tg_ofd=1
+        [ $tg_ofd = 1 ] && tg_run held LC_ALL=C
+        tg_run old ARM64EMU_TMPFS_FORCE_OLD=1
+        for st in lookup mount copy look; do tg_run $st ARM64EMU_TMPFS_DELAY=$st:60 $st 60; done
+        wait
+        if [ $tg_ofd = 1 ]; then
+            fixture_verdict tmpfsgone "$tg_held
+a namespace with a copy, over: T 1, then 0
+a namespace with a copy, unmounted there: T 1, then 0
+a namespace's own, over: T 1, then 0
+a namespace's own, killed: T 1, then 0
+70 namespaces in turn: T 1, then 0
+40 namespaces at once: 0 missing
+at its end: removed" "$(tg_said held)"
+            for st in $'lookup\nan open: there, 0 left\na stat: there, 0 left' \
+                      $'mount\na mount made of it: there, 0 left' \
+                      $'copy\na namespace copied: there, 0 left' \
+                      $'look\na descriptor passed on by one that closes it: there\na descriptor passed on by one that is killed: there\na mount that became a descriptor: there, 0 left'; do
+                fixture_verdict "tmpfsgone (unmounted in a ${st%%$'\n'*})" \
+                    "${st#*$'\n'}"$'\nat its end: removed' "$(tg_said "${st%%$'\n'*}")"
+            done
+        else
+            skip=$((skip+1)); echo "SKIP fixture: tmpfsgone (the emulator's host cannot: ofd-lock)"
+        fi
+        fixture_verdict "tmpfsgone (old-kernel tier)" "$tg_held
+a namespace with a copy, over: T 1, then 1
+a namespace with a copy, unmounted there: T 2, then 1
+a namespace's own, over: T 2, then 2
+a namespace's own, killed: T 3, then 3
+70 namespaces in turn: T 73, then 73
+40 namespaces at once: 0 missing
+at its end: left" "$(tg_said old)"
+        timeout -k 5 30 "$EMU" chroot / /nonexistent-sweep-probe >/dev/null 2>&1   # sweeps it
+        rm -rf "$tg"
+        fx_rm build/tests/arm64emu/chroot/fixtures/tmpfsgone.bin
+    else
+        skip_build "fixtures/tmpfsgone"
+    fi
+fi
+fi
+
 # ---- AT_RANDOM: the guest libc's stack-canary seed ----
 # Self-checking: the value is random by construction, so there is nothing to
 # diff against an oracle -- what has to hold is that it VARIES. It used to fall

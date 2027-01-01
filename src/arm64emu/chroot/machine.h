@@ -44,10 +44,12 @@ typedef struct {
  * sentinel, so the path.c hot-path readers never take a lock — a lock a fork
  * could otherwise inherit held by a thread absent in the child. The shared
  * high-water count is a monotonic bound for the reader loops. Slot ~2*PATH_MAX;
- * 64 slots is ~0.5 MB of demand-zero shared memory for the whole session.
+ * 64 slots is ~0.5 MB of demand-zero shared memory.
  * A process that fakes a mount namespace of its own (CLONE_NEWNS) moves to a
- * private copy of the table (bindtab_unshare), which its fork children keep
- * sharing -- that is the one exception to session-wide visibility. */
+ * copy of the table (bindtab_unshare), which its fork children keep sharing --
+ * that is the one exception to session-wide visibility. The copies are in the
+ * same region: no guest outside the namespace goes by one, but what is mounted
+ * in it has to be known to who would remove it (path.c, "when a tmpfs goes"). */
 #define BIND_MAX 64
 /* The kernel's MNT_LOCKED and MNT_LOCK_READONLY: a mount inherited from a more
  * privileged namespace cannot be unmounted, and if it was read-only there its
@@ -1763,24 +1765,53 @@ void bindtab_init(void);
 
 /* Move this process onto a private copy of the table (a faked CLONE_NEWNS):
  * its own fork children keep sharing the copy, the rest of the session keeps
- * the original. Degrades to staying shared if the mapping cannot be made. */
-void bindtab_unshare(void);
+ * the original. `alone`: no other guest thread runs in it. Degrades to staying
+ * shared if there is no room for a copy. */
+void bindtab_unshare(int alone);
 
 /* tmpfs emulation (path.c): a mount(2) of type tmpfs is backed by a fresh
  * empty host directory bound at the mountpoint. tmpfs_dir_new creates one
- * (host_out >= PATH_MAX) and returns 0 or -errno. They all last until the last
- * process of the session is gone, which is known by a lock that all of them
- * hold (path.c, "how long a tmpfs lasts"): tmpfs_session_lock (main, before
- * the first fork) takes it; tmpfs_session_leave, the very last thing a process
- * does, gives it up and removes the directories if it was the last to have it;
- * tmpfs_session_forget is for a child that is no guest; tmpfs_sweep_stale
- * (main, at startup) removes what sessions killed before they could do that
- * left behind. */
-int  tmpfs_dir_new(char *host_out);
+ * (host_out >= PATH_MAX) and returns 0 or -errno; *hold is the caller's to
+ * give back when the mount is in the table (tmpfs_unhold). One that is
+ * unmounted goes when nobody uses it any more (path.c, "when a tmpfs goes"),
+ * the others when the last process of the session is gone, which is known by a
+ * lock that all of them hold ("how long a tmpfs lasts"): tmpfs_session_lock
+ * (main, before the first fork) takes it; tmpfs_session_leave, the very last
+ * thing a process does, gives it up and removes the directories if it was the
+ * last to have it; tmpfs_session_forget is for a child that is no guest;
+ * tmpfs_sweep_stale (main, at startup) removes what sessions killed before they
+ * could do that left behind. */
+int  tmpfs_dir_new(char *host_out, int *hold);
 void tmpfs_session_lock(struct Machine *m);
 void tmpfs_session_leave(void);
 void tmpfs_session_forget(void);
 void tmpfs_sweep_stale(void);
+
+/* The host file `host` is about to be mounted: if it is in an emulated tmpfs,
+ * *hold keeps that there until it is (-1: there is nothing to keep). `gen` is
+ * tmpfs_gen() from before `host` was looked up; -EAGAIN if something was
+ * unmounted since, for the caller to look it up again. tmpfs_unhold gives it
+ * back, `unused` if no mount came of it. */
+unsigned tmpfs_gen(void);
+int  tmpfs_hold(const char *host, unsigned gen, int *hold);
+void tmpfs_unhold(int hold, int unused);
+
+/* Around whatever gives up a descriptor, the working directory or all that an
+ * execve closes: if that was in a tmpfs unmounted before, it may go now.
+ * tmpfs_letgone(tmpfs_letgo(...)) is to come in any case. It takes no lock of
+ * the emulator's, and may take a while. One atomic load each where nothing is
+ * waiting to go. */
+#define TMPFS_LETGO_CWD (-1)
+#define TMPFS_LETGO_ALL (-2)
+int  tmpfs_letgo(int fd);
+void tmpfs_letgone(int was);
+/* A process was reaped that died without a word (proctab_reaped: memory
+ * alone), and the looks that asks for: by the wait that reaped it, and by the
+ * next ones that reap anything. */
+void tmpfs_mute_death(void);
+void tmpfs_settle(void);
+/* A guest process that is in no registry: no tmpfs is removed from under it. */
+void tmpfs_untracked(void);
 
 /* Entropy for the emulator's own use (sys_misc.c), as opposed to the guest's
  * getrandom(2): getrandom(2) first, the host's random devices where there is
@@ -2004,6 +2035,8 @@ int  proctab_has_task(s32 tid);
 s32  proctab_task_group(s32 tid);
 int  proctab_slots(void);
 s32  proctab_pid_at(int slot);
+s32  proctab_running_at(int slot);  /* ...and not one that is ending */
+u64  proctab_census(int *born);     /* all of them, as one number to compare */
 /* And for the ids the kernel REPORTS to the guest (a lock owner, a socket
  * peer, an fd's async owner): the number when it names a guest task, 0 for
  * one the guest cannot see -- pid_vnr's answer across a pid namespace.

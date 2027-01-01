@@ -1492,10 +1492,12 @@ SYSDEF(close) {
      * host has closed it (path.c, "the rootfs, held"). */
     int g = held_guard((int)a0, 0);
     if (g < 0) return (u64)(s64)g;
+    int lg = (int)a0 >= 0 ? tmpfs_letgo((int)a0) : 0;
     fd_track_close(c->m, (int)a0);   /* whatever bookkeeping this number carried */
     int r = close((int)a0);
     u64 ret = r < 0 ? host_err() : 0;
     held_unguard(g);
+    if ((int)a0 >= 0) tmpfs_letgone(lg);   /* what it kept of a tmpfs (path.c) */
     return ret;
 }
 
@@ -3867,9 +3869,11 @@ SYSDEF(dup3) {
      * directory is given up, and the guard keeps a move from landing on newfd
      * until the host has installed it (path.c). */
     int g = held_guard(newfd, 1);
+    int lg = tmpfs_letgo(newfd);
     int r = dup3(oldfd, newfd, flags);
     u64 err = r < 0 ? host_err() : 0;
     held_unguard(g);
+    tmpfs_letgone(lg);              /* as in close */
     if (r < 0) return err;          /* nothing replaced, nothing to unmark */
     /* dup2/dup3 *replace* newfd, so whatever it named is gone -- dropped only
      * now, once the host has really replaced it, so that no failure can leave
@@ -3935,6 +3939,7 @@ SYSDEF(chdir) {
      * kernel's answer meanwhile would otherwise publish the old directory
      * over the new one. The fd window sits inside the lock, never the other
      * way round (machine.h, the fork barrier). */
+    int lg = tmpfs_letgo(TMPFS_LETGO_CWD);
     task_lock();
     fdwin_enter();
     int dfd = openat(pin.dfd, pin.name,
@@ -3946,6 +3951,7 @@ SYSDEF(chdir) {
     if (dfd >= 0) cwd_publish_locked(c->m, canon);   /* keep /proc/<pid>/cwd live */
     task_unlock();
     path_unpin(&pin);
+    tmpfs_letgone(lg);   /* what the old one kept of a tmpfs (path.c) */
     return dfd < 0 ? (u64)(s64)-e : 0;
 }
 
@@ -3968,10 +3974,12 @@ SYSDEF(fchdir) {
         char zname[PATH_MAX];
         if (procfs_fd_dirname(c->m, (int)a0, zname)) return (u64)(s64)-ENOENT;
     }
+    int lg = tmpfs_letgo(TMPFS_LETGO_CWD);
     task_lock();   /* the move and the published copy, one step (chdir) */
     if (host_fchdir((int)(s32)a0) < 0) {
         u64 e = host_err();
         task_unlock();
+        tmpfs_letgone(lg);
         return e;
     }
     char guest[PATH_MAX];
@@ -3979,6 +3987,7 @@ SYSDEF(fchdir) {
         cwd_publish_locked(c->m, guest);   /* keep /proc/<pid>/cwd live */
     cwd_current_locked(c->m, guest, NULL);   /* ...and the kernel's word on it */
     task_unlock();
+    tmpfs_letgone(lg);
     return 0;
 }
 
@@ -4136,13 +4145,21 @@ SYSDEF(mount) {
     if (flags & G_MS_BIND) {                           /* new bind mount */
         char shost[PATH_MAX], scanon[PATH_MAX];
         PathPin sp;
+        int hold;
         if (!source[0]) return (u64)(s64)-EINVAL;      /* do_loopback: no source */
-        r = path_resolve_pin(m, G_AT_FDCWD, source, 0, &sp, scanon);   /* source */
-        if (r < 0) return (u64)(s64)r;
-        r = mnt_operand_follow(m, &sp, 1, scanon, shost);   /* an fd's link: its object */
-        if (r < 0) return (u64)(s64)r;
-        r = pin_isdir(&sp, 0);                                   /* must exist */
-        path_unpin(&sp);
+        do {
+            unsigned gen = tmpfs_gen();
+            r = path_resolve_pin(m, G_AT_FDCWD, source, 0, &sp, scanon);   /* source */
+            if (r < 0) return (u64)(s64)r;
+            r = mnt_operand_follow(m, &sp, 1, scanon, shost);   /* an fd's link: its object */
+            if (r < 0) return (u64)(s64)r;
+            r = pin_isdir(&sp, 0);                                   /* must exist */
+            path_unpin(&sp);
+            if (r < 0) return (u64)(s64)r;
+            /* A tmpfs of ours, or something in one: there until the new mount
+             * is, whoever unmounts it meanwhile (path.c). */
+            r = tmpfs_hold(shost, gen, &hold);
+        } while (r == -EAGAIN);
         if (r < 0) return (u64)(s64)r;
         /* The source is a GUEST path, so only its host-owned prefix may ever be
          * opened by name -- the guest can rename every component below it.
@@ -4158,6 +4175,7 @@ SYSDEF(mount) {
         int slock = sslot >= 0 ? (bind_locked(sslot) & BIND_LOCK_RO) : 0;
         r = bind_add(m, tcanon, shost, path_host_root(m, scanon),
                      (sro || (flags & G_MS_RDONLY)) ? 1 : 0, slock);
+        tmpfs_unhold(hold, r < 0);
         return r < 0 ? (u64)(s64)r : 0;
     }
 
@@ -4180,8 +4198,9 @@ SYSDEF(mount) {
      * deal. Anything else really is a filesystem we cannot fabricate. */
     if (!strcmp(fstype, "tmpfs") || !strcmp(fstype, "ramfs")) {
         char backing[PATH_MAX];
+        int hold;
         if (!tisdir) return (u64)(s64)-ENOTDIR;
-        r = tmpfs_dir_new(backing);
+        r = tmpfs_dir_new(backing, &hold);
         if (r < 0) return (u64)(s64)r;
         /* mode= from the option string, like the kernel's tmpfs parser; the
          * default matches the kernel's (0755, not the /tmp 01777 an fstab sets). */
@@ -4195,6 +4214,7 @@ SYSDEF(mount) {
         /* The backing directory is ours, in a host-owned dir: trusted whole. */
         r = bind_add(m, tcanon, backing, (unsigned)strlen(backing),
                      (flags & G_MS_RDONLY) ? 1 : 0, 0);
+        tmpfs_unhold(hold, r < 0);
         return r < 0 ? (u64)(s64)r : 0;
     }
 
@@ -4253,9 +4273,16 @@ SYSDEF(pivot_root) {
     /* Where the current root lives on the host, resolved before it stops being
      * the root, so put_old can be bound to it. */
     char roothost[PATH_MAX];
-    r = path_resolve(m, G_AT_FDCWD, "/", 0, roothost, NULL);
+    int hold;
+    do {                          /* as a bind's source (mount, above) */
+        unsigned gen = tmpfs_gen();
+        r = path_resolve(m, G_AT_FDCWD, "/", 0, roothost, NULL);
+        if (r < 0) return (u64)(s64)r;
+        r = tmpfs_hold(roothost, gen, &hold);
+    } while (r == -EAGAIN);
     if (r < 0) return (u64)(s64)r;
     r = bind_add(m, ocanon, roothost, path_host_root(m, "/"), 0, 0);
+    tmpfs_unhold(hold, r < 0);
     if (r < 0) return (u64)(s64)r;
     croot_set(m, ncanon);
     return 0;

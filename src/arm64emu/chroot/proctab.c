@@ -3157,6 +3157,7 @@ static int slot_claim(s32 want) {
                 continue;
             if (slot_take(i, cur, want)) return i;
         }
+    tmpfs_untracked();   /* one that no look at every process will find */
     return -1;
 }
 
@@ -3480,9 +3481,11 @@ void proctab_reaped(s32 pid) {
         s32 p = pid;
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) != pid) continue;
         u32 was = __atomic_load_n(&g_tab[i].ruid, __ATOMIC_ACQUIRE);
+        int said = __atomic_load_n(&g_tab[i].exited, __ATOMIC_ACQUIRE);
         if (__atomic_compare_exchange_n(&g_tab[i].pid, &p, 0, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             grave_push(pid, was);   /* what its signals still in flight name */
+            if (!said) tmpfs_mute_death();   /* what it had of a tmpfs (path.c) */
             return;
         }
     }
@@ -3713,6 +3716,28 @@ s32 proctab_pid_at(int slot) {
      * signal and renice what the walk hands them, so a slot a killed process
      * left behind would aim them at whoever inherited its number. */
     return pid > 0 && slot_current(&g_tab[slot], pid) ? pid : 0;
+}
+
+/* ...and the same, less the processes that have begun to end: one that has said
+ * so (proctab_unregister) runs no guest code any more, whatever it has open. */
+s32 proctab_running_at(int slot) {
+    s32 pid = proctab_pid_at(slot);
+    return pid && !__atomic_load_n(&g_tab[slot].exited, __ATOMIC_ACQUIRE) ? pid : 0;
+}
+
+/* Which processes there are, as a number two looks can be compared by: one
+ * that looks at them all in turn (path.c, tmpfs_collect) has seen them all if
+ * it is the same before and after. *born is set while one is being forked or
+ * registered, whose pid nobody can look at yet -- from before the fork, so that
+ * a child is never there without having been announced. */
+u64 proctab_census(int *born) {
+    u64 h = 0xcbf29ce484222325ull;
+    for (int i = 0, n = proctab_slots(); i < n; i++) {
+        s32 pid = __atomic_load_n(&g_tab[i].pid, __ATOMIC_SEQ_CST);
+        if (pid < 0 && !slot_dead(i, pid)) *born = 1;
+        if (pid) h = (h ^ (u32)pid ^ (u64)(u32)i << 32) * 0x100000001b3ull;
+    }
+    return h;
 }
 
 /* Thread group of host task `tid` (/proc/<tid>/status Tgid -- guest tids are

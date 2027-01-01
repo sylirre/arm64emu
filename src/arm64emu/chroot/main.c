@@ -341,6 +341,12 @@ static void help(void) {
                         "milliseconds before it takes its entry of the "
                         "guest-PID registry over: its parent must find in "
                         "/proc all that it inherits meanwhile."},
+        {"ARM64EMU_TMPFS_DELAY=STEP:MS", "Hold one step that an emulated tmpfs "
+                        "may be unmounted in the middle of, MS milliseconds each "
+                        "time it is made for one: lookup (a path, before its "
+                        "directory is opened), mount (a bind of something in it), "
+                        "copy (a new mount namespace's table) or look (the search "
+                        "for whoever still uses an unmounted one)."},
         {"ARM64EMU_PROCTAB_WRITE_DELAY=MS", "Hold every write of an entry of "
                         "the guest-PID registry MS milliseconds before it is "
                         "over, as a busy host holds one it preempts there: "

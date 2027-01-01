@@ -474,7 +474,8 @@ Caveat: the src/dst paths must not contain the colon character (`:`).
 #### Sandboxes (bubblewrap, flatpak)
 
 Guest sandbox helpers run unmodified under `--fake-id`. `mount -t tmpfs` is
-backed by a fresh empty host directory bound at the mountpoint, `mount -t proc`
+backed by a fresh empty host directory bound at the mountpoint (and removed once
+it is unmounted and nobody uses it any more), `mount -t proc`
 and `-t devpts` bind the corresponding passthrough zone, `pivot_root(2)`
 re-roots like `chroot(2)` while exposing the old root at `put_old`, and a guest
 that unshares a mount namespace gets a private copy of the bind table, so its

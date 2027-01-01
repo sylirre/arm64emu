@@ -1189,10 +1189,35 @@ same table, because no sandbox helper gets off the ground without them:
   empty writable tree that hides whatever the mountpoint held, revealed again by
   `umount` — without any privilege. A `mode=` option is honored. The backing
   directories live under one per-invocation session directory (first writable of
-  `/dev/shm`, `$XDG_RUNTIME_DIR`, `$TMPDIR`, `/data/local/tmp`, `/tmp`) which the
-  last process of the session removes as it ends; what a session killed before
-  that left is swept by the next invocation. It goes whatever the guest made of
-  it, a directory its owner may not read or a very deep tree included.
+  `/dev/shm`, `$XDG_RUNTIME_DIR`, `$TMPDIR`, `/data/local/tmp`, `/tmp`). One that
+  is unmounted goes as soon as nobody uses it; the others the last process of the
+  session removes as it ends; and what a session killed before that left is swept
+  by the next invocation. It goes whatever the guest made of it, a directory its
+  owner may not read or a very deep tree included.
+
+  An unmount always succeeds, in use or not, and a program that is in the tmpfs
+  goes on using it, as after a kernel's `MNT_DETACH`. So the directory stays
+  while it, or something in it, is mounted in any namespace that is not over, and
+  while any process of the session has a descriptor or its working directory in
+  it, and goes when the last of them lets go (`path.c`, "when a tmpfs goes").
+  Nobody counts them, since a `SIGKILL` takes one away without a word: they are
+  looked for -- in the mount tables, and through `/proc/<pid>/fd` and `cwd` --
+  after an unmount and, while an unmounted directory is still there, after each
+  close, `chdir`, `execve`, exit or reaping that may have ended the last use --
+  after a killed child the next two reapings as well, for a process killed with
+  it that took longer to die. A
+  namespace's end is the unmount of all it had mounted, which is how every mount
+  of a bubblewrap's goes. There is no lock to look under, so a look that finds no
+  user counts only if nothing was given up and no process was born during it, and
+  a path is looked up again if something was unmounted on the way. In doubt the
+  directory stays until the session's end: where there is no registry of the
+  guest's processes, or one of them found no room in it; once more mount
+  namespaces were there at the same time than there are tables to share (31; 7 on
+  a 32-bit host); and, on a host without the locks below, what an ended namespace
+  had mounted. The one use that is missed is a directory's descriptor on its way
+  through a socket, closed by its sender and not received yet.
+  `ARM64EMU_TMPFS_DELAY=STEP:MS` holds a step that an unmount can fall into the
+  middle of (`tests/arm64emu/chroot/fixtures/tmpfsgone.c`).
 
   Which process is the last, and whether a session is over, is known by a lock
   that all its processes hold together (`path.c`, "how long a tmpfs lasts"): one
@@ -1203,7 +1228,9 @@ same table, because no sandbox helper gets off the ground without them:
   on using the mount. The directory's name,
   `arm64emu-tmpfs.<uid>.<root pid>.<offset>.<device>`, tells other sessions which
   byte to ask about, and on which `/dev/zero`: one made under another `/dev` (a
-  container's that shares `/dev/shm`) is left alone. A host without such locks
+  container's that shares `/dev/shm`) is left alone. The processes of a mount
+  namespace hold the lock on one of the bytes after it in the same way, which
+  tells when the namespace is over and its table free. A host without such locks
   (before 3.15) goes by the first process after all, and leaves the directory for
   the next start; `ARM64EMU_TMPFS_FORCE_OLD=1` selects that tier. The name used to
   hold a number that was meant for the first process's pid and was none: every
