@@ -3549,8 +3549,16 @@ static int cw_overtake(PendSig *p) {
  * question whether it was dropped: where it was not, this one is, or its slot
  * is claimed by the first of the two and the second finds it stale
  * (rq_stale). One the watcher has not sent yet comes after this take, and
- * nothing is in its way. Async-signal-safe. */
+ * nothing is in its way -- but it may come after the caller's next look, too,
+ * which does not wait: the watcher's own look (cw_check) has the hand-back
+ * back in its hands to send it again, having found the set empty just as the
+ * other one was taken, and a signalfd read or a sigtimedwait then found
+ * nothing. So what it holds is waited for, briefly, as in cw_overtake.
+ * Async-signal-safe. */
 static void cw_resend(void) {
+    if (cw_self()) return;   /* the watcher's own question: nothing is sent */
+    for (int i = 0; i < 40 && __atomic_load_n(&cw_hold, __ATOMIC_SEQ_CST); i++)
+        host_futex_wait(&cw_hold, 1, 1);
     u32 tok = __atomic_load_n(&cw_tok, __ATOMIC_SEQ_CST);
     if (!tok) return;
     RqSlot *sl = &rq_tab[tok & (RQ_SLOTS - 1)];
