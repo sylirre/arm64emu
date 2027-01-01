@@ -23,8 +23,8 @@
 <   parent: sigchld [5 19 T] wait stopped 19
 <   parent after SIGCONT: sigchld wait continued 0
 ---
->   parent: sigchld [0 0 T] wait 0
->   parent after SIGCONT: sigchld [0 0 ?] wait 0
+>   parent: sigchld [0 0 T] wait stopped 19
+>   parent after SIGCONT: sigchld [0 0 ?] wait continued 0
 30,32c30,32
 <   parent: sigchld wait 0
 <   tracer sigchld [5 0]
@@ -79,8 +79,8 @@
 <   parent: sigchld [5 19 T] wait stopped 19
 <   parent after SIGCONT: sigchld wait continued 0
 ---
->   parent: sigchld [0 0 T] wait 0
->   parent after SIGCONT: sigchld [0 0 ?] wait 0
+>   parent: sigchld [0 0 T] wait stopped 19
+>   parent after SIGCONT: sigchld [0 0 ?] wait continued 0
 75c75
 <   tracer sigchld [6 18]
 ---

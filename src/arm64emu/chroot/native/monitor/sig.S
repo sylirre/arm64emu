@@ -13,7 +13,7 @@ cng_sigrestore:
     svc     #0
     .size cng_sigrestore, . - cng_sigrestore
 
-/* The filter probe (sigsys.c, cng_sig_filter_stacked):
+/* The filter probe (sigsys.c, cng_sig_traceall_stacked):
  *   long cng_probe_svc(long a0, long nr)
  * one call made outside the gate, where our filters see it as the guest's,
  * with x1..x4 zero. The handler recognizes a trap of this svc by the address

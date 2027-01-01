@@ -142,6 +142,12 @@ void cng_probe_blocked(void) {
              * it, and recvfrom(0, NULL, 0, 0) blocked startup forever when
              * stdin was a silent datagram socket (ssh/CI harnesses). */
             cng_syscall6(-1, 0, 0, 0, 0, 0, probe_set[i]);
+        /* One no kernel is without, and the emulator's chroot mode is, which
+         * can be the host as well: known to be before the first sleep that is
+         * to go on by it (sigsys.c, "the rest of a sleep"). Made with nothing
+         * to go on with, it is EINTR. */
+        if (cng_syscall6(0, 0, 0, 0, 0, 0, __NR_restart_syscall) == -ENOSYS)
+            g_probe_map[__NR_restart_syscall] = 1;
         sys_exit_group(0);
     }
     if (child > 0) {

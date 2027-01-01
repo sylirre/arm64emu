@@ -5503,6 +5503,35 @@ static void stack_growsdown(long *a0, long *a1, long *a2) {
     *a2 &= ~(long)CNG_PROT_GROWSDOWN;
 }
 
+/* rt_sigaction, as the guest made it. */
+static long sigaction_call(long a0, long a1, long a2, long a3, long a4,
+                           long a5) {
+    /* The kernel refuses a sigsetsize that is not its own before it looks
+     * at anything else, pointers included, and that verdict is the same
+     * for every signal — so a call with the wrong size goes straight to
+     * it, untouched: the copy-in below would have answered EFAULT for a
+     * bad act pointer where the kernel answers EINVAL (measured). */
+    if ((unsigned long)a3 != sizeof(cng_sigset_t))
+        return cng_syscall6(a0, a1, a2, a3, a4, a5, __NR_rt_sigaction);
+    /* While the task is traced, ptsig.c owns the real disposition of every
+     * signal (a tracee must stop before its own handler runs), and it owns
+     * SIGSYS's and the kick signal's slot always. It answers from its
+     * mirror of what the guest asked for; otherwise it just records and
+     * lets this through. */
+    long ptr;
+    if (cng_pt_sigaction((int)a0, (u64)a1, (u64)a2, (u64)a3, &ptr))
+        return ptr;
+    if (a1) {
+        unsigned char act[32];
+        if (cng_user_copyin(act, (void *)a1, sizeof act) < 0)
+            return -EFAULT;
+        *(unsigned long *)(act + 24) &= ~(1UL << (CNG_SIGSYS - 1));
+        return cng_syscall6(a0, (long)act, a2, a3, a4, a5,
+                            __NR_rt_sigaction);
+    }
+    return cng_syscall6(a0, a1, a2, a3, a4, a5, __NR_rt_sigaction);
+}
+
 /* One syscall, as cng_dispatch makes it the first time: see there for the
  * second. */
 static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
@@ -7837,66 +7866,45 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
      * while a guest handler runs. Kernel struct sigaction:
      * handler,flags,restorer,mask (mask at offset 24). */
     case __NR_rt_sigaction: {
-        /* The kernel refuses a sigsetsize that is not its own before it looks
-         * at anything else, pointers included, and that verdict is the same
-         * for every signal — so a call with the wrong size goes straight to
-         * it, untouched: the copy-in below would have answered EFAULT for a
-         * bad act pointer where the kernel answers EINVAL (measured). */
-        if ((unsigned long)a3 != sizeof(cng_sigset_t))
-            return cng_syscall6(a0, a1, a2, a3, a4, a5, __NR_rt_sigaction);
-        /* While the task is traced, ptsig.c owns the real disposition of every
-         * signal (a tracee must stop before its own handler runs), and it owns
-         * SIGSYS's and the kick signal's slot always. It answers from its
-         * mirror of what the guest asked for; otherwise it just records and
-         * lets this through. */
-        long ptr;
-        if (cng_pt_sigaction((int)a0, (u64)a1, (u64)a2, (u64)a3, &ptr))
-            return ptr;
-        if (a1) {
-            unsigned char act[32];
-            if (cng_user_copyin(act, (void *)a1, sizeof act) < 0)
-                return -EFAULT;
-            *(unsigned long *)(act + 24) &= ~(1UL << (CNG_SIGSYS - 1));
-            return cng_syscall6(a0, (long)act, a2, a3, a4, a5,
-                                __NR_rt_sigaction);
-        }
-        return cng_syscall6(a0, a1, a2, a3, a4, a5, __NR_rt_sigaction);
+        /* A handler given to a signal that is ignored without one: no wait
+         * polled by another thread may be asleep with it let in. */
+        int sig = (int)a0;
+        int idle = a1 && (sig == 17 /*CHLD*/ || sig == 18 /*CONT*/ ||
+                          sig == 23 /*URG*/ || sig == 28 /*WINCH*/);
+        if (idle)
+            cng_pt_polls_shut();
+        long r = sigaction_call(a0, a1, a2, a3, a4, a5);
+        if (idle)
+            cng_pt_polls_open();
+        return r;
     }
 
     /* ---- ptrace(2) and the syscalls its emulation has to account for ----
      *
      * ptrace is trapped for every guest (it is the only way to see a
-     * PTRACE_TRACEME, and no ordinary program calls it); the rest are trapped
-     * only on tasks that have entered a ptrace role, by the filter stacked in
-     * cng_pt_arm_tracer/tracee. See monitor/ptrace.c. */
+     * PTRACE_TRACEME, and no ordinary program calls it), and so are the waits
+     * and the signals: any process can find itself a tracer, or with a traced
+     * child, by what its child does (seccomp.c, path_syscalls). Every other
+     * call is a tracee's alone, by the filter stacked in cng_pt_arm_tracee.
+     * See monitor/ptrace.c. */
     case __NR_ptrace:
         return cng_pt_syscall(a0, a1, (u64)a2, (u64)a3);
 
-    /* The waits are trapped only on a tracer -- and anywhere on a kernel that
-     * refuses it, a waitid that says which kind of children it is for, or
-     * means its own process group by 0 (seccomp.c). From guest context (a
-     * bounced dispatch) the guest's own
-     * wait is made by the kernel unless this process could be owed an emulated
-     * stop, or the kernel does not take it (cng_pt_wait_native). That wait
-     * needs the guest's own mask, which the SIGSYS handler does not run on.
-     * There a wait polls the registry instead, and ends for a ptrace kick
-     * with CNG_ERESTART (see cng_sig_kick_pending). */
+    /* What is here of the waits is the registry's: the kernel's own, which is
+     * nearly all of them, the SIGSYS handler has sent its way before
+     * (cng_pt_wait_route). This one polls, in the handler, where every signal
+     * is masked, and ends for one the guest would take, with CNG_ESIGCUT, and
+     * for a ptrace kick, with CNG_ERESTART (see cng_sig_kick_pending): the
+     * handler makes the kernel's restart of either (sigsys_syscall). From
+     * guest context a signal is taken where it lands, before the poll can see
+     * it pending, so this is rare there, and answered EINTR. */
     case __NR_wait4:
     case __NR_waitid: {
-        long w;
-        int guest = trapped == CNG_DISP_BOUNCED;
-        if (guest && cng_pt_wait_native(nr, a0, a1, a2, a3, a4, &w))
-            return w;
-        w = nr == __NR_wait4
-                ? cng_pt_wait4(a0, (u64)a1, a2, (u64)a3, cng_pt_cur_uc())
-                : cng_pt_waitid(a0, a1, (u64)a2, a3, (u64)a4, cng_pt_cur_uc());
-        /* Cut short by a signal: the SIGSYS handler makes the kernel's
-         * restart of it (sigsys_syscall). From guest context a signal is
-         * taken where it lands, before the poll can see it pending, so this
-         * is rare there, and answered EINTR as it was. */
-        if (w == -CNG_ESIGCUT && guest)
-            w = -EINTR;
-        return w;
+        long w = nr == __NR_wait4
+                     ? cng_pt_wait4(a0, (u64)a1, a2, (u64)a3, cng_pt_cur_uc())
+                     : cng_pt_waitid(a0, a1, (u64)a2, a3, (u64)a4,
+                                     cng_pt_cur_uc());
+        return w == -CNG_ESIGCUT && trapped == CNG_DISP_BOUNCED ? -EINTR : w;
     }
 
     /* A stop signal aimed at a tracee is taken cooperatively, its delivery

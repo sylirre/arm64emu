@@ -92,13 +92,35 @@ static const int path_syscalls[] = {
      * Android carries vendor suffixes that identify it. Faked to a fixed
      * identity that /proc/version repeats verbatim (procfs.c). */
     __NR_uname,
-    /* ptrace: emulated in full (ptrace.c). It has to be trapped from the start
-     * — PTRACE_TRACEME is the first ptrace call in a session and the tracer has
-     * made none at all yet — but nothing else pays for it: no ordinary program
-     * calls ptrace, and everything the emulation additionally needs (wait4,
-     * kill, the tracee's whole syscall stream) is trapped by a second filter
-     * stacked on demand, only on the tasks that trace or are traced. */
-    __NR_ptrace,
+    /* ptrace: emulated in full (ptrace.c), and trapped from the start:
+     * PTRACE_TRACEME is the first ptrace call of a session, and the tracer has
+     * made none at all by then. So are the calls whose answer has to account
+     * for an emulated stop, in every process, since any can find itself a
+     * tracer by what its child does. A wait for children asks whether there is
+     * one to account for, and where there is none -- in every process that
+     * neither traces nor has a traced child -- is the kernel's to make, from
+     * the guest's own context where it can block (ptrace.c,
+     * cng_pt_wait_route). A stop signal aimed at a tracee becomes a
+     * cooperative group stop: a real SIGSTOP would freeze it inside its
+     * service loop and deadlock the tracer's next request (strace sends
+     * exactly that on ^C); and a SIGKILL ends the stop it is in, by whichever
+     * call it goes. strace reads its tracee's memory with process_vm_readv
+     * first, served from the mailbox when the peer is a stopped tracee, since
+     * the host may refuse the real thing (Yama, SELinux) for a process it does
+     * not see as traced. The signals and process_vm_* are also the routes to
+     * a process that carry no path, where /proc hides host processes by path
+     * (dispatch.c): with a view they answer for a hidden one what /proc does.
+     *
+     * They used to be trapped by a filter of their own, which a task stacked
+     * as it became a tracer: told so by a signal where it was its child that
+     * made it one, and the signal cut short whatever it was in -- a parent's
+     * sleep or poll came back EINTR as its child asked to be traced. A
+     * tracee's whole syscall stream is what a second filter is still for,
+     * stacked on the tasks that are traced. */
+    __NR_ptrace, __NR_wait4, __NR_waitid,
+    __NR_kill, __NR_tkill, __NR_tgkill, __NR_rt_sigqueueinfo,
+    __NR_rt_tgsigqueueinfo, __NR_pidfd_send_signal,
+    __NR_process_vm_readv, __NR_process_vm_writev,
     /* pidfd_getfd: a descriptor copied out of another process's table, which
      * may name a directory the guest has no name for — the one kind of
      * descriptor that must never be in its table (cng_fd_admit). Judged after
@@ -524,27 +546,12 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
         nr[nsys++] = __NR_fstat;
     if (!cng_g_no_proc)
         nr[nsys++] = __NR_fstatfs;
-    /* The hidden-process view, for the routes to a process that carry no
-     * path: process_vm_readv/writev and pidfd_open name a pid, and the view
-     * has to answer ESRCH for one it hides (dispatch.c). Only while there is
-     * a view — --no-proc hides nothing, and these then run native. */
-    if (!cng_g_no_proc) {
-        nr[nsys++] = __NR_process_vm_readv;
-        nr[nsys++] = __NR_process_vm_writev;
+    /* The hidden-process view, for the one route to a process that carries no
+     * path and is not trapped for everybody (path_syscalls): pidfd_open names
+     * a pid, and the view answers ESRCH for one it hides (dispatch.c). Only
+     * while there is a view. */
+    if (!cng_g_no_proc)
         nr[nsys++] = __NR_pidfd_open;
-    }
-    /* The signal family names a process by pid too, and its group and
-     * broadcast forms name every process at once (dispatch.c). The view tells
-     * a guest from a host process only through the registry, so without one
-     * these run native rather than refuse every other pid. */
-    if (!cng_g_no_proc && cng_g_procreg_backing != CNG_PROCREG_B_NONE) {
-        nr[nsys++] = __NR_kill;
-        nr[nsys++] = __NR_tkill;
-        nr[nsys++] = __NR_tgkill;
-        nr[nsys++] = __NR_rt_sigqueueinfo;
-        nr[nsys++] = __NR_rt_tgsigqueueinfo;
-        nr[nsys++] = __NR_pidfd_send_signal;
-    }
     /* getdents64 does three jobs, and it has to be trapped for any one of them:
      * it hides the l2s backing files, it filters host processes out of a /proc
      * listing (what `ls /proc` and `ps` actually read), and it splices in the
@@ -832,48 +839,6 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
     f[n++] = (struct sock_filter)CNG_BPF_STMT(
         CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
 
-    /* waitid, only for what a kernel older than it refuses, and only on such a
-     * one: the kinds of children __WALL, __WCLONE and __WNOTHREAD name
-     * (args[3]; 4.7), and the caller's own process group, P_PGID with 0
-     * (args[0], args[1]; 5.4). The kernel the guest is told of takes them
-     * (ptrace.c, cng_pt_waitid). wait4 always did. */
-    int nk = cng_pt_waitid_kinds() ? 0 : 3; /* the instructions each needs */
-    int ng = cng_pt_waitid_own_group() ? 0 : 4;
-    if (nk + ng) {
-        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)__NR_waitid, 0,
-            (uint8_t)(nk + ng + 2)); /* not waitid -> reload nr */
-        if (nk) {
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS,
-                CNG_SD_ARGS + 24); /* A = options */
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_WKINDS);
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 0,
-                (uint8_t)(ng + 1)); /* one of them -> trap */
-        }
-        if (ng) {
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS,
-                CNG_SD_ARGS); /* A = idtype */
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, CNG_P_PGID, 0,
-                2); /* no group -> allow */
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS,
-                CNG_SD_ARGS + 8); /* A = id */
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 1, 0); /* 0 -> trap */
-        }
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW);
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                                  CNG_SECCOMP_RET_TRAP);
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
-    }
-
     /* The mask-taking waits (see the note in path_syscalls): trapped only
      * when the sigset argument is non-NULL. It is a pointer, so both halves
      * are tested. Offsets: for each, "not this nr" skips the whole block;
@@ -1075,8 +1040,7 @@ static int install_filter(const struct sock_filter *f, int n) {
  * converts the base filter's RET_ERRNO answers into traps; the dispatcher
  * turns those back into -ENOSYS (see cng_denied_syscall).
  *
- * Its trap carries a tag (CNG_TRAP_TAG_TRACEALL, see monitor.h), and so does
- * the tracer's below. */
+ * Its trap carries a tag (CNG_TRAP_TAG_TRACEALL, see monitor.h). */
 int cng_build_seccomp_traceall(struct sock_filter *f, int cap) {
     if (cap < CNG_SECCOMP_TRACEALL_INSNS)
         return -1;
@@ -1093,48 +1057,6 @@ int cng_build_seccomp_traceall(struct sock_filter *f, int cap) {
 int cng_install_seccomp_traceall(void) {
     struct sock_filter f[CNG_SECCOMP_TRACEALL_INSNS];
     int n = cng_build_seccomp_traceall(f, (int)(sizeof f / sizeof f[0]));
-    return n < 0 ? -1 : install_filter(f, n);
-}
-
-/* The filter a task stacks when it becomes a ptrace tracer. Far narrower than
- * the tracee's: only the calls whose answer has to account for emulated stops.
- * wait4/waitid are the reason this is on-demand rather than in the base filter
- * — trapping them for every guest would put every shell's blocking wait inside
- * the SIGSYS handler, where all signals are masked. (The base filter has the
- * waitids an old kernel refuses, whose caller would get EINVAL for them.) */
-int cng_build_seccomp_tracer(struct sock_filter *f, int cap) {
-    static const int nrs[] = {
-        __NR_wait4, __NR_waitid,
-        /* Stop signals aimed at a tracee become cooperative group-stops: a real
-         * SIGSTOP would freeze it inside its service loop and deadlock the
-         * tracer's next request (strace sends exactly that on ^C). And a
-         * SIGKILL ends the stop it is in, by whichever of them it goes. */
-        __NR_kill, __NR_tkill, __NR_tgkill, __NR_rt_sigqueueinfo,
-        __NR_rt_tgsigqueueinfo, __NR_pidfd_send_signal,
-        /* strace reads tracee memory with these first; served from the mailbox
-         * when the peer is one of our stopped tracees, since the host may
-         * refuse the real thing (Yama, SELinux) for a process it does not see
-         * as ptrace-attached. */
-        __NR_process_vm_readv, __NR_process_vm_writev,
-    };
-    const int k = (int)(sizeof nrs / sizeof nrs[0]);
-    if (cap < CNG_SECCOMP_TRACER_INSNS)
-        return -1;
-    int n = emit_prologue(f);
-    for (int i = 0; i < k; i++)
-        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)nrs[i],
-            (uint8_t)(k - i), 0);
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                              CNG_SECCOMP_RET_ALLOW);
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_TRAP | CNG_TRAP_TAG_TRACER);
-    return n;
-}
-
-int cng_install_seccomp_tracer(void) {
-    struct sock_filter f[CNG_SECCOMP_TRACER_INSNS];
-    int n = cng_build_seccomp_tracer(f, (int)(sizeof f / sizeof f[0]));
     return n < 0 ? -1 : install_filter(f, n);
 }
 
@@ -1224,7 +1146,7 @@ static int filter_traps(const struct sock_filter *f, int n, const uint32_t *d) {
 }
 
 int cng_seccomp_traps(long nr, const uint64_t *a, unsigned long ip,
-                      int traceall, int tracer) {
+                      int traceall) {
     if (!g_base_n || !cng_g_traps_live)
         return 0;
     uint32_t d[16];
@@ -1238,16 +1160,10 @@ int cng_seccomp_traps(long nr, const uint64_t *a, unsigned long ip,
     }
     if (filter_traps(g_base, g_base_n, d))
         return 1;
-    struct sock_filter f[CNG_SECCOMP_TRACEALL_INSNS > CNG_SECCOMP_TRACER_INSNS
-                             ? CNG_SECCOMP_TRACEALL_INSNS
-                             : CNG_SECCOMP_TRACER_INSNS];
+    struct sock_filter f[CNG_SECCOMP_TRACEALL_INSNS];
     int n;
     if (traceall &&
         (n = cng_build_seccomp_traceall(f, (int)(sizeof f / sizeof f[0]))) > 0 &&
-        filter_traps(f, n, d))
-        return 1;
-    if (tracer &&
-        (n = cng_build_seccomp_tracer(f, (int)(sizeof f / sizeof f[0]))) > 0 &&
         filter_traps(f, n, d))
         return 1;
     return nr >= 0 && nr < CNG_NR_MAX && cng_blocked[nr];

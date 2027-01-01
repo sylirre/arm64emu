@@ -189,6 +189,17 @@ else
     else
         skip "ptrace seizewait: the tracer reads the blocked call from /proc/<pid>/task/<tid>/syscall, which arm64emu chroot does not serve"
     fi
+    # A sleep with a stop in the middle of it goes on and is over on time: the
+    # parent's or the tracer's own, by the call, and a tracee's. The emulation's
+    # signals, in both of them, ended it with EINTR. What an attach finds a
+    # tracee in is read from the same file, and the rest of a sleep slept by
+    # restart_syscall, neither of which arm64emu chroot has.
+    pt_case early
+    if [ -z "$ARM64EMU_NATIVE_EMU" ]; then
+        pt_case sleepcut
+    else
+        skip "ptrace sleepcut: needs /proc/<pid>/task/<tid>/syscall and restart_syscall, which arm64emu chroot does not serve"
+    fi
     # The threads a tracee makes, followed under PTRACE_O_TRACECLONE: the
     # creator's EVENT_CLONE naming the tid, the thread's first stop before
     # its first instruction, an entry for its first syscall stop; and the

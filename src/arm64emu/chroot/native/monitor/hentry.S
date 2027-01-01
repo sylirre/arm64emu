@@ -26,9 +26,12 @@
  *   x18 is the host's for the handler too, Bionic's shadow call stack, and
  *   comes back with the rest of the frame at sigreturn, as do the FP/SIMD
  *   registers, which the C side is free to spend.
+ *   One way out is not rt_sigreturn: a sleep the signal cut short, which goes
+ *   on from a record on the guest's stack (sigsys.c, "the rest of a sleep").
+ *   cng_handler_run returns the record then, every signal blocked.
  *
- * The slot is a struct cng_tps {tp, prev, host} on this stack, handed to
- * cng_handler_run as its fourth argument. */
+ * The slot is a struct cng_tps on this stack, handed to cng_handler_run as its
+ * fourth argument: {tp, prev, host} at its start, the rest the C side's. */
     .text
     .balign 16
     .global cng_hentry
@@ -51,7 +54,7 @@ cng_hentry:
     cbz     x0, 1f
     mov     sp, x0
     mov     x24, x1
-1:  stp     x29, x22, [sp, #-48]!
+1:  stp     x29, x22, [sp, #-64]!
     mov     x29, sp
     bl      cng_hentry_ctx          /* -> {tp, x18} */
     ldp     x10, x11, [x0]
@@ -64,14 +67,21 @@ cng_hentry:
     mov     x1, x20
     mov     x2, x21
     add     x3, sp, #16
-    bl      cng_handler_run
+    bl      cng_handler_run         /* -> {0, }, or {a record, FP/SIMD} */
     ldr     x9, [sp, #16]
     msr     tpidr_el0, x9
+    cbnz    x0, 3f
     mov     x30, x22
     mov     sp, x23
     cbz     x24, 2f
     str     wzr, [x24]              /* off the stack: it is free again */
 2:  ret
+3:  mov     x19, x0                 /* not by sigreturn: gate.S */
+    mov     x20, x1
+    mov     sp, x23
+    cbz     x24, 4f
+    str     wzr, [x24]
+4:  b       cng_bounce_again
     .size cng_hentry, . - cng_hentry
 
 /* A context to come back to, and the way back (thread.c: a guest thread's

@@ -4765,7 +4765,7 @@ kernel 3.18 (Galaxy S7).
     ERESTARTNOHAND or ERESTART_RESTARTBLOCK (poll, select, nanosleep,
     clock_nanosleep, a timed futex) still sees EINTR after an attach, as
     after any handled signal. The kick is a handler, and x0 is gone by the
-    time it runs, so it cannot make the call again. A siglongjmp out of a
+    time it runs, so it cannot make the call again (M134 has it done). A siglongjmp out of a
     guest handler that interrupted a dispatch made from guest context leaves
     that dispatch behind, as on `-R`. Under `-R` a guest handler that runs
     while a call blocks is still delivered on the scratch stack: putting the
@@ -5883,7 +5883,33 @@ kernel 3.18 (Galaxy S7).
   - Two rows of M18 said that this view has no monitor, and say now that it has
     one; M7 asks for the program's path and the kernel's name there.
 
-- [x] **M134 — an exec that gives back merged memory**
+- [x] **M134 — no `EINTR` of our own making, and an exec that gives back merged memory**
+  - A parent asleep in `nanosleep`, `poll`, `select`, `epoll_wait`,
+    `sigtimedwait` or a timed futex came back `EINTR` at once when its child
+    asked to be traced, and a tracer at every stop of its tracee, in whichever
+    thread it slept. The child kicked the whole process, for the one thread that
+    might be in a wait the kernel makes, and the kick is a handler.
+  - The waits for children and the calls that send a signal are trapped for every
+    guest now, which did away with the filter a tracer stacked for them. A wait
+    that will block enters its thread in a table next to the links, and those
+    threads are all that is kicked (`ptrace.c`, "a wait, and who makes it").
+    `WNOHANG` looks are made in the handler. An untraced parent is told of a
+    traced child's stop and continue by this as well, which it never was.
+  - A process that ignores `SIGCHLD` but blocks it in its first thread, as one of
+    ours that polls in the handler does, has it queued, and it wakes another
+    thread's `epoll_wait`. The four signals ignored by default are let in
+    meanwhile (`pt_poll_open`); whoever gives one of them a handler has the polls
+    shut first.
+  - In the tracee, a relative sleep or a timed `FUTEX_WAIT` that an attach, an
+    `INTERRUPT` or a signal its tracer suppressed cut short was `EINTR`, or slept
+    its whole time again. The kernel goes on with the rest of one by
+    `restart_syscall`, and forgets it at any `rt_sigreturn`: so the kick's
+    handler leaves without one, by the gate (`cng_bounce_again`). Found on the
+    way: a request carried by a `SIGSYS` landed between the two in one run of
+    ten, and its `rt_sigreturn` was enough; such requests are held until the
+    thread is out.
+  - `epoll_pwait` and `rt_sigtimedwait` in a tracee that stops are `EINTR` on a
+    kernel too, and stay so.
   - The exec sweep went by the mapping, and the kernel merges anonymous memory of
     one kind: what a program had next to the exec's own copy of its arguments
     went on into the next program, resident, and no-access reservations came to
@@ -5891,7 +5917,9 @@ kernel 3.18 (Galaxy S7).
     goes by the piece now (`cng_monitor_next`). So does a vfork child's look for
     what it wrote: of memory that was merged with the monitor's, nothing came to
     its parent.
-  - Test: `execmerge` (M6).
+  - Scenarios `early` and `sleepcut` of `pt_probe` (M18), of whose 32 and 68
+    sleeps 20 and 24 were not the kernel's before, and `execmerge` (M6). The
+    fixture `rpjobctl` has four answers fewer that are not the emulator's.
 
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 

@@ -165,6 +165,13 @@ struct pt_link {
     u32 bc_on;
     s32 bc_nr;
     u64 bc_args[6], bc_sp, bc_pc;
+    /* The tracee is in a handler of ours that may go on with a sleep it cut
+     * short once it is done (pt_again), which a signal delivered in between
+     * would put an end to: no request is sent it by SIGSYS meanwhile, and it
+     * looks for one itself at the end (cng_pt_hold_requests). `sending` counts
+     * those that saw it clear and are sending one. */
+    u32 hold;
+    u32 sending;
     /* Mailbox: the tracer bumps cmd_seq to submit, the tracee bumps done_seq. */
     u32 cmd_seq, done_seq;
     u32 cmd;
@@ -174,11 +181,23 @@ struct pt_link {
     u8 data[PT_MBOX];
 };
 
+/* A thread in a wait for children that the kernel makes for it ("a wait, and
+ * who makes it"). */
+struct pt_waiter {
+    s32 tid;    /* 0: free, -1: being filled in */
+    s32 tgid;
+    u32 sigsys; /* it holds the kick blocked: told by SIGSYS */
+    u64 rec;    /* the record of the wait, below the guest's sp (sigsys.c) */
+};
+#define PT_WAITERS 1024
+
 struct pt_tab {
     u32 global_gen; /* bumped on every stop/exit; the wait-poll sleep futex */
     u32 any_trace;  /* set once anything in the session starts tracing */
     u32 nattach;    /* attaches so far (pt_link.nth) */
+    u32 waiters_hi; /* the waiters' entries used so far: no wait is past them */
     struct pt_link links[PT_MAX];
+    struct pt_waiter waiters[PT_WAITERS];
 };
 
 static struct pt_tab *g_tab;
@@ -210,7 +229,6 @@ struct pt_self {
     int skip_exit_stop;      /* skip the exit stop of the call in flight */
     int in_stop;             /* re-entrancy guard */
     int traceall;            /* the trap-everything filter is installed here */
-    int tracer_armed;        /* the tracer filter is installed here */
     struct cng_pt_step bkpt; /* the single-step breakpoint this task planted */
     /* The call in progress, as the kernel's regs->syscallno and orig_x0 have
      * it (pt_stop): in_call from its entry until it is over, call_nr its
@@ -236,6 +254,7 @@ struct pt_self {
     int rs_on;
     u64 rs_svc;
     s64 rs_code;
+    int rs_live; /* the kernel still has what to restart (pt_again) */
     /* Signals that reached a dispatch running from guest context, put off
      * until the call is over (cng_pt_signal_frame, cng_pt_dispatch_end):
      * the kernel stops for them on the way back to user space, after the
@@ -269,19 +288,12 @@ static int g_pt_local;
 static int g_pt_traced;
 
 /* Has any task of this process entered the tracer role (cng_pt_arm_tracer)?
- * The guest-context counterpart of the tracer filter, and as permanent: from
- * then on its waits go through the registry, never straight to the kernel
- * (cng_pt_wait_native). A fork starts over, as the child traces nothing. */
+ * As permanent as a filter: from then on its waits go through the registry,
+ * never straight to the kernel (cng_pt_wait_route). A fork starts over, as the
+ * child traces nothing. */
 static int g_pt_tracer;
 
-/* How many of this process's tasks are in a native wait right now, so that
- * becoming a tracer knows to kick them out of it. */
-static int g_pt_nwait;
-
-/* Bumped by every ptrace kick this process takes; the word cng_wait_unless
- * compares, so a kick taken between a wait's look at the registry and its svc
- * is not slept through. */
-static volatile u32 g_pt_kicks;
+static u32 g_polls_open, g_polls_shut; /* (pt_poll_open) */
 
 static void pt_traced_inc(void) {
     if (__atomic_add_fetch(&g_pt_traced, 1, __ATOMIC_SEQ_CST) == 1)
@@ -517,38 +529,33 @@ static void pt_bump_gen(void) {
     fx_wake(&g_tab->global_gen);
 }
 
-/* Wake tracer `tr` after publishing a stop or an exit. Three channels, because
- * a tracer can be waiting in any of three ways: the poll futex (our own wait4),
- * SIGCHLD exactly as the kernel raises it on a tracee state change (a gdb-style
- * event loop), and the reserved kick signal, for a tracer still blocked in a
- * *native* wait4: one made from guest context before the tracer knew it was
- * one, which the kick's handler ends (cng_pt_kick_taken), and one from
- * before its first trapped wait, which the kernel
- * restarts once the handler returns, into the filter an arming kick has
- * stacked by then.
- *
- * A stop still uncollected is told of again, for the third of them: a wake may
- * have come before the wait it was to end. That one is the kick alone, with a
- * magic of its own (cng_pt_kick_taken): a kernel sends one SIGCHLD for a stop,
- * and a tracer that took half a second over its wait was told of the stop
- * twice. */
-static void pt_kick_tracer(s32 tr, int magic) {
-    if (tr <= 0)
-        return;
-    if (magic != CNG_PT_KICK_REWAKE)
-        CNG_SYS(__NR_kill, tr, 17 /*SIGCHLD*/, 0, 0, 0, 0);
-    cng_pt_kick(tr, tr, magic);
-}
+/* Wake tracer `tr` after publishing a stop or an exit. It can be waiting in any
+ * of three ways: the poll futex (our own wait4, pt_bump_gen), SIGCHLD exactly
+ * as the kernel raises it on a tracee state change (a gdb-style event loop),
+ * and a wait for children the kernel makes for a thread of it, from before it
+ * was a tracer, which has to be told to look again (pt_kick_waiters). Nothing
+ * else of it is told anything: whatever a thread of it is in when its tracee
+ * stops -- a sleep, a poll -- the kernel cuts short by the SIGCHLD alone, and
+ * only for a handler of it. */
+static void pt_kick_waiters(s32 tgid);
 
-static void pt_wake_tracer(s32 tr) { pt_kick_tracer(tr, CNG_PT_KICK_WAKE); }
+static void pt_wake_tracer(s32 tr) {
+    /* The signal first: one the tracer ignores is dropped as it is sent while
+     * its wait sleeps, and is another thread's to be disturbed by once the
+     * wait is awake (pt_poll_open). */
+    if (tr > 0) {
+        CNG_SYS(__NR_kill, tr, 17 /*SIGCHLD*/, 0, 0, 0, 0);
+        pt_kick_waiters(tr);
+    }
+    pt_bump_gen();
+}
 
 /* Queue the reserved kick signal at one task, carrying `magic` in si_value so
  * the handler can tell it from a guest-directed signal of the same number.
- * Thread-targeted (rt_tgsigqueueinfo): the kick sets per-task state, and a
- * process-directed signal could land on any thread. A `tid` of 0 asks for
- * exactly that, for a kick any thread can act on: the kernel hands it to one
- * that does not block it. */
-void cng_pt_kick(s32 tgid, s32 tid, int magic) {
+ * Thread-targeted (rt_tgsigqueueinfo): the kick is about what one task is
+ * in, and a process-directed signal could land on any thread. 0, or what the
+ * kernel refused it with. */
+long cng_pt_kick(s32 tgid, s32 tid, int magic) {
     struct {
         int signo, errno_, code;
         int pad;
@@ -564,9 +571,12 @@ void cng_pt_kick(s32 tgid, s32 tid, int magic) {
     si.pid = (int)sys_getpid();
     si.uid = 0;
     si.sival_int = magic;
-    if (tid <= 0 ||
-        CNG_SYS(__NR_rt_tgsigqueueinfo, tgid, tid, cng_g_kicksig, &si, 0, 0) < 0)
+    long r = CNG_SYS(__NR_rt_tgsigqueueinfo, tgid, tid, cng_g_kicksig, &si, 0, 0);
+    /* A thread that is gone has nothing to be told, and no other of its
+     * process is to be told in its place. */
+    if (r < 0 && r != -ESRCH)
         CNG_SYS(__NR_rt_sigqueueinfo, tgid, cng_g_kicksig, &si, 0, 0, 0);
+    return r < 0 ? r : 0;
 }
 
 /* The first `pat` in the NUL-terminated `s`, or 0. */
@@ -656,11 +666,6 @@ static void pt_sigsys_kick(s32 tgid, s32 tid) {
     CNG_SYS(__NR_rt_tgsigqueueinfo, tgid, tid, CNG_SIGSYS, &si, 0, 0);
 }
 
-/* A request that stops task `tid` — an attach, an interrupt, a routed stop
- * signal: the kick, and the SIGSYS as well when the task holds the kick
- * blocked, as GLib's threads do (the kernel's SIGSTOP stops them all the
- * same). The kick stays pending there, and finds nothing left to do if it is
- * ever let in. */
 /* One "0x..." field of a /proc syscall line, past the spaces before it. */
 static int pt_hexfield(const char **pp, u64 *out) {
     const char *p = *pp;
@@ -710,8 +715,20 @@ static void pt_attach_blocked(struct pt_link *e, s32 tgid, s32 tid) {
     long fd = sys_openat(CNG_AT_FDCWD, path, CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
     if (fd < 0)
         return;
+    /* A task that is running may be on its way into a call, and the kick then
+     * finds it there with nothing known of the call: one that has just been
+     * made the tracee of a tracer it was waiting for, above all (strace's
+     * child, entering its pause() as strace SEIZEs it: one start in twenty on
+     * a Pixel 5). So it is looked at again for a moment, a fraction of a
+     * millisecond, which is what the attach of a task that computes costs. */
     char buf[256];
-    long n = sys_read((int)fd, buf, sizeof buf - 1);
+    long n;
+    for (int i = 0;; i++) {
+        n = CNG_SYS(__NR_pread64, (int)fd, buf, sizeof buf - 1, 0, 0, 0);
+        if (n <= 0 || buf[0] != 'r' || i == 40)
+            break;
+        CNG_SYS(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+    }
     sys_close((int)fd);
     if (n <= 0)
         return;
@@ -734,9 +751,31 @@ static void pt_attach_blocked(struct pt_link *e, s32 tgid, s32 tid) {
     __atomic_store_n(&e->bc_on, 1, __ATOMIC_RELEASE);
 }
 
+/* A request by SIGSYS for the tracee of `e`, unless it holds them off and will
+ * look for what it is asked itself. */
+static void pt_sigsys_request(struct pt_link *e, s32 tgid, s32 tid) {
+    __atomic_add_fetch(&e->sending, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&e->hold, __ATOMIC_SEQ_CST))
+        pt_sigsys_kick(tgid, tid);
+    __atomic_sub_fetch(&e->sending, 1, __ATOMIC_SEQ_CST);
+}
+
+/* A request that stops task `tid` — an attach, an interrupt, a routed stop
+ * signal: the kick, and the SIGSYS as well when the task holds the kick
+ * blocked, as GLib's threads do (the kernel's SIGSTOP stops them all the
+ * same). The kick stays pending there, and finds nothing left to do if it is
+ * ever let in. */
 static void pt_kick_attach(s32 tgid, s32 tid) {
+    /* Asked before the kick is sent: once it is, a task that takes it holds
+     * everything blocked, being in its handler, and the SIGSYS would find it
+     * there. One that blocks the kick in between is sent it again, by whoever
+     * waits for the answer (pt_attach_adopted, pt_rekick_blocked). */
+    int sys = tid > 0 && pt_sigsys_kickable() && pt_kick_blocked(tgid, tid);
     cng_pt_kick(tgid, tid, CNG_PT_KICK_ATTACH);
-    if (tid > 0 && pt_sigsys_kickable() && pt_kick_blocked(tgid, tid))
+    struct pt_link *e = sys ? pt_find(tid) : 0;
+    if (e)
+        pt_sigsys_request(e, tgid, tid);
+    else if (sys)
         pt_sigsys_kick(tgid, tid);
 }
 
@@ -760,7 +799,7 @@ static struct pt_self *pt_self_init(struct pt_self *s) {
     s->fpuc = 0;
     s->active = s->armed = s->step = 0;
     s->entry_seen = s->skip_exit_stop = s->in_stop = 0;
-    s->traceall = s->tracer_armed = 0;
+    s->traceall = 0;
     memset(&s->bkpt, 0, sizeof s->bkpt);
     return s;
 }
@@ -915,18 +954,14 @@ int cng_pt_traceall(void) {
  * first such trap, before the dispatcher asks. g_pt_local follows: the record
  * is what it guards. */
 void cng_pt_note_trap(int tag) {
-    if (tag != CNG_TRAP_TAG_TRACEALL && tag != CNG_TRAP_TAG_TRACER)
+    if (tag != CNG_TRAP_TAG_TRACEALL)
         return;
-    int all = tag == CNG_TRAP_TAG_TRACEALL;
     struct pt_self *s = g_pt_local ? pt_self_get(0) : 0;
-    if (s && (all ? s->traceall : s->tracer_armed))
+    if (s && s->traceall)
         return;
     if (!(s = pt_self_get(1)))
         return;
-    if (all)
-        s->traceall = 1;
-    else
-        s->tracer_armed = 1;
+    s->traceall = 1;
     g_pt_local = 1;
 }
 
@@ -1717,12 +1752,16 @@ static int pt_orphaned_sig(const struct pt_self *s, const struct pt_link *e) {
  * command it posts advances past `seen` and cannot be missed. */
 static int pt_service_loop(struct pt_self *s, struct cng_uregs *r,
                            struct pt_link *e, u32 seen) {
-    int inject = 0, restop = 0;
+    int inject = 0, restop = 0, again = 0;
     for (;;) {
         while (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) == seen) {
             /* Let go of just before the stop: nobody is to say so again. */
             if (!pt_is_let_go(e))
-                fx_wait(&e->cmd_seq, seen, 500);
+                fx_wait(&e->cmd_seq, seen,
+                        again < 10 && !__atomic_load_n(&e->reported,
+                                                       __ATOMIC_ACQUIRE)
+                            ? 50
+                            : 500);
             if (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) != seen)
                 break;
             s32 tr = __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE);
@@ -1740,10 +1779,16 @@ static int pt_service_loop(struct pt_self *s, struct cng_uregs *r,
                     pt_restop_self();
                 return inject;
             }
-            /* Still unreaped after 500 ms: our publish-time wake may have raced
-             * the tracer's entry into its wait. Re-kick until it is collected. */
-            if (!__atomic_load_n(&e->reported, __ATOMIC_ACQUIRE))
-                pt_kick_tracer(tr, CNG_PT_KICK_REWAKE);
+            /* Still unreaped after a while: a thread of the tracer's in a wait
+             * the kernel makes may have missed our wake -- one that landed
+             * while a guest handler ran on top of the wait, which the kernel
+             * then restarted. Told again until it is collected, and by that
+             * alone: a kernel sends one SIGCHLD for a stop, and a tracer that
+             * took half a second over its wait was told of the stop twice. */
+            if (!__atomic_load_n(&e->reported, __ATOMIC_ACQUIRE)) {
+                pt_kick_waiters(tr);
+                again++;
+            }
         }
         seen = __atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE);
         int leave = 0;
@@ -1893,7 +1938,6 @@ static int pt_stop(struct pt_self *s, struct cng_uregs *r, int stop_sig,
             memcpy(e->si_raw, s->stop_si, sizeof e->si_raw);
         __atomic_store_n(&e->reported, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->state, PT_ST_STOPPED, __ATOMIC_RELEASE);
-        pt_bump_gen();
         pt_wake_tracer(__atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE));
         inject = pt_service_loop(s, r, e, seen);
         if (s->link != e)
@@ -2344,10 +2388,10 @@ void cng_pt_fork_child(struct cng_uregs *r, int event, long by,
             memset(s, 0, sizeof *s);
     }
     __atomic_store_n(&g_pt_traced, 0, __ATOMIC_SEQ_CST);
-    /* The parent's tracees are its own, and the only thread here was in the
-     * fork, not in a wait. */
+    /* The parent's tracees are its own. */
     __atomic_store_n(&g_pt_tracer, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&g_pt_nwait, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_polls_open, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_polls_shut, 0, __ATOMIC_SEQ_CST);
     s32 tracer = g_fork_inherit.tracer, tracer_tid = g_fork_inherit.tracer_tid;
     u32 opts = g_fork_inherit.options;
     u32 seize = g_fork_inherit.seize;
@@ -2447,7 +2491,6 @@ void cng_pt_exit_report(int wstatus) {
         e->exit_status = wstatus;
         e->pgid = (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
         __atomic_store_n(&e->state, PT_ST_EXITED, __ATOMIC_RELEASE);
-        pt_bump_gen();
         pt_wake_tracer(tr);
         return; /* the tracer frees the link when it collects the exit */
     }
@@ -2572,7 +2615,6 @@ static void pt_owed_exit(struct pt_self *s, struct cng_ucontext *uc,
  * a routed stop signal — taken on `r`. */
 static void pt_route_stops(s32 tgid, int sig, s32 skip);
 static void pt_rearm_trap(struct pt_link *e);
-static void pt_kick_tracer(s32 tr, int magic);
 static int pt_rcode_restarts(long c);
 
 static int pt_is_stopsig(int sig) {
@@ -2585,9 +2627,8 @@ static int pt_is_stopsig(int sig) {
  * that is the parent has the stop itself). The report waits in the link for
  * a wait of the parent's, which takes it with WUNTRACED (pt_jc_ready), and
  * the parent is woken as a tracer is: SIGCHLD, the poll's futex, the kick for
- * a native wait. A guest parent only -- the top guest's parent is not one --
- * and only one whose waits reach us (a tracer's, a tracee's): the
- * kernel's own wait never sees an emulated stop. */
+ * a wait the kernel is making for it, which never sees an emulated stop. A
+ * guest parent only: the top guest's parent is not one. */
 static void pt_jc_stop(struct pt_link *e, int sig) {
     s32 par = (s32)CNG_SYS(__NR_getppid, 0, 0, 0, 0, 0, 0);
     e->jc_parent = par;
@@ -2597,8 +2638,7 @@ static void pt_jc_stop(struct pt_link *e, int sig) {
         !cng_procreg_has(par))
         return;
     __atomic_store_n(&e->jc_state, PT_JC_STOPPED, __ATOMIC_RELEASE);
-    pt_bump_gen();
-    pt_kick_tracer(par, CNG_PT_KICK_WAKE);
+    pt_wake_tracer(par);
 }
 
 /* A stop signal's default action, on a traced thread: the group stop, which
@@ -2774,6 +2814,7 @@ cut:
 }
 
 static long pt_at_svc_code(long nr, const u64 *a, int rst);
+static void pt_again(struct cng_ucontext *uc, u64 svc, int how);
 
 /* Take the stops, with the thread wherever the kick found it (see above). */
 static void pt_kick_stops(struct pt_self *s, struct cng_ucontext *uc,
@@ -2823,7 +2864,9 @@ static void pt_kick_stops(struct pt_self *s, struct cng_ucontext *uc,
             for (int i = 0; i < 6; i++)
                 a[i] = r->x[i];
             a[0] = ox;
-            long code = how == CNG_UNWIND_UNDONE && rval != -514
+            if (how == CNG_UNWIND_UNDONE && rval == -516)
+                pt_again(uc, svc, 0); /* for what is left of it, after */
+            long code = how == CNG_UNWIND_UNDONE && rval != -514 && rval != -516
                             ? pt_at_svc_code(nr, a, 1)
                             : cng_pt_restart_code(nr, a);
             if (pt_rcode_restarts(code)) {
@@ -3038,7 +3081,7 @@ long cng_pt_restart_code(long nr, const u64 *a) {
     case __NR_rt_sigtimedwait:
     case __NR_semop: case __NR_semtimedop:
         return -EINTR;
-    case __NR_nanosleep:
+    case __NR_nanosleep: case __NR_restart_syscall:
         return -516;
     case __NR_clock_nanosleep:
         return (a[1] & 1 /*TIMER_ABSTIME*/) ? -514 : -516;
@@ -3142,6 +3185,7 @@ static void pt_restart_set(struct pt_self *s, u64 svc, long code) {
     s->rs_on = 1;
     s->rs_svc = svc;
     s->rs_code = code;
+    s->rs_live = 0;
 }
 
 void cng_pt_restart_arm(u64 svc, long code) {
@@ -3199,12 +3243,13 @@ int cng_pt_signal_frame(struct cng_ucontext *uc, int sig,
          * restart code -- shown at the svc, from orig_x0 -- or, a call never
          * restarted, with EINTR, shown past it. */
         u64 svc = how == CNG_UNWIND_UNDONE ? r->pc : r->pc - 4;
+        int live = how == CNG_UNWIND_UNDONE && rval == -516;
         if (how == CNG_UNWIND_UNDONE || rval == -EINTR) {
             u64 a[6];
             for (int i = 0; i < 6; i++)
                 a[i] = r->x[i];
             a[0] = ox;
-            long code = how == CNG_UNWIND_UNDONE && rval != -514
+            long code = how == CNG_UNWIND_UNDONE && rval != -514 && !live
                             ? pt_at_svc_code(nr, a, cng_pt_sig_sa_restart(sig))
                             : cng_pt_restart_code(nr, a);
             if (pt_rcode_restarts(code)) {
@@ -3222,8 +3267,10 @@ int cng_pt_signal_frame(struct cng_ucontext *uc, int sig,
             s->call_nr = (s32)nr;
             pt_owed_exit(s, uc, how == CNG_UNWIND_UNDONE, rval);
         }
-        if (how == CNG_UNWIND_UNDONE && r->pc == svc)
+        if (how == CNG_UNWIND_UNDONE && r->pc == svc) {
             pt_restart_set(s, svc, rval);
+            s->rs_live = live;
+        }
         cng_pt_set_frame(r, uc);
         return 0;
     }
@@ -3323,6 +3370,11 @@ int cng_pt_dispatch_end(struct cng_uregs *r, struct cng_gframe *gf) {
 void cng_pt_restart_settle(struct cng_ucontext *uc, int handler,
                            unsigned long flags) {
     struct pt_self *s = g_pt_local ? pt_self_get(0) : 0;
+    /* A thread nobody traces, whose process has one that is: our handler is
+     * in for a signal that runs none of the guest's, which the kernel would
+     * not have interrupted it for. */
+    if (!handler && (!s || !s->active))
+        cng_pt_sleep_cut(uc);
     if (!s || !s->rs_on)
         return;
     s->rs_on = 0;
@@ -3335,6 +3387,8 @@ void cng_pt_restart_settle(struct cng_ucontext *uc, int handler,
     if (!restart) {
         r->pc += 4;
         r->x[0] = (u64)(s64)-EINTR;
+    } else if (s->rs_live) {
+        pt_again(uc, r->pc, 0);
     }
 }
 
@@ -3362,19 +3416,19 @@ s32 cng_pt_tracer_pid(void) {
  * was made, native or answered by a handler of ours that has just returned.
  * The first is told apart by asking the filters whether the call traps at
  * all, the second because the frame is the one that handler returned with. */
-/* Which of the tracee's and the tracer's filters this task carries: its
- * record, which knows every filter it stacked and every one a tagged trap has
- * shown it (cng_pt_note_trap), and failing that the kernel, asked by a call
- * only that filter traps (cng_sig_filter_stacked). The record does not know
- * one a task inherited and has not trapped through yet, and the trap this is
- * asked about carried no tag — ours replaced its siginfo. */
-static int pt_filter_stacked(int tag) {
+/* Does this task carry the tracee's filter? Its record knows one it stacked,
+ * and one a tagged trap has shown it (cng_pt_note_trap), and failing that the
+ * kernel is asked, by a call only that filter traps (cng_sig_traceall_stacked).
+ * The record does not know one a task inherited and has not trapped through
+ * yet, and the trap this is asked about carried no tag — ours replaced its
+ * siginfo. */
+static int pt_traceall_stacked(void) {
     struct pt_self *s = g_pt_local ? pt_self_get(0) : 0;
-    if (s && (tag == CNG_TRAP_TAG_TRACEALL ? s->traceall : s->tracer_armed))
+    if (s && s->traceall)
         return 1;
-    if (!cng_sig_filter_stacked(tag))
+    if (!cng_sig_traceall_stacked())
         return 0;
-    cng_pt_note_trap(tag);
+    cng_pt_note_trap(CNG_TRAP_TAG_TRACEALL);
     return 1;
 }
 
@@ -3388,49 +3442,170 @@ static int pt_trap_displaced(const struct cng_ucontext *uc) {
         return 0;
     if (cng_sig_returned_to(uc))
         return 0;
-    /* The base filter first, then each stacked one only where it would make
-     * the difference, so the kernel is asked only then. The tracee's filter
-     * traps everything the tracer's does, which it is asked about second. */
+    /* The base filter first, then the tracee's only where it would make the
+     * difference, so the kernel is asked only then. */
     long nr = (long)(s32)r->x[8];
     unsigned long pc = (unsigned long)r->pc;
-    if (cng_seccomp_traps(nr, r->x, pc, 0, 0))
-        return 1;
-    if (cng_seccomp_traps(nr, r->x, pc, 1, 0) &&
-        pt_filter_stacked(CNG_TRAP_TAG_TRACEALL))
-        return 1;
-    return cng_seccomp_traps(nr, r->x, pc, 0, 1) &&
-           pt_filter_stacked(CNG_TRAP_TAG_TRACER);
+    return cng_seccomp_traps(nr, r->x, pc, 0) ||
+           (cng_seccomp_traps(nr, r->x, pc, 1) && pt_traceall_stacked());
 }
 
-/* The guest's own call that the attach's kick cut short (pt_attach_blocked),
- * put back at its svc to be made again, as the kernel's attach would have
- * left it: only where the frame shows it -- a guest svc, not the host's
- * (ours, or the libc's under ours), come back EINTR, with the registers the
- * tracer read, number, arguments and stack -- and where making it again is
- * what the kernel does. A restartable sleep is made again for what is left
- * of it, which the kernel wrote to its remaining-time argument, and not at
- * all without one (it would sleep its whole time again); a timed FUTEX_WAIT
- * is not made again either, its EINTR a spurious wakeup to its caller, and
- * FUTEX_WAIT_BITSET's time is absolute. A call an SA_RESTART handler
- * restarts is at its svc already, with orig_x0. Taken whether it applies or
- * not: the record is this attach's. */
-int cng_pt_attach_rewind(struct cng_ucontext *uc) {
-    struct pt_link *e = pt_find((s32)sys_gettid());
-    if (!e || !__atomic_exchange_n(&e->bc_on, 0, __ATOMIC_ACQ_REL))
-        return 0;
+/* ---- a sleep a handler of ours cut short ----
+ *
+ * A relative sleep and a timed FUTEX_WAIT come back to the kernel's signal
+ * code with ERESTART_RESTARTBLOCK: what is left of them is in the task's
+ * restart block, and a task that runs no handler has the call it was in
+ * changed into restart_syscall, which goes on with it. Once a handler has run
+ * it is EINTR, and so it was for a sleep a tracer attached to, interrupted or
+ * sent a signal to that it then suppressed: the tracee woke up at once, unless
+ * it had asked for the time that was left, and a timed futex wait always did.
+ *
+ * But the restart block is there until rt_sigreturn puts an end to it, and
+ * so a handler of ours that cut a sleep short leaves without one (sigsys.c,
+ * "the rest of a sleep"), and makes restart_syscall itself, as the kernel
+ * does for a stop: with pc past the guest's svc, 128 in x8, and an entry stop
+ * of its own for a tracer that follows system calls. The kernel has the last
+ * word: where the block is gone -- a handler of the guest's came back before
+ * us, or another of ours ran on top of this one -- restart_syscall is EINTR,
+ * which is the guest's answer as well.
+ *
+ * pt_again asks for it, for the sleep whose svc is at `svc`: it is gone on
+ * with when the handler is over if the frame is there still, and not for a
+ * tracer that sent the thread elsewhere, or a signal a handler of the guest's
+ * ran for. `how` is CNG_AGAIN_QUIET for one nobody was shown a stop in, whose
+ * call goes on as it is. */
+static void pt_again(struct cng_ucontext *uc, u64 svc, int how) {
+    /* (Not: then the svc it is at makes the whole of it again.) */
+    if (cng_sig_again(uc, (unsigned long)svc, how))
+        cng_pt_hold_requests();
+}
+
+/* The sleep is about to be gone on with, by a handler that has put the frame
+ * at its svc, as the trap of a restart_syscall made there: 0 when its tracer
+ * answered or redirected that call at its entry stop, and the frame is to be
+ * returned to. */
+int cng_pt_again_entry(struct cng_ucontext *uc) {
     struct cng_uregs *r = cng_pt_uregs(uc);
-    s32 nr = e->bc_nr;
-    if ((s64)r->x[0] != -EINTR || r->pc != e->bc_pc || r->sp != e->bc_sp ||
-        (s32)r->x[8] != nr || (r->pc & 3) || r->pc < 4 ||
-        cng_seccomp_host_pc((unsigned long)r->pc - 4))
+    r->pc += 4;
+    if (!cng_pt_active())
+        return 1; /* the kernel would not have interrupted it: as it was */
+    r->x[8] = __NR_restart_syscall;
+    cng_pt_set_frame(r, uc);
+    long nr = __NR_restart_syscall;
+    if (!cng_pt_syscall_entry(r, &nr)) {
+        cng_pt_syscall_exit(r);
+        cng_pt_step_report(r);
+        return 0;
+    }
+    if (nr == __NR_restart_syscall)
+        return 1;
+    r->x[8] = (u64)nr; /* another call, which is made, and stopped at, there */
+    r->pc -= 4;
+    return 0;
+}
+
+/* A handler of ours that takes requests, or stops for a signal, holds off those
+ * that come by SIGSYS from its start: one that landed in it would be left for
+ * it anyway (sigsys.c, sigsys_kick), and the sigreturn it comes back by would
+ * have cost the guest the rest of its sleep. 1 when there is a link to hold
+ * them by. A sender is waited for a moment; one that died of it is not. */
+int cng_pt_hold_requests(void) {
+    struct pt_link *e =
+        g_tab && __atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE)
+            ? pt_find((s32)sys_gettid())
+            : 0;
+    if (!e || !cng_sig_note_hold(1))
+        return 0;
+    __atomic_store_n(&e->hold, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; __atomic_load_n(&e->sending, __ATOMIC_SEQ_CST); i++) {
+        if (i == 1000) {
+            __atomic_store_n(&e->sending, 0, __ATOMIC_SEQ_CST);
+            break;
+        }
+        CNG_SYS(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+    }
+    return 1;
+}
+
+/* ...and no longer, `uc` being the guest's again, or a guest's handler about
+ * to run on it. A request made meanwhile of a thread whose own mask (`uc`'s)
+ * keeps the kick, or one left for the handler (`deferred`), is sent by SIGSYS
+ * now: with that blocked, to come once the handler is left. Not in front of a
+ * guest's (`deferred` -1), where its tracer sends it again. */
+void cng_pt_take_requests(const struct cng_ucontext *uc, int deferred) {
+    cng_sig_note_hold(0);
+    struct pt_link *e = g_tab ? pt_find((s32)sys_gettid()) : 0;
+    if (!e)
+        return;
+    __atomic_store_n(&e->hold, 0, __ATOMIC_SEQ_CST);
+    if (deferred < 0)
+        return;
+    if (((uc->uc_sigmask.sig[0] >> (cng_g_kicksig - 1)) & 1) &&
+        (__atomic_load_n(&e->attach_pending, __ATOMIC_SEQ_CST) == 1 ||
+         __atomic_load_n(&e->interrupt_pending, __ATOMIC_SEQ_CST) ||
+         __atomic_load_n(&e->stopsig_pending, __ATOMIC_SEQ_CST) ||
+         __atomic_load_n(&e->sendsig_pending, __ATOMIC_SEQ_CST)))
+        deferred = 1;
+    if (deferred)
+        pt_sigsys_kick(e->tgid, (s32)sys_gettid());
+}
+
+/* Is the frame just past a guest svc -- not the host's, ours or the libc's
+ * under ours -- that came back EINTR? */
+static int pt_cut_at_svc(const struct cng_uregs *r) {
+    u32 w;
+    return (s64)r->x[0] == -EINTR && !(r->pc & 3) && r->pc >= 4 &&
+           !cng_seccomp_host_pc((unsigned long)r->pc - 4) &&
+           cng_user_copyin(&w, (const void *)(unsigned long)(r->pc - 4), 4) ==
+               0 &&
+           w == 0xD4000001u /* svc #0 */;
+}
+
+/* The call the frame came back from is the one the tracer read the task to be
+ * blocked in before its kick (pt_attach_blocked): number, arguments, stack and
+ * place. Asked once: the record is that attach's. */
+static int pt_blocked_in(struct pt_link *e, const struct cng_uregs *r) {
+    if (!e || !__atomic_exchange_n(&e->bc_on, 0, __ATOMIC_ACQ_REL) ||
+        r->pc != e->bc_pc || r->sp != e->bc_sp || (s32)r->x[8] != e->bc_nr)
         return 0;
     for (int i = 1; i < 6; i++)
         if (r->x[i] != e->bc_args[i])
             return 0;
-    u32 w;
-    if (cng_user_copyin(&w, (const void *)(unsigned long)(r->pc - 4), 4) < 0 ||
-        w != 0xD4000001u /* svc #0 */)
+    return 1;
+}
+
+int cng_pt_sleep_cut(struct cng_ucontext *uc) {
+    struct cng_uregs *r = cng_pt_uregs(uc);
+    /* The registers say which call it was, less its first argument, which the
+     * answer is in the place of, and which no sleep is told by. */
+    if (!pt_cut_at_svc(r) ||
+        cng_pt_restart_code((s32)r->x[8], r->x) != -516 ||
+        !cng_sig_can_again(uc))
         return 0;
+    struct pt_link *e = g_tab ? pt_find((s32)sys_gettid()) : 0;
+    if (pt_blocked_in(e, r)) /* for a tracer to see it, as orig_x0 */
+        r->x[0] = e->bc_args[0];
+    r->pc -= 4;
+    pt_again(uc, r->pc, 0);
+    return 1;
+}
+
+/* The guest's own call that the attach's kick cut short, put back at its svc
+ * to be made again, as the kernel's attach would have left it: only where the
+ * frame shows it, and where making it again is what the kernel does. A sleep
+ * is not one that is, but for what the kernel wrote to its remaining-time
+ * argument, and with none not at all (it would sleep its whole time again);
+ * nor is a timed FUTEX_WAIT. Those come here only where they cannot be gone on
+ * with (cng_pt_sleep_cut). FUTEX_WAIT_BITSET's time is absolute. epoll_pwait's
+ * is not, and it is made again for the whole of it: what was left is nowhere
+ * to be read, and a wait that ends late is one the program can have had. A
+ * call an SA_RESTART handler restarts is at its svc already, with orig_x0. */
+int cng_pt_attach_rewind(struct cng_ucontext *uc) {
+    struct pt_link *e = pt_find((s32)sys_gettid());
+    struct cng_uregs *r = cng_pt_uregs(uc);
+    if (!pt_blocked_in(e, r) || !pt_cut_at_svc(r))
+        return 0;
+    s32 nr = e->bc_nr;
     u64 a[6];
     for (int i = 0; i < 6; i++)
         a[i] = e->bc_args[i];
@@ -3442,8 +3617,8 @@ int cng_pt_attach_rewind(struct cng_ucontext *uc) {
             a[2] = a[3];
         else if (!(nr == __NR_futex && ((int)a[1] & 127) == 9))
             return 0;
-    } else if (code != -514 && code != -EINTR) {
-        return 0;
+    } else if (code != -514 && !(code == -EINTR && e->seize)) {
+        return 0; /* an ATTACH's SIGSTOP ends what is never restarted */
     }
     for (int i = 0; i < 6; i++)
         r->x[i] = a[i];
@@ -3454,7 +3629,7 @@ int cng_pt_attach_rewind(struct cng_ucontext *uc) {
 void cng_pt_sigsys_kick(struct cng_ucontext *uc, int direct) {
     struct cng_uregs *r = cng_pt_uregs(uc);
     /* A native call of the guest's the request cut short: made again. */
-    if (direct && cng_pt_attach_rewind(uc))
+    if (direct && (cng_pt_sleep_cut(uc) || cng_pt_attach_rewind(uc)))
         direct = 0;
     /* The displaced call is made again once the stops are over, from its svc,
      * which is also where the kernel shows a call it is about to make. Only a
@@ -3467,21 +3642,20 @@ void cng_pt_sigsys_kick(struct cng_ucontext *uc, int direct) {
     cng_pt_set_frame(r, uc);
     cng_pt_service_kick(uc);
     cng_pt_kick_unwind(uc);
-    cng_pt_kick_taken(uc, CNG_PT_KICK_ATTACH);
 }
 
-/* Any other kick of ours: no stop, but a wait it cut short that the kernel
- * would have restarted is put back to be made again (cng_bounce_unwind), with
- * the exit stop a tracee owes for it. */
+/* A kick no stop was taken for, which left the thread in a bounce stub: a wait
+ * for children is put back at the guest's svc, to ask who makes it now
+ * (cng_pt_wait_route); a call the kick alone cut short, which the kernel would
+ * not have, goes on where it is, a sleep for what is left of it, and nobody is
+ * shown anything of that (cng_bounce_unwind). */
 void cng_pt_kick_unwind(struct cng_ucontext *uc) {
     int owed = 0;
     long rval = 0;
-    if (cng_bounce_unwind(uc, 0, &owed, &rval, 0, 0) != CNG_UNWIND_UNDONE ||
-        !owed)
-        return;
-    struct pt_self *s = pt_self_get(0);
-    if (s && s->active && s->link)
-        pt_owed_exit(s, uc, 1, rval);
+    if (cng_bounce_unwind(uc, 0, &owed, &rval, 0, 0) == CNG_UNWIND_UNDONE &&
+        rval == -516)
+        pt_again(uc, cng_pt_uregs(uc)->pc,
+                 CNG_AGAIN_QUIET | (owed ? CNG_AGAIN_OWED : 0));
 }
 
 /* ---- tracer: mailbox round-trip ---- */
@@ -3553,15 +3727,12 @@ static long pt_traceme(void) {
     cng_pt_arm_tracee();
     pt_traced_inc();
     /* Our parent is now a tracer, but it has not called ptrace yet — the whole
-     * point of TRACEME — so nothing has armed its side of the interception.
-     * Kick it: its handler installs the tracer filter, and a native wait4 it is
-     * already blocked in is restarted by the kernel when the handler returns,
-     * which makes the svc again — into that filter, so the wait becomes the
-     * trapped one that can see our stops. Any of its
-     * threads will do — arming kicks the rest (cng_pt_arm_tracer) — and one
-     * that does not block the kick has to: a parent whose main thread blocks
-     * every signal while another thread waits never armed at all. */
-    cng_pt_kick((s32)ppid, 0, CNG_PT_KICK_ARM);
+     * point of TRACEME — so nothing has told it. Its next wait finds our link
+     * (cng_pt_wait_route); one it is in already, which the kernel makes for
+     * it, is made to look again, and becomes the one that can see our stops.
+     * Whatever else the parent is in is left alone: a signal to say so cut
+     * its sleep or its poll short. */
+    pt_kick_waiters((s32)ppid);
     return 0;
 }
 
@@ -3738,6 +3909,9 @@ static void pt_attach_adopted(struct pt_link *e, s32 tid) {
         if (!st || st == 'T' || st == 't' || st == 'Z' || st == 'X' ||
             st == 'x')
             return;
+        /* The kick came to a task that had just blocked it (pt_kick_attach). */
+        if (i && v == 1 && pt_sigsys_kickable() && pt_kick_blocked(e->tgid, tid))
+            pt_sigsys_request(e, e->tgid, tid);
         fx_wait(&e->attach_pending, v, 20);
     }
 }
@@ -3762,7 +3936,7 @@ static void pt_restop_absorb(s32 tgid, s32 me) {
     }
 }
 
-long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
+static long pt_request(long req, long pid, u64 addr, u64 data) {
     if (req == CNG_PTRACE_TRACEME)
         return pt_traceme();
     if (!g_tab)
@@ -4057,6 +4231,29 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
     }
 }
 
+static unsigned long pt_poll_open(const struct cng_ucontext *uc);
+static void pt_poll_shut(unsigned long in);
+
+long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
+    unsigned long in = 0;
+    /* What lets a tracee run may see it stop again, or end, before this is
+     * over: the tracer's SIGCHLD then, as in a wait. */
+    switch (req) {
+    case CNG_PTRACE_CONT:
+    case CNG_PTRACE_SYSCALL:
+    case CNG_PTRACE_SINGLESTEP:
+    case CNG_PTRACE_LISTEN:
+    case CNG_PTRACE_DETACH:
+    case CNG_PTRACE_INTERRUPT:
+    case CNG_PTRACE_KILL:
+        in = pt_poll_open(cng_pt_cur_uc());
+    }
+    long r = pt_request(req, pid, addr, data);
+    if (in)
+        pt_poll_shut(in);
+    return r;
+}
+
 /* ---- the children this process has made ----
  *
  * Which thread's each is, and which of that thread's children came before it:
@@ -4301,6 +4498,7 @@ struct pt_sel {
      * (pt_passed_ready): those up to here had nothing. */
     int tried;
     struct pt_place tried_at;
+    unsigned long in; /* the signals let in meanwhile (pt_poll_open) */
 };
 
 /* Does the wait ask about process `pid`, a child of ours? */
@@ -5020,7 +5218,7 @@ static void pt_rekick_blocked(s32 me) {
             !__atomic_load_n(&e->stopsig_pending, __ATOMIC_ACQUIRE))
             continue;
         if (pt_kick_blocked(e->tgid, t))
-            pt_sigsys_kick(e->tgid, t);
+            pt_sigsys_request(e, e->tgid, t);
     }
 }
 
@@ -5034,12 +5232,42 @@ static int pt_kick_waiting(const struct cng_ucontext *uc) {
     return cng_sig_kick_pending(uc);
 }
 
+/* ---- a wait, and who makes it ----
+ *
+ * Every wait4 and waitid is trapped, since any process can be a tracer by what
+ * its child does (PTRACE_TRACEME), and the first it then hears of it is its
+ * next wait. Nearly none is owed an emulated stop, and those are the kernel's:
+ * one that only looks is made where it is, in the handler, and one that can
+ * block is made from the guest's own context (sigsys.c, the bounce), on the
+ * guest's own mask and stack, where a signal of the guest's ends or restarts
+ * it by the kernel's rules. A process that traces, or whose traced child has a
+ * job-control report for it, asks the registry (cng_pt_wait4), and so does a
+ * tracee, whose stops a wait polled in the handler knows how to end for.
+ *
+ * A wait the kernel makes cannot see a stop of ours, so its thread puts itself
+ * down here for as long as it lasts, and whoever makes its process a tracer,
+ * or has something to report to it, tells just those threads to look again
+ * (pt_kick_waiters): the kick's handler puts the frame back to the guest's
+ * svc, and the wait traps anew. The entry is made before the registry is
+ * asked, and the registry written before the entries are read, so one side
+ * always sees the other; a kick that comes before the kernel's wait has begun
+ * finds the thread on its way to it and does the same.
+ *
+ * It used to be the whole process that was kicked, at every stop of a tracee,
+ * whatever its threads were in: a handler that runs is one the kernel answers
+ * a sleep, a poll, an epoll_wait or a sigtimedwait with EINTR for, and a
+ * parent that slept while its child asked to be traced woke up at once.
+ *
+ * Waits nest, one made by a guest's handler that ran on top of another: the
+ * entry holds the innermost one's record, and that the one before. A wait a
+ * handler left by siglongjmp never comes back to take itself off, so one that
+ * starts drops those recorded at or below where it stands, on the same stack:
+ * nothing live is there. */
+
 /* May a wait be left to the kernel? Only while it cannot be owed an emulated
  * stop: this process has never been a tracer, nothing in the registry names it
- * as one — a child's PTRACE_TRACEME does that before the kick that arms us
- * lands — and no traced child of its has a job-control report for it, which
- * the kick that announces one sends its native wait back here for. Without a
- * registry there are no emulated stops at all. */
+ * as one, and no traced child of its has a job-control report for it. Without
+ * a registry there are no emulated stops at all. */
 static int pt_wait_untraced(void) {
     if (!g_tab)
         return 1;
@@ -5050,57 +5278,245 @@ static int pt_wait_untraced(void) {
     return !pt_have_tracee(0) && !pt_have_jc();
 }
 
-int cng_pt_wait_native(long nr, long a0, long a1, long a2, long a3, long a4,
-                       long *out) {
-    long options = nr == __NR_wait4 ? a2 : a3;
-    long r;
-    /* Options the kernel's waitid does not take (seccomp.c): served here. */
-    if (!pt_wait_untraced() || (nr == __NR_waitid && (options & PT_WKINDS) &&
-                                !cng_pt_waitid_kinds()))
-        return 0;
-    /* Its own group by the number, which every kernel's waitid takes. */
-    if (nr == __NR_waitid && (s32)a0 == PT_P_PGID && !(s32)a1)
-        a1 = CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
-    if ((options & PT_WNOHANG) || !g_tab) {
-        r = CNG_SYS(nr, a0, a1, a2, a3, a4, 0);
-    } else {
-        /* Blocking, so it must stay reachable by the kick that makes this
-         * process a tracer while it sleeps: with no kick that can be
-         * delivered, or this one blocked, the wait goes through the
-         * registry. */
-        unsigned long blocked = 0;
-        if (!cng_g_kick_live ||
-            CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, 0, &blocked,
-                    sizeof blocked, 0, 0) < 0 ||
-            (blocked & (1UL << (cng_g_kicksig - 1))))
-            return 0;
-        __atomic_add_fetch(&g_pt_nwait, 1, __ATOMIC_SEQ_CST);
-        for (;;) {
-            u32 seen = __atomic_load_n(&g_pt_kicks, __ATOMIC_SEQ_CST);
-            if (!pt_wait_untraced()) {
-                r = CNG_WAIT_KICKED;
-                break;
-            }
-            /* A kick taken from here on, up to the svc or during it, comes
-             * back as CNG_WAIT_KICKED (see cng_pt_kick_taken); most are no
-             * news for this wait, which is then simply made again. */
-            r = cng_wait_unless(a0, a1, a2, a3, a4, nr, &g_pt_kicks, seen);
-            if (r != CNG_WAIT_KICKED)
-                break;
-        }
-        __atomic_sub_fetch(&g_pt_nwait, 1, __ATOMIC_SEQ_CST);
-        if (r == CNG_WAIT_KICKED)
-            return 0; /* a tracer now: the registry-aware wait takes over */
+static u32 pt_waiters_hi(void) {
+    u32 hi = __atomic_load_n(&g_tab->waiters_hi, __ATOMIC_ACQUIRE);
+    return hi < PT_WAITERS ? hi : PT_WAITERS;
+}
+
+static struct pt_waiter *pt_waiter_find(s32 tid) {
+    u32 hi = pt_waiters_hi();
+    for (u32 i = 0; i < hi; i++)
+        if (__atomic_load_n(&g_tab->waiters[i].tid, __ATOMIC_ACQUIRE) == tid)
+            return &g_tab->waiters[i];
+    return 0;
+}
+
+/* A free entry, reserved. One whose thread died in its wait is free too: they
+ * are looked for before the table grows past a size that no longer fits a
+ * glance. */
+static struct pt_waiter *pt_waiter_dead(void) {
+    u32 hi = pt_waiters_hi();
+    for (u32 i = 0; i < hi; i++) {
+        struct pt_waiter *w = &g_tab->waiters[i];
+        s32 t = __atomic_load_n(&w->tid, __ATOMIC_ACQUIRE);
+        if (t > 0 && CNG_SYS(__NR_tgkill, w->tgid, t, 0, 0, 0, 0) == -ESRCH &&
+            __atomic_compare_exchange_n(&w->tid, &t, -1, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED))
+            return w;
     }
-    /* As the registry-aware wait does: a child reaped here may have been
-     * traced through a PTRACE_TRACEME whose kick this wait never needed. A
-     * child whose stop or continue it was told of is one still. */
+    return 0;
+}
+
+static struct pt_waiter *pt_waiter_claim(void) {
+    struct pt_waiter *w;
+    for (u32 i = 0; i < PT_WAITERS; i++) {
+        u32 hi = pt_waiters_hi();
+        if (i >= hi && hi >= 64 && (w = pt_waiter_dead()))
+            return w;
+        w = &g_tab->waiters[i];
+        s32 none = 0;
+        if (!__atomic_compare_exchange_n(&w->tid, &none, -1, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
+        while (hi <= i && !__atomic_compare_exchange_n(
+                              &g_tab->waiters_hi, &hi, i + 1, 0,
+                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            ;
+        return w;
+    }
+    return pt_waiter_dead();
+}
+
+/* This thread's wait, whose record goes at `rec`, put down; the one it is made
+ * inside of to `prev`. 0 when there is no entry to be had. */
+static int pt_wait_join(const struct cng_ucontext *uc, unsigned long rec,
+                        unsigned long *prev) {
+    s32 tid = (s32)sys_gettid();
+    struct pt_waiter *w = pt_waiter_find(tid);
+    u64 top = 0;
+    *prev = 0;
+    if (w) {
+        /* (An entry of a thread that had this tid before is no wait of ours.) */
+        top = w->tgid == (s32)sys_getpid() ? w->rec : 0;
+        if (!cng_on_altstack(&uc->uc_stack, uc->uc_mcontext.sp))
+            for (int i = 0; top && top <= rec; i++)
+                top = i < 64 ? cng_bounce_outer((unsigned long)top) : 0;
+        __atomic_store_n(&w->tid, -1, __ATOMIC_RELEASE);
+    } else if (!(w = pt_waiter_claim())) {
+        return 0;
+    }
+    w->tgid = (s32)sys_getpid();
+    w->sigsys = !cng_g_kick_live ||
+                ((uc->uc_sigmask.sig[0] >> (cng_g_kicksig - 1)) & 1);
+    w->rec = rec;
+    *prev = (unsigned long)top;
+    __atomic_store_n(&w->tid, tid, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 1;
+}
+
+void cng_pt_wait_left(unsigned long prev) {
+    struct pt_waiter *w = g_tab ? pt_waiter_find((s32)sys_gettid()) : 0;
+    if (!w)
+        return;
+    if (prev)
+        w->rec = prev;
+    else
+        __atomic_store_n(&w->tid, 0, __ATOMIC_RELEASE);
+}
+
+/* No thread of this process is in a wait any more: an exec, whose program
+ * starts with none, or the process's end. */
+void cng_pt_waits_over(void) {
+    __atomic_store_n(&g_polls_open, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_polls_shut, 0, __ATOMIC_SEQ_CST);
+    if (!g_tab)
+        return;
+    s32 me = (s32)sys_getpid();
+    u32 hi = pt_waiters_hi();
+    for (u32 i = 0; i < hi; i++) {
+        struct pt_waiter *w = &g_tab->waiters[i];
+        s32 t = __atomic_load_n(&w->tid, __ATOMIC_ACQUIRE);
+        if (t > 0 && w->tgid == me)
+            __atomic_compare_exchange_n(&w->tid, &t, 0, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED);
+    }
+}
+
+/* Every thread of process `tgid` in a wait the kernel makes looks at the
+ * registry again. Not the calling one, which is not asleep in it. */
+static void pt_kick_waiters(s32 tgid) {
+    if (!g_tab || tgid <= 0)
+        return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    s32 self = (s32)sys_gettid();
+    u32 hi = pt_waiters_hi();
+    for (u32 i = 0; i < hi; i++) {
+        struct pt_waiter *w = &g_tab->waiters[i];
+        s32 t = __atomic_load_n(&w->tid, __ATOMIC_SEQ_CST);
+        if (t <= 0 || t == self || w->tgid != tgid)
+            continue;
+        if (w->sigsys)
+            pt_sigsys_kick(tgid, t);
+        else if (cng_pt_kick(tgid, t, CNG_PT_KICK_WAKE) == -ESRCH)
+            __atomic_compare_exchange_n(&w->tid, &t, 0, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED); /* died in it */
+    }
+}
+
+/* A child the kernel's wait has reaped may have been traced, by a
+ * PTRACE_TRACEME this process never heard of: its link goes with it, as it
+ * does in the registry's own wait. One it was told a stop or a continue of is
+ * a child still. */
+void cng_pt_wait_done(long nr, long r) {
     if (nr == __NR_wait4 && r > 0 && g_tab &&
         __atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE) &&
         !pt_our_child((s32)r))
         cng_pt_note_reaped(r);
-    *out = r;
-    return 1;
+}
+
+int cng_pt_wait_route(struct cng_ucontext *uc, long nr, unsigned long rec,
+                      unsigned long *prev, long *res) {
+    const unsigned long long *r = uc->uc_mcontext.regs;
+    long options = (long)(nr == __NR_wait4 ? r[2] : r[3]);
+    *prev = 0;
+    if (cng_pt_active())
+        return CNG_PT_WAIT_ASK;
+    /* What an older kernel's waitid refuses, and the one the guest is told of
+     * takes: whose children it is for by __WALL and its like (4.7), and its
+     * own process group by 0 (5.4). Answered as a tracer's is. */
+    int ours = nr == __NR_waitid &&
+               (((options & PT_WKINDS) && !cng_pt_waitid_kinds()) ||
+                ((s32)r[0] == PT_P_PGID && !(s32)r[1] &&
+                 !cng_pt_waitid_own_group()));
+    if (!ours && pt_wait_untraced()) {
+        if (options & PT_WNOHANG) {
+            *res = CNG_SYS(nr, r[0], r[1], r[2], r[3], r[4], 0);
+            cng_pt_wait_done(nr, *res);
+            return CNG_PT_WAIT_DONE;
+        }
+        if (!g_tab)
+            return CNG_PT_WAIT_BLOCK;
+        if (pt_wait_join(uc, rec, prev)) {
+            if (pt_wait_untraced())
+                return CNG_PT_WAIT_BLOCK;
+            cng_pt_wait_left(*prev);
+        }
+    }
+    if (g_tab && pt_have_tracee(0))
+        cng_pt_arm_tracer();
+    cng_pt_wait_polls(uc);
+    return CNG_PT_WAIT_ASK;
+}
+
+/* The registry's wait polls in this handler, and ends for a signal the guest
+ * would take, which it tells by the frame. */
+void cng_pt_wait_polls(struct cng_ucontext *uc) {
+    if (pt_self_get(1))
+        g_pt_local = 1;
+    cng_pt_set_frame(cng_pt_uregs(uc), uc);
+}
+
+/* ---- the registry's wait, and the signals it holds up ---- */
+
+/* A wait polled in the handler has every signal blocked -- and a process whose
+ * first thread blocks a signal is sent it even if it ignores it: it goes to
+ * another thread of it then, and ends what that one is in, an epoll_wait or a
+ * sigtimedwait, with EINTR. So a child's SIGCHLD did, in a tracer that waits in
+ * one thread and works in others, where the kernel drops the signal as it is
+ * sent. The four signals that are ignored by default are let in for the length
+ * of the wait, and of a request that lets a tracee run, where nothing would run
+ * for them, the guest's mask permitting.
+ *
+ * Nothing must run for them for as long as they are, this being the middle of
+ * a handler: whoever gives one of them a handler keeps the waits shut
+ * meanwhile, and sees those that are open shut first (cng_pt_polls_shut). */
+#define PT_IDLE_SIGS                                                           \
+    (1UL << (17 - 1) /*CHLD*/ | 1UL << (18 - 1) /*CONT*/ |                     \
+     1UL << (23 - 1) /*URG*/ | 1UL << (28 - 1) /*WINCH*/)
+
+static void pt_poll_shut(unsigned long in) {
+    CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, &in, 0, 8, 0, 0);
+    __atomic_sub_fetch(&g_polls_open, 1, __ATOMIC_SEQ_CST);
+}
+
+/* The set let in, which pt_poll_shut takes back; 0 for none. */
+static unsigned long pt_poll_open(const struct cng_ucontext *uc) {
+    unsigned long in = uc ? PT_IDLE_SIGS & ~uc->uc_sigmask.sig[0] : 0;
+    if (!in || cng_thread_count() < 2) /* alone, it has none to disturb */
+        return 0;
+    __atomic_add_fetch(&g_polls_open, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_polls_shut, __ATOMIC_SEQ_CST))
+        in = 0;
+    for (int s = 17; in && s <= 28; s++) {
+        unsigned long act[4];
+        if (((in >> (s - 1)) & 1) &&
+            (CNG_SYS(__NR_rt_sigaction, s, 0, act, 8, 0, 0) < 0 || act[0] > 1))
+            in &= ~(1UL << (s - 1));
+    }
+    if (!in) {
+        __atomic_sub_fetch(&g_polls_open, 1, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    CNG_SYS(__NR_rt_sigprocmask, 1 /*SIG_UNBLOCK*/, &in, 0, 8, 0, 0);
+    return in;
+}
+
+void cng_pt_polls_shut(void) {
+    __atomic_add_fetch(&g_polls_shut, 1, __ATOMIC_SEQ_CST);
+    /* (A thread killed in its sleep, by an exec, is not waited for forever:
+     * that exec starts the count over, cng_pt_waits_over.) */
+    for (int i = 0; i < 1000 && g_tab &&
+                    __atomic_load_n(&g_polls_open, __ATOMIC_SEQ_CST);
+         i++) {
+        struct pt_timespec ts = {0, 50000};
+        pt_bump_gen();
+        CNG_SYS(__NR_nanosleep, &ts, 0, 0, 0, 0, 0);
+    }
+}
+
+void cng_pt_polls_open(void) {
+    __atomic_sub_fetch(&g_polls_shut, 1, __ATOMIC_SEQ_CST);
 }
 
 /* A wait's next turn (pt_wait_turn), slept for as it asks to: 1 with `t` filled
@@ -5109,7 +5525,14 @@ int cng_pt_wait_native(long nr, long a0, long a1, long a2, long a3, long a4,
  * what the wait fails with. */
 static long pt_wait_next(struct pt_sel *w, struct pt_turn *t,
                          const struct cng_ucontext *uc) {
+    long since = 0;
     for (;;) {
+        if (w->in && __atomic_load_n(&g_polls_shut, __ATOMIC_SEQ_CST)) {
+            pt_poll_shut(w->in);
+            w->in = 0;
+        }
+        if (!w->in)
+            w->in = pt_poll_open(uc);
         u32 gen = g_tab ? __atomic_load_n(&g_tab->global_gen, __ATOMIC_ACQUIRE) : 0;
         long err = pt_wait_turn(w, t);
         if (t->who != PT_NOBODY)
@@ -5128,7 +5551,17 @@ static long pt_wait_next(struct pt_sel *w, struct pt_turn *t,
             return -CNG_ESIGCUT;
         if (pt_kick_waiting(uc))
             return -CNG_ERESTART;
-        pt_rekick_blocked(w->me);
+        /* One that is taking its request holds everything blocked as well: it
+         * is given the time to. */
+        struct cng_timespec now = {0, 0};
+        sys_clock_gettime(1 /*CLOCK_MONOTONIC*/, &now);
+        long ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        if (!since)
+            since = ms;
+        if (ms - since >= 20) {
+            since = ms;
+            pt_rekick_blocked(w->me);
+        }
         if (g_tab) {
             fx_wait(&g_tab->global_gen, gen, PT_WPOLL_MS);
         } else {
@@ -5160,30 +5593,26 @@ static long pt_host_wait4(struct pt_sel *w, const struct pt_turn *t, int *status
     return r;
 }
 
-long cng_pt_wait4(long pid, u64 status, long options, u64 rusage,
-                  const struct cng_ucontext *uc) {
+static long pt_wait4(struct pt_sel *w, long pid, u64 status, long options,
+                     u64 rusage, const struct cng_ucontext *uc) {
     s32 p = (s32)pid;
-    struct pt_sel w;
-    memset(&w, 0, sizeof w);
-    w.me = (s32)sys_getpid();
-    w.self = (s32)sys_gettid();
     if ((u32)options & ~(PT_WNOHANG | PT_WSTOPPED | PT_WCONTINUED | PT_WKINDS))
         return -EINVAL;
     if (p == -0x7fffffff - 1)
         return -ESRCH; /* there is no such group (kernel_wait4) */
-    w.opts = (u32)options | PT_WEXITED;
-    w.type = p > 0 ? PT_P_PID : p == -1 ? PT_P_ALL : PT_P_PGID;
-    w.id = p > 0 ? p : p ? -p : (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
-    w.htype = w.type;
-    w.hid = w.id;
+    w->opts = (u32)options | PT_WEXITED;
+    w->type = p > 0 ? PT_P_PID : p == -1 ? PT_P_ALL : PT_P_PGID;
+    w->id = p > 0 ? p : p ? -p : (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
+    w->htype = w->type;
+    w->hid = w->id;
     for (;;) {
         struct pt_turn t;
         int st = 0, code;
-        long r = pt_wait_next(&w, &t, uc);
+        long r = pt_wait_next(w, &t, uc);
         if (r <= 0)
             return r;
-        r = t.who == PT_HOST                 ? pt_host_wait4(&w, &t, &st, rusage)
-            : pt_take(&t, w.opts, &st, &code) ? t.pid
+        r = t.who == PT_HOST                 ? pt_host_wait4(w, &t, &st, rusage)
+            : pt_take(&t, w->opts, &st, &code) ? t.pid
                                              : 0;
         if (!r)
             continue;
@@ -5191,6 +5620,27 @@ long cng_pt_wait4(long pid, u64 status, long options, u64 rusage,
             return -EFAULT;
         return r;
     }
+}
+
+/* A wait of the registry's, polled: what it waits for, and the signals it let
+ * in meanwhile taken back. */
+static void pt_sel_init(struct pt_sel *w) {
+    memset(w, 0, sizeof *w);
+    w->me = (s32)sys_getpid();
+    w->self = (s32)sys_gettid();
+}
+
+static long pt_sel_done(struct pt_sel *w, long r) {
+    if (w->in)
+        pt_poll_shut(w->in);
+    return r;
+}
+
+long cng_pt_wait4(long pid, u64 status, long options, u64 rusage,
+                  const struct cng_ucontext *uc) {
+    struct pt_sel w;
+    pt_sel_init(&w);
+    return pt_sel_done(&w, pt_wait4(&w, pid, status, options, rusage, uc));
 }
 
 /* The process a pidfd names, and whether a wait for it is not to block
@@ -5242,14 +5692,10 @@ static long pt_si_give(u64 infop, const s32 *si) {
                : 0;
 }
 
-long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
-                   const struct cng_ucontext *uc) {
-    struct pt_sel w;
+static long pt_waitid(struct pt_sel *w, long idtype, long id, u64 infop,
+                      long options, u64 rusage, const struct cng_ucontext *uc) {
     s32 si[PT_SI_WORDS];
     int nonblock = 0;
-    memset(&w, 0, sizeof w);
-    w.me = (s32)sys_getpid();
-    w.self = (s32)sys_gettid();
     memset(si, 0, sizeof si);
     /* Judged first (kernel_waitid_prepare): the kernel is not always given
      * them as they are. */
@@ -5257,23 +5703,23 @@ long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
                           PT_WCONTINUED | PT_WKINDS)) ||
         !((u32)options & (PT_WEXITED | PT_WSTOPPED | PT_WCONTINUED)))
         return pt_si_give(infop, si) ? -EFAULT : -EINVAL;
-    w.opts = (u32)options;
-    w.htype = (s32)idtype;
-    w.hid = (s32)id;
-    w.type = (int)w.htype;
-    w.id = (s32)id;
-    if (w.type == PT_P_PGID && !w.id) /* to an older kernel too, by the number */
-        w.hid = w.id = (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
-    if (w.type == PT_P_PIDFD) {
-        w.type = PT_P_PID;
-        w.id = pt_pidfd_pid(w.hid, &nonblock);
-        nonblock &= !(w.opts & PT_WNOHANG);
-        w.opts |= nonblock ? PT_WNOHANG : 0;
+    w->opts = (u32)options;
+    w->htype = (s32)idtype;
+    w->hid = (s32)id;
+    w->type = (int)w->htype;
+    w->id = (s32)id;
+    if (w->type == PT_P_PGID && !w->id) /* to an older kernel too, by the number */
+        w->hid = w->id = (s32)CNG_SYS(__NR_getpgid, 0, 0, 0, 0, 0, 0);
+    if (w->type == PT_P_PIDFD) {
+        w->type = PT_P_PID;
+        w->id = pt_pidfd_pid(w->hid, &nonblock);
+        nonblock &= !(w->opts & PT_WNOHANG);
+        w->opts |= nonblock ? PT_WNOHANG : 0;
     }
     for (;;) {
         struct pt_turn t;
         int st = 0, code = 0;
-        long r = pt_wait_next(&w, &t, uc);
+        long r = pt_wait_next(w, &t, uc);
         memset(si, 0, sizeof si);
         if (r <= 0) {
             if (!r && nonblock)
@@ -5282,12 +5728,12 @@ long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
         }
         if (t.who == PT_HOST && !t.unsure) {
             r = CNG_SYS(__NR_waitid, PT_P_PID, t.pid, si,
-                        (w.opts & ~PT_WKINDS) | PT_WNOHANG |
+                        (w->opts & ~PT_WKINDS) | PT_WNOHANG |
                             (cng_pt_waitid_kinds() ? PT_WALL : 0),
                         rusage, 0);
             if (r == -ECHILD || (!r && !si[PT_SI_PID]))
                 continue; /* another wait had it */
-            if ((t.dead || pt_si_dead(si)) && !(w.opts & PT_WNOWAIT))
+            if ((t.dead || pt_si_dead(si)) && !(w->opts & PT_WNOWAIT))
                 cng_pt_note_reaped(t.pid);
             if (r)
                 return r; /* the rusage's EFAULT */
@@ -5295,13 +5741,13 @@ long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
             return pt_si_give(infop, si);
         }
         if (t.who == PT_HOST) {
-            r = pt_host_wait4(&w, &t, &st, rusage);
+            r = pt_host_wait4(w, &t, &st, rusage);
             if (!r)
                 continue;
             if (r < 0)
                 return r;
             code = pt_wstatus_code(st);
-        } else if (!pt_take(&t, w.opts, &st, &code)) {
+        } else if (!pt_take(&t, w->opts, &st, &code)) {
             continue;
         }
         /* The siginfo the kernel's wait_task_stopped/zombie fill in. For a
@@ -5326,6 +5772,14 @@ long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
                                : st & 0x7f;
         return pt_si_give(infop, si);
     }
+}
+
+long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
+                   const struct cng_ucontext *uc) {
+    struct pt_sel w;
+    pt_sel_init(&w);
+    return pt_sel_done(
+        &w, pt_waitid(&w, idtype, id, infop, options, rusage, uc));
 }
 
 /* ---- tracer: process_vm_readv/writev against a stopped tracee ---- */
@@ -5459,7 +5913,6 @@ static void pt_rearm_trap(struct pt_link *e) {
     e->si_code = (CNG_PTRACE_EVENT_STOP << 8) | sig;
     e->si_full = 0;
     __atomic_store_n(&e->reported, 0, __ATOMIC_RELEASE);
-    pt_bump_gen();
     pt_wake_tracer(__atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE));
 }
 
@@ -5495,8 +5948,7 @@ static void pt_route_cont(s32 tgid) {
             }
             __atomic_store_n(&e->jc_state, jc, __ATOMIC_RELEASE);
             if (jc) {
-                pt_bump_gen();
-                pt_kick_tracer(par, CNG_PT_KICK_WAKE);
+                pt_wake_tracer(par);
             }
         }
         if (!e->seize)
@@ -5607,85 +6059,13 @@ void cng_pt_arm_tracee(void) {
     cng_install_seccomp_traceall();
 }
 
-/* Kick every other thread of this process to arm itself as a tracer too. The
- * kick also ends a native wait the thread sleeps in (cng_pt_kick_taken), which
- * then finds this process a tracer and goes to the registry. */
-static void pt_kick_siblings(void) {
-    long fd = sys_openat(CNG_AT_FDCWD, "/proc/self/task",
-                         CNG_O_RDONLY | CNG_O_DIRECTORY | CNG_O_CLOEXEC, 0);
-    if (fd < 0)
-        return;
-    s32 me = (s32)sys_getpid(), self = (s32)sys_gettid();
-    char buf[1024];
-    long n;
-    while ((n = CNG_SYS(__NR_getdents64, (int)fd, buf, sizeof buf, 0, 0, 0)) > 0) {
-        for (long o = 0; o < n;) {
-            struct {
-                u64 ino, off;
-                u16 reclen;
-                u8 type;
-                char name[];
-            } *d = (void *)(buf + o);
-            o += d->reclen;
-            s32 tid = 0;
-            const char *p = d->name;
-            if (*p < '0' || *p > '9')
-                continue;
-            while (*p >= '0' && *p <= '9')
-                tid = tid * 10 + (*p++ - '0');
-            if (*p || tid == self)
-                continue;
-            cng_pt_kick(me, tid, CNG_PT_KICK_ARM);
-        }
-    }
-    sys_close((int)fd);
-}
-
 void cng_pt_arm_tracer(void) {
-    /* The process-wide half first, and ahead of anything that can fail: what a
-     * guest-context wait reads to decide it may no longer go straight to the
-     * kernel.
-     * A sibling already blocked in such a wait made that decision before this
-     * store, so it is kicked out of it to look again (cng_pt_wait_native) —
-     * the store and its count of waiters are read crosswise, so either it sees
-     * the store or this sees it counted. */
-    int kick = !__atomic_exchange_n(&g_pt_tracer, 1, __ATOMIC_SEQ_CST) &&
-               __atomic_load_n(&g_pt_nwait, __ATOMIC_SEQ_CST) > 0;
-    struct pt_self *s = pt_self_get(1);
-    if (s && !s->tracer_armed) {
-        s->tracer_armed = 1;
+    if (pt_self_get(1))
         g_pt_local = 1;
-        /* A multithreaded tracer (gdb) may wait on a thread other than the one
-         * that attached, and a seccomp filter is per-task, so kick the siblings
-         * to install it too. Threads created later inherit it. */
-        if (cng_g_sigsys_ready && cng_install_seccomp_tracer() == 0)
-            kick = 1;
-    }
-    if (kick)
-        pt_kick_siblings();
-}
-
-void cng_pt_kick_taken(struct cng_ucontext *uc, int magic) {
-    __atomic_add_fetch(&g_pt_kicks, 1, __ATOMIC_SEQ_CST);
-    /* Interrupted inside a native wait (cng_wait_unless): between its compare
-     * and its svc the kick count it read is stale, and at the svc a restart
-     * may be pending that would put the thread back to sleep on it, so resume
-     * at the bail instead. That pending restart is what the kick leaves on a
-     * wait it interrupts, being SA_RESTART; an -EINTR on the svc would be ours
-     * too, not the guest's, and is answered the same way. */
-    struct cng_uregs *r = cng_pt_uregs(uc);
-    if (r->pc >= (u64)cng_wait_unless_check &&
-        r->pc <= (u64)cng_wait_unless_svc)
-        r->pc = (u64)cng_wait_unless_bail;
-    else if (r->pc == (u64)cng_wait_unless_svc + 4 && (s64)r->x[0] == -EINTR)
-        r->x[0] = (u64)(s64)CNG_WAIT_KICKED;
-    /* A tracer's tracee re-kicks it while a stop goes uncollected, but at its
-     * main thread. A sibling still in a native wait has missed the kick that
-     * should have ended it — one that landed while a guest handler ran on top
-     * of the wait, which the kernel then restarted — and only another kick
-     * can reach it there. */
-    if (magic == CNG_PT_KICK_REWAKE &&
-        __atomic_load_n(&g_pt_tracer, __ATOMIC_SEQ_CST) &&
-        __atomic_load_n(&g_pt_nwait, __ATOMIC_SEQ_CST) > 0)
-        pt_kick_siblings();
+    /* What a wait reads to decide it may no longer go straight to the kernel:
+     * a sibling in one already made that decision before this store, so it is
+     * told to look again. A multithreaded tracer (gdb) may wait on a thread
+     * other than the one that attached. */
+    if (!__atomic_exchange_n(&g_pt_tracer, 1, __ATOMIC_SEQ_CST))
+        pt_kick_waiters((s32)sys_getpid());
 }

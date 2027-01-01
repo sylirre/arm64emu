@@ -771,11 +771,11 @@ void cng_sig_fork_end(void);
 /* Set once the SIGSYS handler has taken a trap out of guest code: the filter
  * is live (it is not under qemu-user, which installs it and ignores it). */
 extern int cng_g_traps_live;
-/* Does the calling task carry the filter that tags its traps with `tag`
- * (CNG_TRAP_TAG_*)? Asked of the kernel with a call that filter traps and no
- * other filter of ours does, made outside the gate and answered by the handler
- * without dispatching it. 0 when the answer cannot be had. */
-int cng_sig_filter_stacked(int tag);
+/* Does the calling task carry the tracee's filter, which traps every call?
+ * Asked of the kernel with a call the base filter lets through, made outside
+ * the gate and answered by the handler without dispatching it. 0 when the
+ * answer cannot be had. */
+int cng_sig_traceall_stacked(void);
 
 /* What the guest's rt_sigprocmask asked for, as far as "every signal blocked"
  * goes, kept per thread (sigsys.c has the story): cng_sig_note_mask records it
@@ -796,11 +796,34 @@ void *cng_sig_entry(int sig, cng_sighandler_t h);
 /* The interrupted thread pointer a handler of ours keeps, and gives back on
  * its way out: `tp` as the entry found it, whatever the handler leaves there
  * as it returns. `prev` is the one of an outer handler of ours on this thread
- * that this one interrupted (sigsys.c, cng_handler_run). */
+ * that this one interrupted (sigsys.c, cng_handler_run). The entry makes room
+ * for 48 bytes of it. */
 struct cng_tps {
     unsigned long tp;
     struct cng_tps *prev;
     unsigned long host; /* the thread pointer the handler runs on */
+    const void *uc;      /* the frame it was entered with */
+    unsigned long again; /* the svc of a sleep to go on with after, or 0 */
+    int how;             /* ...and how: CNG_AGAIN_* */
+    int hold;            /* requests by SIGSYS are held off (ptrace.c) */
+};
+_Static_assert(sizeof(struct cng_tps) == 48, "monitor/hentry.S has room for it");
+
+/* The rest of a sleep (sigsys.c has the story). _can_again: could the innermost
+ * handler of ours on this thread, entered with the frame `uc`, go on with a
+ * sleep it cut short once it is over? _again: it is to, for the one whose svc
+ * is at `svc`, if that is still where the frame is then. */
+#define CNG_AGAIN_QUIET 1 /* nobody is shown a stop for it */
+#define CNG_AGAIN_OWED  2 /* ...and its call's entry stop was, its exit not */
+int cng_sig_can_again(const struct cng_ucontext *uc);
+int cng_sig_again(struct cng_ucontext *uc, unsigned long svc, int how);
+/* The innermost handler holds requests off (ptrace.c, cng_pt_hold_requests), or
+ * does not: what its end has to see to. 0 when there is no place to say so. */
+int cng_sig_note_hold(int on);
+/* How a handler of ours is left: by its frame (rec 0), or for the gate, with a
+ * record and the FP/SIMD registers (hentry.S). */
+struct cng_leave {
+    unsigned long rec, fp;
 };
 /* The innermost handler's slot on this thread (0: none) -- what the frame
  * it returns through resumes with, which an emulated execve sets to 0 -- and
@@ -829,15 +852,21 @@ void cng_scratch_leave(void);
  * is owed for the call, and `*rval` is the result the tracer should see there
  * (-ERESTARTSYS for an undo); `*nr` and `*ox`, when asked for, are the
  * call's number and its orig_x0, as the record has them -- the one record of
- * it for a thread that was attached in the call. An undo with `stop` 0 is
- * made only for a wait the kernel would have
- * restarted, and a frame left alone otherwise. CNG_UNWIND_NONE when `uc` is
- * not in a stub, or was left alone. */
+ * it for a thread that was attached in the call. With `stop` 0 nobody is to be
+ * shown anything: an undo is made only for a wait for children, and for a
+ * sleep that is to be gone on with, and a wait the kick alone ended is made
+ * again where it stands. A sleep undone has an `*rval` of
+ * -ERESTART_RESTARTBLOCK: what is left of it the kernel still has, and the
+ * guest's svc would make the whole of it again (ptrace.c, pt_again).
+ * CNG_UNWIND_NONE when `uc` is not in a stub, or was left in it. */
 #define CNG_UNWIND_NONE   0
 #define CNG_UNWIND_UNDONE 1
 #define CNG_UNWIND_DONE   2
 int cng_bounce_unwind(struct cng_ucontext *uc, int stop, int *owed, long *rval,
                       long *nr, unsigned long long *ox);
+/* The record of the wait for children that the one recorded at `rec` was made
+ * inside of, by a handler of the guest's; 0 for none. */
+unsigned long cng_bounce_outer(unsigned long rec);
 
 /* Does [lo, hi) touch a scratch stack? Asked by the exec reclaim, which
  * must not give a slot back as if it were the outgoing program's. */
@@ -858,16 +887,14 @@ void cng_sigsys_body(struct cng_ucontext *uc, cng_siginfo_t *si);
  * gate IP range, allows everything else). Returns 0 or -errno. */
 int cng_install_seccomp(void);
 
-/* Stack a second filter on the calling task when it enters a ptrace role:
- * _traceall traps every syscall (a tracee must stop on all of them), _tracer
- * traps only wait4/waitid/kill/process_vm_* (a tracer's answers must account
- * for emulated stops). Both keep the gate allowlist. Filters cannot be
- * removed, so each is installed at most once per task (see cng_pt_arm_*). */
+/* Stack a second filter on the calling task when it becomes a ptrace tracee,
+ * one that traps every syscall: a tracee must stop on all of them. It keeps
+ * the gate allowlist. Filters cannot be removed, so it is installed at most
+ * once per task (see cng_pt_arm_tracee). */
 int cng_install_seccomp_traceall(void);
-int cng_install_seccomp_tracer(void);
 
-/* The data the two put in their RET_TRAP, which the kernel hands the handler
- * as si_errno: each trap says which filter caught it. Equal actions keep the
+/* The data it puts in its RET_TRAP, which the kernel hands the handler as
+ * si_errno: each trap says which filter caught it. Equal actions keep the
  * newest filter's data, so a task that carries the tracee's filter has every
  * trap tagged by it, and that is how a task that inherited one is known to
  * have it. A thread or a fork child created after its creator stacked one
@@ -876,20 +903,15 @@ int cng_install_seccomp_tracer(void);
  * ENOSYS there, taking the trap for one an Android filter makes (cng_pt_note
  * _trap, ptrace.c). The base filter's traps carry none. */
 #define CNG_TRAP_TAG_TRACEALL 0x7ace
-#define CNG_TRAP_TAG_TRACER   0x7acf
 
-/* ...and the same split the base filter has: they are only installed once a
- * guest traces. */
 /* The admission of the host's own code every filter starts with (seccomp.c):
  * one block of six per range, the ranges at most CNG_ADMIT_MAX, less up to two
  * for the section of ours that is to trap, and the reload after. */
 #define CNG_ADMIT_MAX 12
 #define CNG_SECCOMP_ADMIT_INSNS ((CNG_ADMIT_MAX + 2) * 6 + 1)
 #define CNG_SECCOMP_TRACEALL_INSNS (24 + CNG_SECCOMP_ADMIT_INSNS)
-#define CNG_SECCOMP_TRACER_INSNS   (24 + CNG_SECCOMP_ADMIT_INSNS)
 struct sock_filter;
 int cng_build_seccomp_traceall(struct sock_filter *f, int cap);
-int cng_build_seccomp_tracer(struct sock_filter *f, int cap);
 
 /* Upper bound on the filter's instruction count: prologue + the designed-ENOSYS
  * block + gate + the clone/prctl/ioctl/mmap/mprotect/mremap/wait/read blocks +

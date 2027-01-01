@@ -729,11 +729,9 @@ environment is the emulator's (see `-E`).
   model](chroot/native.md#threat-model--containment-not-a-sandbox)).
 - **A guest's `ptrace`** is emulated from inside the processes involved, and a
   traced task stops on every syscall, which is slow by construction (a guest
-  that never traces pays nothing). A `poll`, `select`, `nanosleep` or timed
-  futex a task sleeps in when a tracer attaches returns `EINTR`, where the
-  kernel would let it finish; a traced child's stop and continue reach its
-  parent's `waitpid(WUNTRACED/WCONTINUED)` only when the parent's waits pass
-  through the monitor (a tracer's, a tracee's).
+  that never traces pays nothing but a trap for each of its waits for
+  children). An `epoll_wait` a task sleeps in when a tracer seizes it starts
+  over with its whole timeout.
 - **POSIX message queues** answer `ENOSYS`, as on Android: an mq name is not a
   path, so nothing scopes it to the rootfs.
 - **A guest's own seccomp filter** is refused (`seccomp(2)` is `ENOSYS`): it

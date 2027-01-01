@@ -360,6 +360,10 @@ static const u16 quiet_enosys[] = {
     G_NR_futex_waitv, G_NR_epoll_pwait2, G_NR_fchmodat2,
     G_NR_process_madvise, G_NR_membarrier /* handled, listed for symmetry */,
     G_NR_futex_wake, G_NR_futex_wait, G_NR_futex_requeue,
+    /* The kernel's own way back into an interrupted sleep, which the emulator
+     * has no use for (syscall_wait_begin); the native tier asks for it at its
+     * start (blocklist.c), this mode being what its suite runs it under. */
+    G_NR_restart_syscall,
     /* mount / namespaces (mount/umount2/chroot are emulated in sys_file.c —
      * bind mounts and guest re-root; unshare/setns fake success in sys_proc.c
      * — so they are handled, not ENOSYS'd) */

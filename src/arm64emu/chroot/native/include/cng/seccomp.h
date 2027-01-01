@@ -60,11 +60,11 @@ uint32_t cng_bpf_run(const struct sock_filter *f, int n, const uint32_t *data,
 
 /* Would the calling task's filters trap syscall `nr` with arguments `a`,
  * made from the svc whose next instruction is `ip`? Our base filter as it was
- * installed, the tracee's and the tracer's when `traceall`/`tracer` say they
- * are stacked on this task, and an ambient one by the syscalls it was measured
- * to refuse (cng_blocked). 0 before any filter of ours is installed. */
+ * installed, the tracee's when `traceall` says it is stacked on this task, and
+ * an ambient one by the syscalls it was measured to refuse (cng_blocked). 0
+ * before any filter of ours is installed. */
 int cng_seccomp_traps(long nr, const uint64_t *a, unsigned long ip,
-                      int traceall, int tracer);
+                      int traceall);
 
 /* Is `pc` in the host's own code (seccomp.c, "the host's own code"): every
  * executable segment the filters admit by instruction pointer, the cngtrap

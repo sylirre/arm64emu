@@ -52,40 +52,6 @@ cng_syscall6_on:
     ret
     .size cng_syscall6_on, . - cng_syscall6_on
 
-/* The kickable wait (ptrace.c, cng_pt_wait_native): a guest-context blocking
- * wait4 or waitid, made as the guest issued it — unless a ptrace kick has been
- * taken since the caller read *kicks as `seen`.
- *
- * long cng_wait_unless(long a0, a1, a2, a3, a4, long nr,
- *                      const unsigned *kicks, unsigned seen)
- *   a0..a4 in x0..x4, nr in x5 (the svc's sixth argument, which neither call
- *   reads), kicks in x6, seen in w7.
- *
- * The compare covers a kick taken before it; one taken from the compare up to
- * and including the svc — where the value read is already stale, or a restart
- * of the svc is pending — has its handler resume here at the bail instead
- * (cng_pt_kick_taken); and one that interrupts the svc has its -EINTR replaced
- * the same way. The bail's -512 is CNG_WAIT_KICKED: ERESTARTSYS, which no wait
- * ever returns to user space. */
-    .global cng_wait_unless
-    .type cng_wait_unless, %function
-cng_wait_unless:
-    mov     x8, x5
-    .global cng_wait_unless_check
-cng_wait_unless_check:
-    ldr     w9, [x6]
-    cmp     w9, w7
-    b.ne    cng_wait_unless_bail
-    .global cng_wait_unless_svc
-cng_wait_unless_svc:
-    svc     #0
-    ret
-    .global cng_wait_unless_bail
-cng_wait_unless_bail:
-    mov     x0, #-512
-    ret
-    .size cng_wait_unless, . - cng_wait_unless
-
 /* The two points a tracee's held-back signals are let go at (ptrace.c,
  * cng_pt_signal_frame): rt_sigprocmask(SIG_UNBLOCK, set, 0, 8), and a signal
  * it delivers lands on the instruction after the svc, which tells the
@@ -137,13 +103,37 @@ cng_pt_unhold_ret:
  * resuming it after its own svc with the wait's result. The number in x8 there
  * only has to be one every filter of ours traps; uname is. Nothing runs past
  * the completion, hence the brk. The completion is in the cngtrap section,
- * which the filter's admission of the host's code leaves out (seccomp.c). */
+ * which the filter's admission of the host's code leaves out (seccomp.c).
+ *
+ * cng_bounce_open is the way into the same svc for the rest of a sleep that a
+ * handler of ours cut short (sigsys.c, "the rest of a sleep"), which that
+ * handler leaves for here without a sigreturn, every signal blocked and sp at
+ * the record: the guest's mask, the record's, comes back first, and the call
+ * is the kernel's own restart. A signal the mask lets in is delivered at
+ * cng_bounce_opened, in front of it. The offsets are the record's. */
+#define BOUNCE_REGS 40  /* struct cng_bounce: regs, set (asserted there) */
+#define BOUNCE_SET  312
+    .global cng_bounce_open
+    .type cng_bounce_open, %function
+cng_bounce_open:
+    mov     x0, #2                  /* SIG_SETMASK */
+    add     x1, sp, #BOUNCE_SET
+    mov     x2, #0
+    mov     x3, #8
+    mov     x8, #135                /* __NR_rt_sigprocmask */
+    svc     #0
+    .global cng_bounce_opened
+cng_bounce_opened:
+    ldp     x0, x1, [sp, #BOUNCE_REGS]
+    ldp     x2, x3, [sp, #BOUNCE_REGS + 16]
+    mov     x8, #128                /* __NR_restart_syscall */
     .global cng_bounce_wait
     .type cng_bounce_wait, %function
 cng_bounce_wait:
     svc     #0
     mov     x8, #160                /* __NR_uname */
     b       cng_bounce_complete
+    .size cng_bounce_open, cng_bounce_wait - cng_bounce_open
     .size cng_bounce_wait, . - cng_bounce_wait
 
     .global __cng_gate_end
@@ -279,6 +269,33 @@ cng_bounce_dispatch_done:
     mov     x8, #160                /* __NR_uname, as above */
     b       cng_bounce_complete
     .size cng_bounce_dispatch, . - cng_bounce_dispatch
+
+/* The way out of a handler of ours that the kernel's sigreturn is not taken
+ * for (hentry.S branches here, sigsys.c has the story, "the rest of a sleep"):
+ * the guest's registers from the record in x19, its FP/SIMD registers from the
+ * user_fpsimd_state at x20, sp to the record, and on through the gate, which
+ * loads what its own call spends (x0..x3, x8) after it. Every signal is
+ * blocked until then, and the handler's own stack is done with. */
+    .global cng_bounce_again
+    .type cng_bounce_again, %function
+cng_bounce_again:
+    FPLOAD  x20
+    mov     sp, x19
+    ldp     x4, x5, [sp, #BOUNCE_REGS + 32]
+    ldp     x6, x7, [sp, #BOUNCE_REGS + 48]
+    ldp     x9, x10, [sp, #BOUNCE_REGS + 72]
+    ldp     x11, x12, [sp, #BOUNCE_REGS + 88]
+    ldp     x13, x14, [sp, #BOUNCE_REGS + 104]
+    ldp     x15, x16, [sp, #BOUNCE_REGS + 120]
+    ldp     x17, x18, [sp, #BOUNCE_REGS + 136]
+    ldp     x19, x20, [sp, #BOUNCE_REGS + 152]
+    ldp     x21, x22, [sp, #BOUNCE_REGS + 168]
+    ldp     x23, x24, [sp, #BOUNCE_REGS + 184]
+    ldp     x25, x26, [sp, #BOUNCE_REGS + 200]
+    ldp     x27, x28, [sp, #BOUNCE_REGS + 216]
+    ldp     x29, x30, [sp, #BOUNCE_REGS + 232]
+    b       cng_bounce_open
+    .size cng_bounce_again, . - cng_bounce_again
 
 /* long cng_syscall_window(const long *a, long nr, unsigned long sp,
  *                         void *fpsave)

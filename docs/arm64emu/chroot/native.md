@@ -744,9 +744,7 @@ traced child, when it is not the tracer, is told of the group stop and of the
 `SIGCONT` that ends it, as `do_notify_parent_cldstop` tells one: `SIGCHLD`,
 and a report in the child's link that the parent's wait collects for
 `WUNTRACED` or `WCONTINUED`, since the kernel's own wait never sees a stop the
-child did not make in the kernel. That reaches a parent whose waits come to
-the monitor — a tracer's, a tracee's; an untraced parent's wait goes to the
-kernel and does not see it. `SIGCONT` itself is
+child did not make in the kernel. `SIGCONT` itself is
 sent as well, to be stopped for and delivered like any other signal, and it
 flushes the stop signals queued for the group, as the kernel's does. A
 `SIGCONT` also asks every `SEIZE`d tracee for a `PTRACE_EVENT_STOP` of
@@ -828,10 +826,29 @@ caller's own process group, is taken since 5.4 only: on an older kernel the
 filter traps that one as well, and the wait is made for the group's number
 (`cng_pt_waitid_own_group`).
 
-A wait the
-`SIGSYS` handler polls for a tracer or a tracee is cut short by a signal the
-guest takes delivery of the way `do_wait` is, with `ERESTARTSYS`: made again
-under an `SA_RESTART` handler, `EINTR` without one.
+Any process may find itself a tracer, or the parent of a traced child, by what
+its child does: `PTRACE_TRACEME` is the child's call. So `wait4` and `waitid`
+are trapped for every guest, from the start. One of a process that traces
+nothing, and has no traced child with a stop to report, is the kernel's: made
+in the handler where it only looks (`WNOHANG`), and from guest context where it
+can block (`cng_pt_wait_route`). Before it blocks, its thread is entered in a
+table of waiters next to the links; whoever makes such a process a tracer, or
+has something to report to it, kicks the threads that are there, and they ask
+again. The child used to kick the whole process, at its `PTRACE_TRACEME` and at
+each of its stops, and the kick is a handler: a parent's `nanosleep`, `poll`,
+`epoll_wait` or `sigtimedwait`, in whatever thread, came back `EINTR` for a stop
+of its child that a kernel's parent sleeps through.
+
+A wait of the registry's is polled in the `SIGSYS` handler, and cut short by a
+signal the guest takes delivery of the way `do_wait` is, with `ERESTARTSYS`:
+made again under an `SA_RESTART` handler, `EINTR` without one. Every signal is
+blocked there, and one that the process ignores but its first thread blocks is
+queued all the same, for another thread to be woken by: its `epoll_wait` or
+`sigtimedwait` is over with `EINTR`. So the four signals that are ignored by
+default, `SIGCHLD` first among them, are let in for the length of such a wait,
+and of a request that lets a tracee run, while they have no handler to run
+(`pt_poll_open`). What is left is the handler's way in and out: a `SIGCHLD` the
+program ignores, sent in those microseconds, still wakes another thread.
 
 A stop does not keep a tracee alive: a `SIGKILL` ends it, and so does the
 `exit_group` of another thread of its process. A request waits for the parked
@@ -916,12 +933,29 @@ handler: such a call came back `EINTR`, with `orig_x0` gone from the frame
 exited 0 first). So the tracer reads the call the task is blocked in from
 `/proc/<pid>/task/<tid>/syscall` before it kicks, and the kick's handler
 puts it back at its svc to be made again where the frame shows that call
-come back `EINTR` (`cng_pt_attach_rewind`); a sleep is made again for what
-is left of it, which the kernel wrote to its remaining-time argument. Still
-`EINTR`: a relative sleep that asks for no remaining time, a timed
-`FUTEX_WAIT` (a spurious wakeup to its caller), and any of them where that
-file cannot be read -- under `arm64emu chroot` among them, which does not
-serve it (the gap recorded under M106 in native-history.md).
+come back `EINTR` (`cng_pt_attach_rewind`). Of a task that is traced already
+the tier knows what it is in, its calls being trapped.
+
+A relative sleep or a timed `FUTEX_WAIT` is not to be made again, which would
+sleep the whole of its time once more. The kernel goes on with what is left of
+it by a call of its own, `restart_syscall`, and keeps what that needs until the
+thread returns from a handler by `rt_sigreturn`. So the kick's handler does not
+return: it puts the guest's registers in place itself and makes
+`restart_syscall` from guest context, in the gate (`cng_bounce_again`;
+`ptrace.c`, "a sleep a handler of ours cut short"; `sigsys.c`, "the rest of a
+sleep"), and the sleep is over when it was to be. A tracer sees it as it does a
+kernel's, as `restart_syscall` at the next entry stop. Nothing else may run on
+top of the kick and return in between, so a request that comes as a `SIGSYS`
+(below) is held until the thread is out (`cng_pt_hold_requests`). Where the
+frame has state that cannot be put back from user space (ZA, POE, a guarded
+control stack), or the host has no `restart_syscall` -- `arm64emu chroot` is
+one, asked at the start --, the call is made again with its whole time.
+
+Not as on a kernel: an `epoll_pwait` the guest makes natively under a `SEIZE`
+that asks for no stop starts over with its whole timeout, which no kernel call
+says the rest of; and where that file cannot be read -- under `arm64emu chroot`
+among them, which does not serve it -- the call an attach finds the task in is
+`EINTR`.
 
 The kick is an ordinary signal, and a thread can block it, where the kernel's
 attach is a `SIGSTOP` no mask holds back. To a thread whose mask holds the
@@ -936,12 +970,14 @@ running the installed filters over it, and whether a handler of ours already
 answered it by the frame that handler returned to, noted in the thread's
 scratch slot.
 
-Which filters a task carries is kept per task, but a thread or a fork child
-that a traced task makes later inherits the filter from the kernel without
-that record. So each filter a trace stacks tags its traps with data the
+Whether a task carries the filter a trace stacks is kept per task, but a thread
+or a fork child that a traced task makes later inherits the filter from the
+kernel without that record. So the filter tags its traps with data the
 handler receives as `si_errno`, and the first tagged trap tells the new task
-what it carries. A trap displaced as above has no tag. For that one the
-handler asks the kernel with a call only the filter in question traps.
+that it carries it. A trap displaced as above has no tag. For that one the
+handler asks the kernel with a call only that filter traps. (A tracer used to
+stack one of its own, for its waits and the signals it sends, and a task could
+carry either or both. Those calls are trapped for every guest now.)
 
 ### Known hazards (why the tiers exist)
 

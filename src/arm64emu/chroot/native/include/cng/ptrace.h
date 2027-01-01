@@ -32,10 +32,11 @@
  *
  * Seeing every syscall needs one more thing: our base filter only traps the
  * path-bearing set, so a task that becomes a tracee stacks a second filter
- * that traps everything (see cng_pt_arm_tracee / seccomp.c). A task that
- * becomes a tracer stacks a much narrower one, so that an ordinary guest —
- * which is every guest that never traces — keeps a native, interruptible
- * wait4 and pays nothing at all for this file.
+ * that traps everything (see cng_pt_arm_tracee / seccomp.c). The waits and the
+ * calls that send a signal are in the base filter: any process can become a
+ * tracer, or the parent of a traced child, by what its child does. An ordinary
+ * guest's wait goes on to the kernel after the trap, made from its own context,
+ * where a signal reaches it, and that is all it pays for this file.
  */
 #ifndef CNG_PTRACE_H
 #define CNG_PTRACE_H
@@ -130,8 +131,8 @@ static inline struct cng_uregs *cng_pt_uregs(struct cng_ucontext *uc) {
 #define CNG_NT_ARM_TAGGED_ADDR_CTRL  0x409
 
 /* The signal the native tier reserves to kick a running task to a stop point
- * (PTRACE_ATTACH/SEIZE/INTERRUPT, a cooperative group-stop, and arming a
- * tracer's own interception). SIGRTMAX: glibc claims SIGRTMIN..SIGRTMIN+2 and
+ * (PTRACE_ATTACH/SEIZE/INTERRUPT, a cooperative group-stop), and a thread out
+ * of a wait for children that the kernel makes for it. SIGRTMAX: glibc claims SIGRTMIN..SIGRTMIN+2 and
  * Go preempts with SIGURG, so the top of the RT range is the quietest slot.
  * A guest-directed signal of the same number is told apart by the magic in
  * si_value and forwarded to the guest's own handler. A thread can block it,
@@ -140,10 +141,7 @@ static inline struct cng_uregs *cng_pt_uregs(struct cng_ucontext *uc) {
  * well, with the same magic (ptrace.c pt_kick_attach, sigsys.c sigsys_kick). */
 #define CNG_PT_KICKSIG   64 /* the intent; cng_g_kicksig is what is used */
 #define CNG_PT_KICK_ATTACH 0x50544b21 /* "PTK!" — adopt attach/interrupt/stopsig */
-#define CNG_PT_KICK_WAKE   0x50545721 /* "PTW!" — no-op; ends a native wait */
-#define CNG_PT_KICK_REWAKE 0x50545221 /* "PTR!" — WAKE again, for a stop still
-                                       * uncollected after a while */
-#define CNG_PT_KICK_ARM    0x50544121 /* "PTA!" — install the tracer filter here */
+#define CNG_PT_KICK_WAKE   0x50545721 /* "PTW!" — look at the registry again */
 
 /* 1 once the SIGSYS handler is installed. The stacked filters below are gated
  * on it — trapping with nothing to catch the signal kills the task. */
@@ -334,8 +332,9 @@ int cng_pt_sig_sa_restart(int sig);
 void cng_pt_service_kick(struct cng_ucontext *uc);
 
 /* Queue the reserved kick signal at one task with one of the CNG_PT_KICK_*
- * magics in si_value. */
-void cng_pt_kick(s32 tgid, s32 tid, int magic);
+ * magics in si_value. 0, or what the kernel refused it with: -ESRCH for a
+ * thread that is gone. */
+long cng_pt_kick(s32 tgid, s32 tid, int magic);
 
 /* Record the register frame this entry into monitor code is running on, and
  * the signal frame it came from when there is one (a dispatch from guest
@@ -367,29 +366,48 @@ int cng_pt_waitid_own_group(void); /* ...and P_PGID 0 (5.4)? */
 long cng_pt_waitid(long idtype, long id, u64 infop, long options, u64 rusage,
                    const struct cng_ucontext *uc);
 
-/* A guest-context wait4/waitid (`nr`, guest arguments a0..a4) for a process that
- * cannot be owed an emulated stop — it has never been a tracer and nothing
- * names it as one: made by the kernel as the guest issued it, on the guest's
- * own mask, so it returns the moment a child does; the wait above has to poll
- * the registry, up to its 50 ms slice. Returns 1 with the result in *out, or 0
- * for the caller to use the wait above: a tracer, the kick blocked, or a kick
- * that made this process a tracer while it slept (cng_pt_kick_taken). Only
- * from guest context (a bounced dispatch): from the SIGSYS handler every
- * signal is masked. */
-int cng_pt_wait_native(long nr, long a0, long a1, long a2, long a3, long a4,
-                       long *out);
+/* Who makes the wait4 or waitid (`nr`) that trapped with the frame `uc`
+ * (ptrace.c, "a wait, and who makes it"):
+ *   DONE   the kernel has, in here, as it does not block: its answer in *res;
+ *   BLOCK  the kernel is to, from the guest's own context: this thread is put
+ *          down as being in it, with the record of it at `rec`, and the one it
+ *          is made inside of goes to *prev;
+ *   ASK    the registry, by the two calls above.
+ * _left takes the thread off again, once the wait is over or was not made
+ * after all; _done has what the kernel answered one of the two with; _polls
+ * makes ready for the registry's where ASK was not the answer. */
+#define CNG_PT_WAIT_ASK   0
+#define CNG_PT_WAIT_DONE  1
+#define CNG_PT_WAIT_BLOCK 2
+int cng_pt_wait_route(struct cng_ucontext *uc, long nr, unsigned long rec,
+                      unsigned long *prev, long *res);
+void cng_pt_wait_left(unsigned long prev);
+void cng_pt_wait_done(long nr, long r);
+void cng_pt_wait_polls(struct cng_ucontext *uc);
+/* Around giving a signal that is ignored by default a handler: the sleeps of
+ * the registry's waits, which let such a signal in, are over and stay so. */
+void cng_pt_polls_shut(void);
+void cng_pt_polls_open(void);
+/* An exec's new program is in none of them. */
+void cng_pt_waits_over(void);
 
-/* The kick handler's report of a kick of ours (`magic`) it took, with the
- * frame it interrupted: what ends a native wait, see cng_wait_unless. */
-void cng_pt_kick_taken(struct cng_ucontext *uc, int magic);
-/* ...and, for every kick, a bounced wait it cut short with EINTR that the
- * kernel would have restarted (an attach is a stop, not a delivery), put back
- * to be made again (cng_bounce_unwind), after the exit stop it owes. */
+/* A kick of ours took no stop (the last part of every one of them): what it
+ * alone cut short in a bounce stub goes on, or is made anew. */
 void cng_pt_kick_unwind(struct cng_ucontext *uc);
-/* ...and, before anything else of an attach's kick, a call of the guest's own
- * it cut short, made natively, put back at its svc to be made again, from
- * what the tracer read of it (ptrace.c, pt_attach_blocked): 1 if it was. */
+/* ...and the first: a sleep of the guest's own it cut short, made natively, to
+ * be gone on with once the handler is over (ptrace.c, "a sleep a handler of
+ * ours cut short"), or for an attach any other call, put back at its svc to be
+ * made again, from what the tracer read of it (pt_attach_blocked). 1 if so. */
+int cng_pt_sleep_cut(struct cng_ucontext *uc);
 int cng_pt_attach_rewind(struct cng_ucontext *uc);
+/* ...and the sleep's part at the end of the handler (sigsys.c, "the rest
+ * of a sleep"): its entry stop, as the kernel's restart_syscall, 0 when the
+ * tracer would not have it. */
+int cng_pt_again_entry(struct cng_ucontext *uc);
+/* Requests by SIGSYS held off for the length of a handler of ours, and let in
+ * again (ptrace.c). */
+int cng_pt_hold_requests(void);
+void cng_pt_take_requests(const struct cng_ucontext *uc, int deferred);
 /* A request of the kick's kind carried by SIGSYS, to a thread that held the
  * kick blocked (sigsys.c), on the frame it interrupted: a trap it displaced is
  * made again when it was delivered `direct`ly onto that frame, and the stops
@@ -426,9 +444,9 @@ void cng_pt_killed(long pid);
  * at all, for a signal sent through it; else 0. */
 long cng_pt_pidfd(long fd);
 
-/* Arm interception for a task that became a tracer (stacks the narrow filter
- * and kicks its sibling threads to do the same) or a tracee (stacks the
- * trap-everything filter). Idempotent per task. */
+/* This task is a tracer: its process's waits go through the registry from here
+ * on. Or a tracee, which gets the filter that traps every call. Idempotent per
+ * task. */
 void cng_pt_arm_tracer(void);
 void cng_pt_arm_tracee(void);
 
@@ -437,9 +455,9 @@ void cng_pt_arm_tracee(void);
  * "Android blocked this one". */
 int cng_pt_traceall(void);
 
-/* A trap with `tag` (si_errno, CNG_TRAP_TAG_* in monitor.h) was just taken on
- * this task: the filter that tagged it is stacked here, recorded so for the
- * questions above even where this task did not stack it itself (see the tag).
+/* A trap with `tag` (si_errno, CNG_TRAP_TAG_TRACEALL in monitor.h) was just
+ * taken on this task: the filter that tagged it is stacked here, recorded so for
+ * the question above even where this task did not stack it itself (see the tag).
  * Anything else is no news. */
 void cng_pt_note_trap(int tag);
 
@@ -493,8 +511,8 @@ void cng_pt_sig_trace_leave(void);
  * again after the emulated execve resets dispositions. cng_pt_pick_kicksig
  * settles which signal number that is (see cng_g_kicksig) — SIGRTMAX where it
  * can be queued, the first lower one that can be otherwise. cng_g_kick_live
- * says one was actually delivered; without it nothing that waits on a kick to
- * be woken can be left to sleep in the kernel (cng_pt_wait_native). */
+ * says one was actually delivered; without it a wait the kernel makes is told
+ * to look again by SIGSYS (ptrace.c, pt_wait_join). */
 extern int cng_g_kicksig;
 extern int cng_g_kick_live;
 void cng_pt_sig_install_kick(void);

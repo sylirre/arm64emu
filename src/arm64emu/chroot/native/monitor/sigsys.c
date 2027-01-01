@@ -112,7 +112,10 @@ int cng_sig_install(int signo, cng_sighandler_t h) {
  * which calls into it with the record as the register file, and the
  * completion trap puts the registers back from the record, result and all. Either way the call blocks
  * on the guest's own mask, and a signal ends or restarts it by the kernel's
- * own rules. */
+ * own rules. A wait for children the kernel can answer runs as it stands too
+ * (BOUNCE_CHILD), with its thread put down as being in it (ptrace.c, "a wait,
+ * and who makes it"); and so does the rest of a sleep a handler of ours cut
+ * short, as the kernel's restart of it (BOUNCE_AGAIN, below). */
 struct cng_bounce {
     unsigned long magic;
     /* Where cng_bounce_dispatch runs the dispatch (BOUNCE_DISP), read by the
@@ -128,16 +131,26 @@ struct cng_bounce {
     int owed;             /* its entry stop was reported: an exit stop is owed */
     unsigned long long orig_x0; /* x0 as the trap found it, before the entry
                                  * stop: what a restart is made with */
+    unsigned long prev;   /* BOUNCE_CHILD: the record of the wait it is made
+                           * inside of, by a handler of the guest's; or 0 */
+    struct cng_timespec until; /* BOUNCE_WAIT: when the wait ends, by
+                                * CLOCK_MONOTONIC, where what is left of it is
+                                * told nobody (0: never, or not asked) */
+    struct cng_timespec left;  /* ...and that, for the call made again */
 };
 #define CNG_BOUNCE_MAGIC 0x636e67426f756e63UL
 _Static_assert(__builtin_offsetof(struct cng_bounce, stk) == 8 &&
                    __builtin_offsetof(struct cng_bounce, busyp) == 16 &&
                    __builtin_offsetof(struct cng_bounce, temp) == 24 &&
-                   __builtin_offsetof(struct cng_bounce, templen) == 32,
+                   __builtin_offsetof(struct cng_bounce, templen) == 32 &&
+                   __builtin_offsetof(struct cng_bounce, regs) == 40 &&
+                   __builtin_offsetof(struct cng_bounce, set) == 312,
                "rt/gate.S reads these at fixed offsets");
 #define BOUNCE_WAIT 0 /* a mask-taking wait, its mask the record's copy */
 #define BOUNCE_RAW  1 /* the guest's call as it stands */
 #define BOUNCE_DISP 2 /* the dispatch, from guest context */
+#define BOUNCE_CHILD 3 /* a wait for children, as it stands */
+#define BOUNCE_AGAIN 4 /* the rest of a sleep, its mask in `set` */
 
 /* Where the record goes: below the guest's sp, 16-aligned as sp must be. */
 static unsigned long bounce_rec(const struct cng_ucontext *uc) {
@@ -163,12 +176,15 @@ static void bounce_fill(struct cng_bounce *b, const struct cng_ucontext *uc,
 static void bounce_stack(struct cng_bounce *b);
 static void scr_temp_free(unsigned long base);
 
-/* A bounce of the guest's own call (BOUNCE_RAW) or of its dispatch
- * (BOUNCE_DISP). 0 when there is no room below the guest's sp, and the caller
- * makes the call in the handler, as every call was made before. */
-static int bounce_call(struct cng_ucontext *uc, long nr, int kind) {
+/* A bounce of the guest's own call (BOUNCE_RAW, and BOUNCE_CHILD, made inside
+ * of the wait at `prev`) or of its dispatch (BOUNCE_DISP). 0 when there is no
+ * room below the guest's sp, and the caller makes the call in the handler, as
+ * every call was made before. */
+static int bounce_call(struct cng_ucontext *uc, long nr, int kind,
+                       unsigned long prev) {
     struct cng_bounce b;
     bounce_fill(&b, uc, kind, nr);
+    b.prev = prev;
     if (kind == BOUNCE_DISP)
         bounce_stack(&b);
     unsigned long rec = bounce_rec(uc);
@@ -178,7 +194,7 @@ static int bounce_call(struct cng_ucontext *uc, long nr, int kind) {
         return 0;
     }
     uc->uc_mcontext.sp = rec;
-    if (kind == BOUNCE_RAW) {
+    if (kind != BOUNCE_DISP) {
         uc->uc_mcontext.regs[8] = (unsigned long long)nr;
         uc->uc_mcontext.pc = (unsigned long long)(unsigned long)cng_bounce_wait;
     } else {
@@ -245,6 +261,40 @@ long cng_wait_refusal(long nr, const long *a, long err) {
     return err;
 }
 
+/* When a wait that says nowhere how long it still had is to end, for one that
+ * a kick of ours cuts short and the kernel would not have (bounce_reenter):
+ * the others write what is left to their timeout themselves. Nothing for one
+ * with no end, or one so far off that it is none. */
+static void wait_until(struct cng_bounce *b, long nr,
+                       const unsigned long long *r) {
+    struct cng_timespec t = {0, 0};
+    if (nr == __NR_epoll_pwait) {
+        int ms = (int)r[3];
+        if (ms <= 0)
+            return;
+        t.tv_sec = ms / 1000;
+        t.tv_nsec = ms % 1000 * 1000000L;
+    } else {
+        unsigned long p = nr == __NR_rt_sigtimedwait ? r[2]
+                          : nr == __NR_epoll_pwait2  ? r[3]
+                                                     : 0;
+        if (!p || cng_user_copyin(&t, (const void *)p, sizeof t) < 0 ||
+            t.tv_sec < 0 || t.tv_sec > 1L << 40 ||
+            (unsigned long)t.tv_nsec > 999999999UL)
+            return;
+    }
+    if (sys_clock_gettime(1 /*CLOCK_MONOTONIC*/, &b->until) < 0) {
+        b->until.tv_sec = b->until.tv_nsec = 0;
+        return;
+    }
+    b->until.tv_sec += t.tv_sec;
+    b->until.tv_nsec += t.tv_nsec;
+    if (b->until.tv_nsec > 999999999L) {
+        b->until.tv_nsec -= 1000000000L;
+        b->until.tv_sec++;
+    }
+}
+
 /* Run the wait from guest context (see above). Returns 0 when the frame was
  * redirected, 1 with the result in x0 when the call was answered here — a
  * mask the kernel would refuse (EINVAL, EFAULT) is refused at once; a stack
@@ -280,6 +330,7 @@ static int bounce_start(struct cng_ucontext *uc, long nr) {
         }
         b.set &= ~(1UL << (CNG_SIGSYS - 1));
     }
+    wait_until(&b, nr, r);
     unsigned long rec = bounce_rec(uc);
     if (setp && mi < 0) {
         b.sel[0] = rec + __builtin_offsetof(struct cng_bounce, set);
@@ -322,7 +373,8 @@ static int bounce_start(struct cng_ucontext *uc, long nr) {
 
 /* The guest's registers back from the record `b`, its own pc and sp, and the
  * call's result in x0 — the svc's, `res`, or the dispatch's own (BOUNCE_DISP
- * keeps it in the record). */
+ * keeps it in the record). A wait for children is no longer one its thread is
+ * in. */
 static void bounce_restore(struct cng_ucontext *uc, const struct cng_bounce *b,
                            unsigned long long res) {
     unsigned long long *r = uc->uc_mcontext.regs;
@@ -332,6 +384,18 @@ static void bounce_restore(struct cng_ucontext *uc, const struct cng_bounce *b,
     uc->uc_mcontext.sp = b->sp;
     uc->uc_mcontext.pc = b->pc;
     uc->uc_mcontext.pstate = b->pstate;
+    if (b->kind == BOUNCE_CHILD)
+        cng_pt_wait_left(b->prev);
+}
+
+/* The record of the wait for children that the one at `rec` was made inside
+ * of; 0 when there is none, or `rec` is no such record any more. */
+unsigned long cng_bounce_outer(unsigned long rec) {
+    struct cng_bounce b;
+    if (cng_user_copyin(&b, (const void *)rec, sizeof b) < 0 ||
+        b.magic != CNG_BOUNCE_MAGIC || b.kind != BOUNCE_CHILD)
+        return 0;
+    return b.prev;
 }
 
 /* The completion trap. Returns 1 with the record in *b when the frame had one
@@ -340,7 +404,16 @@ static int bounce_finish(struct cng_ucontext *uc, struct cng_bounce *b) {
     if (cng_user_copyin(b, (void *)uc->uc_mcontext.sp, sizeof *b) < 0 ||
         b->magic != CNG_BOUNCE_MAGIC)
         return 0;
-    bounce_restore(uc, b, uc->uc_mcontext.regs[0]);
+    long res = (long)uc->uc_mcontext.regs[0];
+    /* A kernel that has no such call, or a filter over us that refuses it:
+     * nothing to go on with (cng_sig_can_again knows from here on). */
+    if (b->kind == BOUNCE_AGAIN && res == -ENOSYS) {
+        cng_blocked[__NR_restart_syscall] = 1;
+        res = -EINTR;
+    }
+    bounce_restore(uc, b, (unsigned long long)res);
+    if (b->kind == BOUNCE_CHILD)
+        cng_pt_wait_done(b->nr, res);
     return 1;
 }
 
@@ -352,6 +425,43 @@ static int bounce_nohand(long nr) {
     return nr == __NR_ppoll || nr == __NR_pselect6 || nr == __NR_rt_sigsuspend;
 }
 
+/* A wait at the bounce's svc that a kick of ours alone ended, where nobody is
+ * to be stopped: made again where it stands, for what is left of it. The
+ * kernel would not have cut it short at all. The registers are as the call
+ * had them, but for the first, and for the time of one that did not write it
+ * back. */
+static void bounce_reenter(struct cng_ucontext *uc, const struct cng_bounce *b) {
+    unsigned long long *r = uc->uc_mcontext.regs;
+    unsigned long rec = uc->uc_mcontext.sp;
+    int sz;
+    r[0] = b->kind == BOUNCE_WAIT && wait_mask_arg(b->nr, &sz) == 0 && b->regs[0]
+               ? rec + __builtin_offsetof(struct cng_bounce, set)
+               : b->regs[0];
+    r[8] = (unsigned long long)b->nr;
+    uc->uc_mcontext.pc = (unsigned long long)(unsigned long)cng_bounce_wait;
+    if (!b->until.tv_sec && !b->until.tv_nsec)
+        return;
+    struct cng_timespec now, left = {0, 0};
+    sys_clock_gettime(1 /*CLOCK_MONOTONIC*/, &now);
+    long s = b->until.tv_sec - now.tv_sec, n = b->until.tv_nsec - now.tv_nsec;
+    if (n < 0) {
+        n += 1000000000L;
+        s--;
+    }
+    if (s >= 0) {
+        left.tv_sec = s;
+        left.tv_nsec = n;
+    }
+    if (b->nr == __NR_epoll_pwait) {
+        r[3] = (unsigned long long)(left.tv_sec * 1000 +
+                                    (left.tv_nsec + 999999) / 1000000);
+        return;
+    }
+    unsigned long at = rec + __builtin_offsetof(struct cng_bounce, left);
+    if (cng_user_copyout((void *)at, &left, sizeof left) == 0)
+        r[b->nr == __NR_rt_sigtimedwait ? 2 : 3] = at;
+}
+
 int cng_bounce_unwind(struct cng_ucontext *uc, int stop, int *owed,
                       long *rval, long *nr, unsigned long long *ox) {
     unsigned long pc = (unsigned long)uc->uc_mcontext.pc;
@@ -359,14 +469,17 @@ int cng_bounce_unwind(struct cng_ucontext *uc, int stop, int *owed,
     unsigned long wait = (unsigned long)cng_bounce_wait,
                   disp = (unsigned long)cng_bounce_dispatch,
                   ddone = (unsigned long)cng_bounce_dispatch_done,
-                  done = (unsigned long)cng_bounce_complete;
+                  done = (unsigned long)cng_bounce_complete,
+                  open = (unsigned long)cng_bounce_opened;
     /* The dispatch's entry is its first two instructions, which read the
      * record and nothing else; it is done from the label on, the stack and
      * the guest's FP/SIMD registers back as they were. */
     int at_wait = pc == wait, after_wait = pc == wait + 4 || pc == wait + 8,
         at_disp = pc == disp || pc == disp + 4,
-        after_disp = pc == ddone || pc == ddone + 4, at_done = pc == done;
-    if (!at_wait && !after_wait && !at_disp && !after_disp && !at_done)
+        after_disp = pc == ddone || pc == ddone + 4, at_done = pc == done,
+        at_open = pc >= open && pc < wait;
+    if (!at_wait && !after_wait && !at_disp && !after_disp && !at_done &&
+        !at_open)
         return CNG_UNWIND_NONE;
     struct cng_bounce b;
     if (cng_user_copyin(&b, (void *)uc->uc_mcontext.sp, sizeof b) < 0 ||
@@ -374,16 +487,31 @@ int cng_bounce_unwind(struct cng_ucontext *uc, int stop, int *owed,
         return CNG_UNWIND_NONE;
     /* Undone: the call had not been made, or was cut short and is to be made
      * again — at the svc of a raw or wait bounce (not reached, or a restart the
-     * kernel has pending), or at the dispatch's entry. A wait of the restarting
-     * kind that the kick ended with EINTR is undone as well, stop or not: the
-     * kick, not the guest, ended it. Without a stop, nothing else is touched:
-     * a pending restart is the kernel's to make, and the completion trap
-     * finishes a call that is over. */
-    int restart = after_wait && (s64)r[0] == -EINTR && bounce_nohand(b.nr) &&
-                  b.kind != BOUNCE_DISP;
-    int undo = restart || (stop && (at_wait || at_disp));
-    if (!undo && !stop)
+     * kernel has pending), or at the dispatch's entry. So are a wait of the
+     * restarting kind that the kick ended with EINTR, and a sleep it cut short:
+     * the kick, not the guest, ended them. What is left of the sleep the kernel
+     * still has (`live`; ptrace.c, pt_again), as it has of one that was about to
+     * be gone on with. */
+    int cut = after_wait && (s64)r[0] == -EINTR && b.kind != BOUNCE_DISP;
+    int restart = cut && bounce_nohand(b.nr);
+    int slept = cut && cng_pt_restart_code(b.nr, (const u64 *)b.regs) == -516;
+    int live = b.kind == BOUNCE_AGAIN ? cut || at_wait || at_open : slept;
+    int undo = restart || live || (stop && (at_wait || at_disp));
+    /* Without a stop, a sleep is undone all the same: it takes more than the
+     * svc to go on with it. So is a wait for children that is to be made, or
+     * that the kernel is about to restart, to ask who makes it now. Any other
+     * call the kick alone ended is made again where it is, and nothing else is
+     * touched: a pending restart is the kernel's to make, and the completion
+     * trap finishes a call that is over. */
+    if (!stop && live && !cng_sig_can_again(uc))
+        live = 0; /* the whole of it again, as the last resort */
+    if (!stop && !live && !(b.kind == BOUNCE_CHILD && at_wait)) {
+        if (cut && (b.kind == BOUNCE_WAIT || restart ||
+                    (b.kind == BOUNCE_RAW && slept)))
+            bounce_reenter(uc, &b);
         return CNG_UNWIND_NONE;
+    }
+    undo |= !stop;
     *owed = b.owed;
     if (nr)
         *nr = b.nr;
@@ -397,7 +525,9 @@ int cng_bounce_unwind(struct cng_ucontext *uc, int stop, int *owed,
          * changed at the entry stop. */
         bounce_restore(uc, &b, b.orig_x0);
         uc->uc_mcontext.pc = b.pc - 4;
-        *rval = restart ? -514 /*ERESTARTNOHAND*/ : -512 /*ERESTARTSYS*/;
+        *rval = live      ? -516 /*ERESTART_RESTARTBLOCK*/
+                : restart ? -514 /*ERESTARTNOHAND*/
+                          : -512 /*ERESTARTSYS*/;
         return CNG_UNWIND_UNDONE;
     }
     /* Done: the svc returned (x0 its result), or the dispatch did (its result
@@ -406,6 +536,8 @@ int cng_bounce_unwind(struct cng_ucontext *uc, int stop, int *owed,
     bounce_restore(uc, &b, r[0]);
     if (b.kind == BOUNCE_DISP)
         *owed = 0;
+    if (b.kind == BOUNCE_CHILD)
+        cng_pt_wait_done(b.nr, (long)uc->uc_mcontext.regs[0]);
     *rval = (long)uc->uc_mcontext.regs[0];
     return CNG_UNWIND_DONE;
 }
@@ -575,13 +707,32 @@ static int sigsys_syscall(struct cng_ucontext *uc, long nr) {
     if (cng_is_masked_wait(nr))
         return bounce_start(uc, nr);
 
+    /* A wait for children: the kernel's to make, in here where it only looks
+     * and from guest context where it can block, or the registry's, by the
+     * dispatcher (ptrace.c, "a wait, and who makes it"). */
+    if (nr == __NR_wait4 || nr == __NR_waitid) {
+        unsigned long prev;
+        long done;
+        switch (cng_pt_wait_route(uc, nr, bounce_rec(uc), &prev, &done)) {
+        case CNG_PT_WAIT_DONE:
+            r[0] = (unsigned long long)done;
+            return 1;
+        case CNG_PT_WAIT_BLOCK:
+            if (bounce_call(uc, nr, BOUNCE_CHILD, prev))
+                return 0;
+            cng_pt_wait_left(prev); /* no stack for it: polled in here */
+            cng_pt_wait_polls(uc);
+            break;
+        }
+    }
+
     long res = cng_dispatch(nr, (long)r[0], (long)r[1], (long)r[2], (long)r[3],
                             (long)r[4], (long)r[5], CNG_DISP_HANDLER);
     /* A call that can block, sent out of the handler (see the bounce above),
      * or made here after all when the guest's stack has no room for it. */
     if (res == -CNG_EBOUNCE_RAW || res == -CNG_EBOUNCE_DISP) {
         if (bounce_call(uc, nr,
-                        res == -CNG_EBOUNCE_RAW ? BOUNCE_RAW : BOUNCE_DISP))
+                        res == -CNG_EBOUNCE_RAW ? BOUNCE_RAW : BOUNCE_DISP, 0))
             return 0;
         res = cng_dispatch(nr, (long)r[0], (long)r[1], (long)r[2], (long)r[3],
                            (long)r[4], (long)r[5], CNG_DISP_TRAP);
@@ -1307,14 +1458,168 @@ void *cng_sig_entry(int sig, cng_sighandler_t h) {
     return (void *)cng_hentry;
 }
 
+/* ---- the rest of a sleep ----
+ *
+ * A handler that cut a sleep of the guest's short, for a request of a tracer's
+ * or a signal that runs nothing of the guest's, goes on with it as the kernel
+ * would have (ptrace.c, "a sleep a handler of ours cut short", says what, and
+ * why): by restart_syscall, which has what was left of the sleep for as long
+ * as no sigreturn was made. So this is the one way out of a handler that is
+ * none: the guest's registers go into a record below its sp, as for any call
+ * run from guest context, its FP/SIMD registers and its alternate stack come
+ * back from the frame here, and the thread enters the gate at
+ * cng_bounce_open (gate.S, cng_bounce_again), which opens the guest's signal
+ * mask and makes the call. The completion trap does the rest, and the kernel's
+ * frame is simply left behind, above the sp of nothing.
+ *
+ * What the kernel's sigreturn puts back besides has to be nothing: a frame is
+ * good for this if what its records hold is in the registers still, or is the
+ * FP/SIMD state (`fp` is where that is, `end` the end of the records). */
+static int again_frame(const struct cng_ucontext *uc, unsigned long *fp,
+                       unsigned long *end) {
+    unsigned long p = (unsigned long)uc->uc_mcontext.__reserved;
+    unsigned long lim = p + sizeof uc->uc_mcontext.__reserved, more = 0;
+    *fp = 0;
+    for (;;) {
+        if (p + 16 > lim)
+            return 0;
+        const unsigned *h = (const unsigned *)p;
+        unsigned long v = *(const unsigned long *)(p + 8);
+        if (!h[0]) {
+            if (!more)
+                break;
+            p = more; /* the records that had no room in the frame proper */
+            more = 0;
+            continue;
+        }
+        if (h[1] < 16 || (h[1] & 15) || h[1] > lim - p)
+            return 0;
+        switch (h[0]) {
+        case 0x46508001: /* FPSIMD */
+            if (h[1] < 528)
+                return 0;
+            *fp = p;
+            break;
+        case 0x45535201: /* ESR */
+            break;
+        case 0x53564501: /* SVE: a system call leaves none of it */
+        case 0x54366345: /* ZA, off */
+            if (h[1] != 16)
+                return 0;
+            break;
+        case 0x54504902: /* TPIDR2_EL0 */
+        case 0x46504d52: /* FPMR */
+            if (v)
+                return 0;
+            break;
+        case 0x504f4530: /* POR_EL0, as the kernel sets it for a handler */
+            if (v != 7)
+                return 0;
+            break;
+        case 0x45585401: /* EXTRA: where the rest of them are, and how much */
+            more = v;
+            lim = v + h[4];
+            p += h[1];
+            if (*(const unsigned *)p) /* the end of this part is next */
+                return 0;
+            continue;
+        default: /* ZT0, a guarded control stack, what is yet to come */
+            return 0;
+        }
+        p += h[1];
+    }
+    *end = p + 16;
+    return *fp != 0;
+}
+
+static struct cng_tps *tps_cur(void);
+
+int cng_sig_note_hold(int on) {
+    struct cng_tps *t = tps_cur();
+    if (t)
+        t->hold = on;
+    return t != 0;
+}
+
+int cng_sig_can_again(const struct cng_ucontext *uc) {
+    const struct cng_tps *t = tps_cur();
+    unsigned long fp, end, rec = bounce_rec(uc);
+    return t && t->uc == uc && !cng_blocked[__NR_restart_syscall] &&
+           again_frame(uc, &fp, &end) &&
+           /* The record goes where the kernel's frame begins, below the same
+            * sp, in the part of it that holds nothing. */
+           (rec >= end || rec + sizeof(struct cng_bounce) <= (unsigned long)uc);
+}
+
+int cng_sig_again(struct cng_ucontext *uc, unsigned long svc, int how) {
+    struct cng_tps *t = tps_cur();
+    if (!cng_sig_can_again(uc))
+        return 0;
+    t->again = svc;
+    t->how = how;
+    return 1;
+}
+
+/* The handler is over: on with the sleep, or back to the frame. */
+static struct cng_leave again_leave(struct cng_ucontext *uc,
+                                    const struct cng_tps *t) {
+    struct cng_leave out = {0, 0};
+    unsigned long long *r = uc->uc_mcontext.regs;
+    unsigned long end, rec = bounce_rec(uc);
+    struct cng_bounce b;
+    int owed = (t->how & CNG_AGAIN_OWED) != 0;
+    if (uc->uc_mcontext.pc != t->again || !cng_sig_can_again(uc))
+        return out; /* sent elsewhere, or its time is the guest's handler's */
+    if ((t->how & CNG_AGAIN_QUIET) ||
+        (cng_pt_active() && cng_sig_deliverable_in(uc))) {
+        /* Nobody was shown anything of it, or there is a signal to take
+         * first, which finds it not made yet. */
+        uc->uc_mcontext.pc += 4;
+    } else {
+        if (!cng_pt_again_entry(uc))
+            return out;
+        owed = cng_pt_entry_owed();
+    }
+    bounce_fill(&b, uc, BOUNCE_AGAIN, (long)r[8]);
+    b.owed = owed;
+    b.set = uc->uc_sigmask.sig[0] & ~(1UL << (CNG_SIGSYS - 1));
+    if (cng_user_copyout((void *)rec, &b, sizeof b) < 0) {
+        r[0] = (unsigned long long)(long)-EINTR;
+        if (owed)
+            cng_pt_syscall_exit(cng_pt_uregs(uc));
+        return out;
+    }
+    unsigned long all = ~0UL;
+    CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, &all, 0, 8, 0, 0);
+    /* Off for the length of the handler, or it is the one we are on, and then
+     * the kernel has left it as it was and refuses. */
+    CNG_SYS(__NR_sigaltstack, &uc->uc_stack, 0, 0, 0, 0, 0);
+    /* A request that came in by SIGSYS while this handler ran, and was left
+     * for it: sent once more, to land on the sleep. */
+    cng_pt_take_requests(uc, cng_sig_take_deferred());
+    /* The FP/SIMD registers in the shape the gate loads, in place. */
+    again_frame(uc, &out.fp, &end);
+    unsigned long long crs = *(const unsigned long long *)(out.fp + 8);
+    memmove((void *)out.fp, (const void *)(out.fp + 16), 512);
+    *(unsigned long long *)(out.fp + 512) = crs;
+    out.rec = rec;
+    return out;
+}
+
 /* The slot is published as this thread's innermost for as long as the
  * handler runs. One whose saved pointer is not the host's interrupted the
  * guest -- its own code, or a dispatch running in guest context -- and has
  * no handler of ours below it on this thread: a handler that interrupted
  * one of ours finds the host's there, and chains onto the one it
  * interrupted. A table with no slot for this thread publishes nothing, and
- * the slot is then only the frame's own. */
-void cng_handler_run(int sig, cng_siginfo_t *si, void *uc, struct cng_tps *t) {
+ * the slot is then only the frame's own. What is returned says how the entry
+ * is to leave: by the frame, or, with a record, for the rest of a sleep. */
+struct cng_leave cng_handler_run(int sig, cng_siginfo_t *si, void *uc,
+                                 struct cng_tps *t) {
+    struct cng_leave out = {0, 0};
+    t->uc = uc;
+    t->again = 0;
+    t->hold = 0;
     cng_sighandler_t fn =
         sig > 0 && sig <= 64 ? __atomic_load_n(&g_hfn[sig], __ATOMIC_ACQUIRE) : 0;
     int i = cng_scratch_slot(sys_gettid());
@@ -1324,8 +1629,16 @@ void cng_handler_run(int sig, cng_siginfo_t *si, void *uc, struct cng_tps *t) {
     }
     if (fn)
         fn(sig, si, uc);
+    if (t->again)
+        out = again_leave(uc, t);
+    if (t->hold) { /* SIGSYS blocked until the sigreturn */
+        unsigned long sys = 1UL << (CNG_SIGSYS - 1);
+        CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, &sys, 0, 8, 0, 0);
+        cng_pt_take_requests(uc, 0);
+    }
     if (i >= 0)
         cng_scr[i].tps = t->prev;
+    return out;
 }
 
 static struct cng_tps *tps_cur(void) {
@@ -1440,30 +1753,26 @@ int cng_sig_returned_to(const struct cng_ucontext *uc) {
            cng_scr[i].back.x30 == r[30];
 }
 
-/* ---- asking the kernel which of our filters this task carries ----
+/* ---- asking the kernel whether this task carries the tracee's filter ----
  *
  * The tag on a trap says which filter caught it (monitor.h), but the trap a
  * SIGSYS of ours displaced left no tag: its siginfo is ours. A task that
- * inherited a filter and has not trapped through it since has no record of
- * it either. So the question is put to the kernel: a call that only the
- * filter asked about traps, made from the probe's svc, outside the gate, and
- * answered by the handler below without dispatching it. getppid for the
- * tracee's filter, which traps every call: neither of the others traps it.
- * waitid, with no state asked for, for the tracer's: only the tracee's traps
- * it too, and natively it is EINVAL before it looks at anything else. A first
- * argument the trap is merged into (another SIGSYS pending) comes back as it
- * was, and is asked again; one an ambient filter refuses is not asked. */
+ * inherited the filter and has not trapped through it since has no record of
+ * it either. So the question is put to the kernel: a call that only that
+ * filter traps, getppid, made from the probe's svc, outside the gate, and
+ * answered by the handler below without dispatching it. A first argument the
+ * trap is merged into (another SIGSYS pending) comes back as it was, and is
+ * asked again; one an ambient filter refuses is not asked. */
 extern long cng_probe_svc(long a0, long nr);
 extern char cng_probe_ret[];
 #define PROBE_HIT    (-1000L) /* what the handler answers a probe's trap with */
 #define PROBE_MERGED (-1001L) /* the first argument: no answer was given */
 
-int cng_sig_filter_stacked(int tag) {
-    long nr = tag == CNG_TRAP_TAG_TRACEALL ? __NR_getppid : __NR_waitid;
-    if (!cng_g_traps_live || cng_blocked[nr])
+int cng_sig_traceall_stacked(void) {
+    if (!cng_g_traps_live || cng_blocked[__NR_getppid])
         return 0;
     for (int k = 0; k < 8; k++) {
-        long r = cng_probe_svc(PROBE_MERGED, nr);
+        long r = cng_probe_svc(PROBE_MERGED, __NR_getppid);
         if (r != PROBE_MERGED)
             return r == PROBE_HIT;
     }
@@ -1478,7 +1787,7 @@ static int pc_in_stub(unsigned long pc) {
     unsigned long w = (unsigned long)cng_bounce_wait,
                   d = (unsigned long)cng_bounce_dispatch,
                   dd = (unsigned long)cng_bounce_dispatch_done;
-    return pc == w || pc == w + 4 || pc == w + 8 ||
+    return (pc >= (unsigned long)cng_bounce_opened && pc <= w + 8) ||
            pc == (unsigned long)cng_bounce_complete ||
            pc == (unsigned long)cng_bounce_svc_end || pc == d || pc == d + 4 ||
            pc == dd || pc == dd + 4;
@@ -1543,6 +1852,7 @@ static void sigsys_kick(struct cng_ucontext *uc) {
             cng_scr[i].attach = 1;
         return;
     }
+    cng_pt_hold_requests();
     /* The first pass is the request itself, delivered onto this frame; a
      * further one is a request left for it meanwhile, which displaced
      * nothing here. */
@@ -1606,7 +1916,7 @@ static void sigsys_handler(int sig, cng_siginfo_t *si, void *ucv) {
          * installed may siglongjmp out and never come back, which a busy flag
          * or a disarmed alt-stack would not survive. It used to be consumed
          * here and nothing happened, where the default action is a core dump. */
-        /* A probe's trap (cng_sig_filter_stacked): answered, nothing more. */
+        /* A probe's trap (cng_sig_traceall_stacked): answered, nothing more. */
         if (si->si_code == CNG_SYS_SECCOMP &&
             si->_u._sigsys.call_addr == (void *)cng_probe_ret) {
             ((struct cng_ucontext *)ucv)->uc_mcontext.regs[0] =

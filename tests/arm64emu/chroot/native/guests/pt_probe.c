@@ -3529,6 +3529,291 @@ static int sc_seizewait(void) {
     return 0;
 }
 
+/* ---- a sleep, and a tracer's work or its tracee's stop in the middle of it ----
+ *
+ * The calls a process sleeps in, each cut short by nothing but a signal it
+ * takes. A child that asks to be traced, or stops, is none to its parent, and
+ * an attach or a stop is none to the tracee: its sleep goes on, and ends when
+ * it was to. Only epoll_pwait and rt_sigtimedwait are left with EINTR by a stop
+ * of their own caller, as signal(7) has it. The emulation works by signals of
+ * its own, in the parent as in the child, and these came back EINTR.
+ *
+ * early: in the parent, or in a wait of it that a handler's runs on top of.
+ * sleepcut: in the tracee, whether its sleep was over on time as well. */
+#define SL_MS    800
+#define SL_AT_MS 200
+enum { SL_NANO, SL_NANOREM, SL_CLOCK, SL_CLOCKABS, SL_PPOLL, SL_PSELECT,
+       SL_FUTEX, SL_FUTEXABS, SL_EPOLL, SL_SIGTW, SL_N };
+static const char *const sl_name[SL_N] = {
+    "nanosleep", "nanosleep with a rest", "clock_nanosleep",
+    "clock_nanosleep to a time", "ppoll", "pselect6", "futex wait",
+    "futex wait to a time", "epoll_pwait", "rt_sigtimedwait"};
+
+static long sl_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+}
+
+/* One sleep, made raw, and what it came to. */
+static const char *sl_sleep(int c, int timed) {
+    static int word;
+    struct timespec ts = {SL_MS / 1000, SL_MS % 1000 * 1000000L}, rem, to;
+    unsigned long set = 1UL << (SIGUSR2 - 1);
+    struct epoll_event ev;
+    long r = -1, want = 0, t = sl_now();
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    to.tv_nsec += SL_MS * 1000000L;
+    to.tv_sec += to.tv_nsec / 1000000000;
+    to.tv_nsec %= 1000000000;
+    switch (c) {
+    case SL_NANO:
+        r = syscall(SYS_nanosleep, &ts, NULL);
+        break;
+    case SL_NANOREM:
+        r = syscall(SYS_nanosleep, &ts, &rem);
+        break;
+    case SL_CLOCK:
+        r = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &ts, NULL);
+        break;
+    case SL_CLOCKABS:
+        r = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME, &to,
+                    NULL);
+        break;
+    case SL_PPOLL:
+        r = syscall(SYS_ppoll, NULL, 0, &ts, NULL, 8);
+        break;
+    case SL_PSELECT:
+        r = syscall(SYS_pselect6, 0, NULL, NULL, NULL, &ts, NULL);
+        break;
+    case SL_FUTEX:
+        want = ETIMEDOUT;
+        r = syscall(SYS_futex, &word, 0 /*FUTEX_WAIT*/, 0, &ts, NULL, 0);
+        break;
+    case SL_FUTEXABS:
+        want = ETIMEDOUT;
+        r = syscall(SYS_futex, &word, 9 /*FUTEX_WAIT_BITSET*/, 0, &to, NULL, -1);
+        break;
+    case SL_EPOLL:
+        r = syscall(SYS_epoll_pwait, epoll_create1(0), &ev, 1, SL_MS, NULL, 8);
+        break;
+    case SL_SIGTW:
+        want = EAGAIN;
+        r = syscall(SYS_rt_sigtimedwait, &set, NULL, &ts, 8);
+        break;
+    }
+    int e = errno;
+    t = sl_now() - t;
+    if (r == -1 && e == EINTR)
+        return "EINTR";
+    if (want ? r != -1 || e != want : r != 0)
+        return "another answer";
+    /* One that was begun anew ends SL_MS / 2 after its time (sl_tracee). */
+    return t < SL_MS - 50                 ? "over too early"
+           : timed && t > SL_MS * 11 / 8 ? "over too late"
+                                          : "slept";
+}
+
+static void sl_ms(int ms) { usleep((useconds_t)ms * 1000); }
+
+static int sl_call;
+static const char *sl_said;
+static void *sl_thread(void *a) {
+    (void)a;
+    sl_said = sl_sleep(sl_call, 0);
+    return NULL;
+}
+
+/* The parent's sleep: in the middle of it a child asks to be traced and stops
+ * (how 0), one that is traced already stops (1), and the same with the sleep
+ * in a thread while the main one waits (2). The last says nothing of the two
+ * calls any signal ends, were it an ignored one: the emulation holds a thread's
+ * signals back for some moments of a wait, and one sent in them is another
+ * thread's to find. */
+static void sl_parent(int c, int how) {
+    int st = 0, stops = 0;
+    pthread_t t;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (how) {
+            ptrace(PTRACE_TRACEME, 0, 0, 0);
+            raise(SIGSTOP);
+        }
+        sl_ms(SL_AT_MS);
+        if (!how)
+            ptrace(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        _exit(7);
+    }
+    if (how) {
+        waitpid(pid, &st, 0);
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    }
+    sl_call = c;
+    if (how == 2)
+        pthread_create(&t, NULL, sl_thread, NULL);
+    else
+        sl_said = sl_sleep(c, 0);
+    while (waitpid(pid, &st, 0) == pid && WIFSTOPPED(st)) {
+        stops++;
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    }
+    if (how == 2)
+        pthread_join(t, NULL);
+    printf("tracer %d, %s: %s, %d stop, exit %d\n", how, sl_name[c], sl_said,
+           stops, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+
+static pid_t sl_inner;
+static void sl_on_alarm(int s) {
+    int st, e = errno;
+    (void)s;
+    waitpid(sl_inner, &st, 0);
+    errno = e;
+}
+
+/* A wait, a handler on top of it that waits for another child, and the child
+ * the outer one waits for asks to be traced during that, or after. */
+static void sl_nest(int c) {
+    int st = 0, stops = 0, cut = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        sl_ms(2 * SL_AT_MS);
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        _exit(7);
+    }
+    sl_inner = fork();
+    if (sl_inner == 0) {
+        sl_ms(c & 1 ? SL_AT_MS : 3 * SL_AT_MS);
+        _exit(1);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = sl_on_alarm;
+    sa.sa_flags = c & 2 ? SA_RESTART : 0;
+    sigaction(SIGALRM, &sa, NULL);
+    struct itimerval iv = {{0, 0}, {0, SL_AT_MS / 2 * 1000}};
+    setitimer(ITIMER_REAL, &iv, NULL);
+    for (;;) {
+        pid_t r = waitpid(pid, &st, 0);
+        if (r == -1 && errno == EINTR && !cut) {
+            cut = 1;
+            continue;
+        }
+        if (r != pid || !WIFSTOPPED(st))
+            break;
+        stops++;
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    }
+    printf("wait in a wait %d: %s, %d stop, exit %d\n", c,
+           cut ? "EINTR once" : "restarted", stops,
+           WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+
+static void sl_usr1(int s) { (void)s; }
+
+/* The tracee's sleep: a SEIZE in the middle of it (how 0), ATTACH and DETACH
+ * (1), SEIZE and INTERRUPT (2), the same gone on from by syscall stops (3) or
+ * interrupted twice (4); and of one seized before it, an INTERRUPT (5) or a
+ * signal with a handler that its tracer keeps from it (6). */
+static void sl_tracee(int c, int how) {
+    int st = 0, go[2], said[2];
+    char b[64];
+    if (pipe(go) != 0 || pipe(said) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGUSR1, sl_usr1);
+        if (how >= 5 && read(go[0], b, 1) != 1)
+            _exit(1);
+        if (write(said[1], "!", 1) != 1)
+            _exit(1);
+        const char *w = sl_sleep(c, 1);
+        _exit(write(said[1], w, strlen(w)) > 0 ? 7 : 1);
+    }
+    close(said[1]);
+    if (how >= 5) {
+        ptrace(PTRACE_SEIZE, pid, 0, 0);
+        if (write(go[1], "!", 1) != 1)
+            return;
+    }
+    if (read(said[0], b, 1) != 1)
+        return;
+    sl_ms(SL_MS / 2);
+    int next = how == 3 ? PTRACE_SYSCALL : PTRACE_CONT;
+    if (how == 1) {
+        ptrace(PTRACE_ATTACH, pid, 0, 0);
+        waitpid(pid, &st, 0);
+        ptrace(PTRACE_DETACH, pid, 0, 0);
+    } else if (how < 5) {
+        ptrace(PTRACE_SEIZE, pid, 0, 0);
+    }
+    for (int i = 0; i < (how == 4 ? 2 : how == 2 || how == 3 || how == 5); i++) {
+        if (i)
+            sl_ms(SL_AT_MS / 2);
+        ptrace(PTRACE_INTERRUPT, pid, 0, 0);
+        waitpid(pid, &st, 0);
+        ptrace(next, pid, 0, 0);
+    }
+    if (how == 6)
+        kill(pid, SIGUSR1);
+    while (waitpid(pid, &st, 0) == pid && WIFSTOPPED(st))
+        ptrace(next, pid, 0, 0);
+    ssize_t n = read(said[0], b, sizeof b - 1);
+    b[n > 0 ? n : 0] = 0;
+    printf("tracee %d, %s: %s, exit %d\n", how, sl_name[c], b,
+           WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+
+/* Every leg in a process of its own, all of them side by side, and what they
+ * say in their order. */
+static int sl_all(int tracee) {
+    enum { LEGS = 7 * SL_N + 4 };
+    static int out[LEGS];
+    static pid_t leg[LEGS];
+    int n = 0;
+    for (int how = 0; how < (tracee ? 7 : 4); how++)
+        for (int c = 0; c < SL_N; c++) {
+            int p[2];
+            if (tracee ? how == 0 && c >= SL_EPOLL /* (native.md) */
+                       : (how == 2 && c >= SL_EPOLL) || (how == 3 && c >= 4))
+                continue;
+            fflush(stdout);
+            if (pipe(p) != 0)
+                return 1;
+            leg[n] = fork();
+            if (leg[n] == 0) {
+                for (int i = 0; i < n; i++)
+                    close(out[i]);
+                dup2(p[1], 1);
+                close(p[0]);
+                close(p[1]);
+                if (tracee)
+                    sl_tracee(c, how);
+                else if (how < 3)
+                    sl_parent(c, how);
+                else
+                    sl_nest(c);
+                exit(0);
+            }
+            close(p[1]);
+            out[n++] = p[0];
+        }
+    for (int i = 0; i < n; i++) {
+        char b[256];
+        ssize_t r;
+        int st;
+        while ((r = read(out[i], b, sizeof b)) > 0)
+            fwrite(b, 1, (size_t)r, stdout);
+        close(out[i]);
+        waitpid(leg[i], &st, 0);
+        if (!WIFEXITED(st))
+            printf("leg %d died: %x\n", i, st);
+    }
+    return 0;
+}
+
 static int sc_clonethr(const char *self) {
     signal(SIGALRM, ss_alarm);
     alarm(40);
@@ -3734,6 +4019,10 @@ int main(int argc, char **argv) {
         return sc_seizestop();
     if (!strcmp(s, "seizewait"))
         return sc_seizewait();
+    if (!strcmp(s, "early"))
+        return sl_all(0);
+    if (!strcmp(s, "sleepcut"))
+        return sl_all(1);
     if (!strcmp(s, "clonethr"))
         return sc_clonethr(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(s, "groupexit"))

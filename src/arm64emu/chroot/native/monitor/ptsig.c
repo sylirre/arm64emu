@@ -245,6 +245,7 @@ static void pt_deliver_to_guest(int sig, cng_siginfo_t *si, void *ucv) {
         return;
     }
     cng_pt_restart_settle(uc, 1, flags);
+    cng_pt_take_requests(uc, -1); /* the handler may not come back */
     /* What get_signal() does on the way to a handler. SA_RESETHAND puts the
      * default back before the handler runs, so a second arrival takes the
      * default action — and the mirror is the only record there is of it here,
@@ -287,7 +288,8 @@ void cng_pt_deliver_sigsys(cng_siginfo_t *si, void *ucv) {
     struct cng_ucontext *uc = ucv;
     struct cng_uregs *r = cng_pt_uregs(uc);
     cng_pt_set_frame(r, uc);
-    cng_sig_in_handler(1); /* as pt_trace_handler does around its stop */
+    cng_pt_hold_requests(); /* as pt_trace_handler does around its stop */
+    cng_sig_in_handler(1);
     cng_pt_signal_frame(uc, CNG_SIGSYS, si); /* never held: put back only */
     int dsig = CNG_SIGSYS;
     cng_siginfo_t dsi;
@@ -377,6 +379,7 @@ static int pt_report(int sig, cng_siginfo_t *si, struct cng_ucontext *uc,
  * come back. */
 static void pt_trace_handler(int sig, cng_siginfo_t *si, void *ucv) {
     struct cng_ucontext *uc = (struct cng_ucontext *)ucv;
+    cng_pt_hold_requests();
     cng_sig_in_handler(1);
     /* Where it landed first: held back for the end of a call the thread is
      * in from guest context, or put back onto the guest's own registers
@@ -409,6 +412,28 @@ int cng_g_kicksig = CNG_PT_KICKSIG;
 int cng_g_kick_live;
 static volatile int g_kick_seen;
 
+/* The kick's handler is entered with SIGSYS blocked too, which every other of
+ * ours leaves open, and opens it here, first thing. A request by SIGSYS that
+ * landed in front of this would come back by a sigreturn, and the sleep the
+ * kick has cut short could not be gone on with (ptrace.c, pt_again): one sent
+ * before the handler `holds` them off is taken out, what it asks being in the
+ * link for this handler to find. Any other SIGSYS -- an exec's, to end this
+ * thread, or the guest's -- is queued again, and lands. */
+static void pt_open_sigsys(int holds) {
+    unsigned long sys = 1UL << (CNG_SIGSYS - 1);
+    if (holds) {
+        struct cng_ksiginfo q;
+        struct cng_timespec now = {0, 0};
+        memset(&q, 0, sizeof q);
+        if (CNG_SYS(__NR_rt_sigtimedwait, &sys, &q, &now, 8, 0, 0) ==
+                CNG_SIGSYS &&
+            !(q.code == -1 /*SI_QUEUE*/ && (int)q.rest[1] == CNG_PT_KICK_ATTACH))
+            CNG_SYS(__NR_rt_tgsigqueueinfo, sys_getpid(), sys_gettid(),
+                    CNG_SIGSYS, &q, 0, 0);
+    }
+    CNG_SYS(__NR_rt_sigprocmask, 1 /*SIG_UNBLOCK*/, &sys, 0, 8, 0, 0);
+}
+
 static void pt_kick_handler(int sig, cng_siginfo_t *si, void *ucv) {
     struct cng_ucontext *uc = (struct cng_ucontext *)ucv;
     /* si_code SI_QUEUE with one of our magics in si_value (offset 24, i.e.
@@ -419,33 +444,30 @@ static void pt_kick_handler(int sig, cng_siginfo_t *si, void *ucv) {
         /* Ours: its own work, where a request carried by SIGSYS is left for
          * the end of it (sigsys.c, sigsys_kick). Not for the guest's signal
          * of the same number, whose handler may never return. */
-        int ours = magic == CNG_PT_KICK_WAKE || magic == CNG_PT_KICK_REWAKE ||
-                   magic == CNG_PT_KICK_ARM || magic == CNG_PT_KICK_ATTACH;
-        if (ours)
-            cng_sig_in_handler(1);
-        switch (magic) {
-        case CNG_PT_KICK_WAKE:
-        case CNG_PT_KICK_REWAKE:
-            g_kick_seen++;
-            break; /* its effect is on a native wait: cng_pt_kick_taken */
-        case CNG_PT_KICK_ARM:
-            cng_pt_arm_tracer();
-            break;
-        case CNG_PT_KICK_ATTACH:
-            cng_pt_attach_rewind(uc);
-            cng_pt_set_frame(cng_pt_uregs(uc), uc);
-            cng_pt_service_kick(uc);
-            break;
-        default:
+        if (magic != CNG_PT_KICK_WAKE && magic != CNG_PT_KICK_ATTACH) {
+            pt_open_sigsys(0);
             pt_deliver_to_guest(sig, si, ucv);
             return;
         }
-        /* A bounced wait the kick cut short with EINTR, where the kernel
-         * would have restarted it (a stop has already put the frame back). */
+        pt_open_sigsys(cng_pt_hold_requests());
+        cng_sig_in_handler(1);
+        /* What it interrupted natively, for the guest to find as the kernel
+         * would have left it: a sleep to go on with, and for an attach the
+         * call its tracer read it to be in. Then, for the request, the stops
+         * it asks for. */
+        int cut = cng_pt_sleep_cut(uc);
+        if (magic == CNG_PT_KICK_WAKE) {
+            g_kick_seen++;
+        } else {
+            if (!cut)
+                cng_pt_attach_rewind(uc);
+            cng_pt_set_frame(cng_pt_uregs(uc), uc);
+            cng_pt_service_kick(uc);
+        }
+        /* ...and a call in a bounce stub it cut short (a stop has already put
+         * the frame back): a wait for children, which is what WAKE is for, to
+         * be made anew. */
         cng_pt_kick_unwind(uc);
-        /* Last, after an attach stop the kick may have been held in: what it
-         * does to a native wait it interrupted is make it look again. */
-        cng_pt_kick_taken(uc, magic);
         cng_sig_in_handler(-1);
         /* A request carried by SIGSYS that came in while this ran, left for
          * it (sigsys.c, sigsys_kick); the frame is the guest's to stop on. */
@@ -454,6 +476,7 @@ static void pt_kick_handler(int sig, cng_siginfo_t *si, void *ucv) {
         cng_sig_note_return(uc);
         return;
     }
+    pt_open_sigsys(0);
     pt_deliver_to_guest(sig, si, ucv);
 }
 
@@ -522,16 +545,12 @@ void cng_pt_sig_install_kick(void) {
      * as one. An attach is a stop, not a delivery, and the kernel restarts the
      * call the stop cut short; the kick used to end it with EINTR instead, so a
      * tracee blocked in read() came out of an attach with -1. The restart is
-     * also what the kick's other job needs. A tracer blocked in a native wait4
-     * — the window between its child's PTRACE_TRACEME and its own first
-     * trapped wait — used to be knocked out of it by that EINTR, so that the
-     * retry would trap. The restart re-executes the svc, which the tracer
-     * filter the kick just stacked traps the same way, with no retry of the
-     * guest's needed. A guest-context native wait is ended by the handler
-     * either way (cng_pt_kick_taken). */
+     * also what the kick's other job needs, a wait for children the kernel
+     * makes put back to be made anew (cng_pt_kick_unwind): one that a handler
+     * of the guest's has ended comes back EINTR, and is told apart by that. */
     sa.flags = CNG_SA_SIGINFO | CNG_SA_RESTORER | CNG_SA_ONSTACK |
                CNG_SA_RESTART;
-    sa.mask.sig[0] = ~0UL & ~(1UL << (CNG_SIGSYS - 1));
+    sa.mask.sig[0] = ~0UL; /* SIGSYS as well: pt_open_sigsys */
     sa.restorer = (void *)cng_sigrestore;
     sys_rt_sigaction(cng_g_kicksig, &sa, 0);
 }
@@ -559,6 +578,7 @@ void cng_pt_pick_kicksig(void) {
 }
 
 void cng_pt_sig_trace_enter(void) {
+    cng_pt_polls_shut();
     for (int s = 1; s <= PT_NSIG; s++) {
         if (sig_reserved(s) || s == cng_g_kicksig)
             continue;
@@ -567,6 +587,7 @@ void cng_pt_sig_trace_enter(void) {
         pt_install(s, pt_trace_handler);
         g_hooked[s] = 1;
     }
+    cng_pt_polls_open();
 }
 
 void cng_pt_sig_trace_leave(void) {

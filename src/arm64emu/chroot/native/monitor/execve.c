@@ -92,6 +92,10 @@ static void cng_reset_signals(void) {
      * the ptrace kick handler, and our own hooks if this task is still traced
      * (ptrace survives execve — that is what strace relies on). */
     cng_pt_sig_exec_reset();
+    /* No wait for children of the old program's goes on in the new one: an
+     * exec made by a handler that ran on top of one, or that ended the thread
+     * that was in it. */
+    cng_pt_waits_over();
 }
 
 /* The pass without /proc/self/fd. Two hosts arrive here: one with no /proc to
