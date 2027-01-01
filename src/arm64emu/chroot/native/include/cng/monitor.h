@@ -835,6 +835,12 @@ unsigned long *cng_guest_tp_slot(void);
 unsigned long cng_guest_tp(void);
 void cng_guest_tp_set(unsigned long v);
 
+/* Run the guest's handler `h` in the guest's context, from a handler of ours
+ * entered with the frame `uc`, under `mask`. Every signal is blocked after. */
+struct cng_ucontext;
+void cng_sig_call_guest(void *h, int sig, cng_siginfo_t *si,
+                        struct cng_ucontext *uc, unsigned long mask);
+
 /* Run `fn(arg)` for a dispatch from guest context, already on the stack the
  * gate switched it to, with `f` (its r set) published as this thread's
  * innermost cng_gframe for as long as `fn` runs. cng_scratch_leave gives the

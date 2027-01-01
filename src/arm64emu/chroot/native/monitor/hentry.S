@@ -84,6 +84,88 @@ cng_hentry:
 4:  b       cng_bounce_again
     .size cng_hentry, . - cng_hentry
 
+/* A handler of the guest's, called from one of ours (sigsys.c,
+ * cng_sig_call_guest): out of the host context the entry above made, for as
+ * long as it runs, and back into it.
+ *   void cng_guest_handler(int sig, siginfo_t *si, void *uc, void *h,
+ *                          struct cng_gcall *c)
+ * Called with every signal blocked. The guest's thread pointer and x18 go in
+ * and our slot for the interrupted one is taken down first, and only then the
+ * guest's mask, so that a signal finds either our handler whole or the
+ * guest's; the same the other way round after. A handler that leaves by a
+ * longjmp leaves nothing of ours behind that says otherwise. What it does to
+ * the thread pointer stays, as sigreturn does not put that back, and what it
+ * does to the registers a function keeps does not reach ours: for the kernel
+ * it need not keep them. The svcs are the host's own code's. */
+#define GC_TP   0               /* struct cng_gcall (asserted in sigsys.c) */
+#define GC_X18  8
+#define GC_MASK 16
+#define GC_SLOT 24
+#define GC_TPS  32
+    .global cng_guest_handler
+    .type cng_guest_handler, %function
+cng_guest_handler:
+    hint    #34                     /* bti c */
+    stp     x29, x30, [sp, #-192]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    stp     d8, d9, [sp, #96]
+    stp     d10, d11, [sp, #112]
+    stp     d12, d13, [sp, #128]
+    stp     d14, d15, [sp, #144]
+    mrs     x9, tpidr_el0
+    stp     x9, x18, [sp, #160]
+    str     x4, [sp, #176]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    ldp     x9, x18, [x4, #GC_TP]
+    msr     tpidr_el0, x9
+    ldr     x9, [x4, #GC_SLOT]
+    str     xzr, [x9]
+    mov     x0, #2                  /* SIG_SETMASK */
+    add     x1, x4, #GC_MASK
+    mov     x2, #0
+    mov     x3, #8
+    mov     x8, #135                /* __NR_rt_sigprocmask */
+    svc     #0
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x21
+    blr     x22
+    mov     x9, #-1                 /* every signal */
+    str     x9, [sp, #184]
+    mov     x0, #2
+    add     x1, sp, #184
+    mov     x2, #0
+    mov     x3, #8
+    mov     x8, #135
+    svc     #0
+    ldr     x4, [sp, #176]
+    mrs     x9, tpidr_el0
+    str     x9, [x4, #GC_TP]
+    ldp     x9, x10, [x4, #GC_SLOT]
+    str     x10, [x9]
+    ldp     x9, x18, [sp, #160]
+    msr     tpidr_el0, x9
+    ldp     d14, d15, [sp, #144]
+    ldp     d12, d13, [sp, #128]
+    ldp     d10, d11, [sp, #112]
+    ldp     d8, d9, [sp, #96]
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #192
+    ret
+    .size cng_guest_handler, . - cng_guest_handler
+
 /* A context to come back to, and the way back (thread.c: a guest thread's
  * exit unwinds to its start routine).
  *   long cng_ctx_save(struct cng_ctx *c): 0, and 1 when cng_ctx_jump(c) comes

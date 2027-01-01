@@ -5921,6 +5921,24 @@ kernel 3.18 (Galaxy S7).
     sleeps 20 and 24 were not the kernel's before, and `execmerge` (M6). The
     fixture `rpjobctl` has four answers fewer that are not the emulator's.
 
+- [x] **M135 — a guest's handler ran on the host's thread pointer**
+  - Since M117 every handler of ours runs on the host's thread pointer, and the
+    guest's handler that one of them calls -- any of a tracee's, and anyone's for
+    `SIGSYS` or the kick's number -- ran on it too. Its `errno` and the rest of
+    its thread-local variables were the host libc's. Under glibc it wrote there,
+    which ended the tier itself in the end; under Bionic the words in front of
+    the thread pointer are a guard page's, and bash under `strace -f` or `gdb`
+    died of its first `SIGCHLD`. No test had a handler look at anything of its
+    thread's.
+  - `cng_guest_handler` (`monitor/hentry.S`) leaves the host's context for the
+    call: with every signal blocked, the guest's thread pointer and `x18` go in
+    and the slot for the interrupted one is taken down, then the guest's mask;
+    the other way round after. A handler left by a `longjmp` used to leave that
+    slot up, pointing into a stack long gone.
+  - Scenario `handlers` of `pt_probe` (M18). It leaves one case out, which stays:
+    a handler for `SIGSYS` or the kick's number, in a second thread, is on our
+    alternate stack, and glibc's checked `longjmp` aborts there.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

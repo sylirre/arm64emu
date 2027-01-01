@@ -266,11 +266,7 @@ static void pt_deliver_to_guest(int sig, cng_siginfo_t *si, void *ucv) {
     if (!(flags & CNG_SA_NODEFER))
         m |= 1UL << (sig - 1);
     m &= ~(1UL << (CNG_SIGSYS - 1));
-    CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, &m, 0, sizeof m, 0, 0);
-    if (flags & CNG_SA_SIGINFO)
-        ((void (*)(int, cng_siginfo_t *, void *))h)(sig, si, uc);
-    else
-        ((void (*)(int))h)(sig);
+    cng_sig_call_guest(h, sig, si, uc, m);
 }
 
 /* A SIGSYS that is not a seccomp trap — kill(2), tgkill, sigqueue, whoever —

@@ -1676,6 +1676,40 @@ void cng_guest_tp_set(unsigned long v) {
         __asm__ volatile("msr tpidr_el0, %0" ::"r"(v));
 }
 
+/* A handler of the guest's, run by one of ours standing in for it (ptsig.c),
+ * with what the kernel would have entered it with: the guest's thread pointer
+ * and x18, and `mask` as the thread's. It used to run on the host's thread
+ * pointer, which every handler of ours is entered with, so that its errno and
+ * every other variable of a thread's own were looked for in the host libc's:
+ * under glibc it wrote over what it found there, and under Bionic, where the
+ * words in front of the thread pointer are a guard page's, a traced bash died
+ * of its first SIGCHLD. */
+struct cng_gcall { /* hentry.S */
+    unsigned long tp, x18, mask;
+    struct cng_tps **slot; /* where this thread's innermost is published */
+    struct cng_tps *tps;
+};
+_Static_assert(offsetof(struct cng_gcall, x18) == 8 &&
+                   offsetof(struct cng_gcall, mask) == 16 &&
+                   offsetof(struct cng_gcall, slot) == 24 &&
+                   offsetof(struct cng_gcall, tps) == 32,
+               "monitor/hentry.S says so");
+extern void cng_guest_handler(int sig, cng_siginfo_t *si, void *uc, void *h,
+                              struct cng_gcall *c);
+
+void cng_sig_call_guest(void *h, int sig, cng_siginfo_t *si,
+                        struct cng_ucontext *uc, unsigned long mask) {
+    unsigned long all = ~0UL;
+    CNG_SYS(__NR_rt_sigprocmask, 2 /*SIG_SETMASK*/, &all, 0, 8, 0, 0);
+    struct cng_tps *none = 0;
+    int i = cng_scratch_slot(sys_gettid());
+    struct cng_gcall c = {cng_guest_tp(), uc->uc_mcontext.regs[18], mask,
+                          i >= 0 ? &cng_scr[i].tps : &none, tps_cur()};
+    cng_guest_handler(sig, si, uc, h, &c);
+    /* The slot, which is the thread's at its index in a fork's child too. */
+    cng_guest_tp_set(c.tp);
+}
+
 /* ---- a ptrace request carried by SIGSYS ----
  *
  * The kick that stops a running task for its tracer (PTRACE_ATTACH, SEIZE's

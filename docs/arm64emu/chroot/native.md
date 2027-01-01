@@ -681,7 +681,13 @@ emulated execve as `flush_signal_handlers` would), so the guest can't take over
 our slot but sees its own disposition back. A SIGSYS that is not a seccomp trap
 — `kill -SYS`, a `raise` — is delivered by our handler to that mirrored
 disposition: the default action kills, SIG_IGN drops, a handler runs under its
-`sa_mask` (SIGSYS itself being the one bit that stays unblocked).
+`sa_mask` (SIGSYS itself being the one bit that stays unblocked), in the guest's
+context: its thread pointer and `x18`, out of the host's that our handler runs
+in, for as long as it takes (`cng_sig_call_guest`, `monitor/hentry.S`). So do a
+tracee's handlers, which the trace hook calls the same way. In a thread other
+than the first that has no alternate stack of its own, such a handler for SIGSYS
+or the kick's number runs on ours, where the kernel would have it on the
+thread's stack: seen by a `longjmp` out of it with glibc's checks, which aborts.
 
 For a real container you want `-u`/`--fake-id` (fake user identity, default
 `0:0` root), which emulates the credential syscalls against a synthetic

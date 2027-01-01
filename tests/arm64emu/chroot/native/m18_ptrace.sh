@@ -200,6 +200,10 @@ else
     else
         skip "ptrace sleepcut: needs /proc/<pid>/task/<tid>/syscall and restart_syscall, which arm64emu chroot does not serve"
     fi
+    # What a handler finds of its thread's own, errno and its like: it is the
+    # tier that calls a tracee's handlers, and anyone's for SIGSYS, and it did
+    # on the host's thread pointer. A traced bash died of it under Bionic.
+    pt_case handlers
     # The threads a tracee makes, followed under PTRACE_O_TRACECLONE: the
     # creator's EVENT_CLONE naming the tid, the thread's first stop before
     # its first instruction, an entry for its first syscall stop; and the

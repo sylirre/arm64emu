@@ -26,6 +26,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
@@ -3920,6 +3921,183 @@ static int sc_groupexit(const char *self) {
     return 0;
 }
 
+/* ---- handlers: what a handler finds of its thread's own ----
+ *
+ * A handler runs on the thread's own thread pointer: its errno and every other
+ * thread-local variable are the ones the thread has outside it, whoever calls
+ * the handler -- with a tracer, and for SIGSYS and the last real-time signal
+ * without one, the tier does, from a handler of its own that runs on another
+ * thread pointer. So each asks it inside, what was changed there is looked for
+ * outside, and the tracer reads the register at a stop in the middle. */
+static __thread volatile int hd_var;
+static __thread unsigned long hd_in;
+static __thread int hd_deep;
+static __thread sigjmp_buf hd_jb;
+static int hd_fork, hd_stop;
+
+static void hd_look(const char *what) {
+    printf("  %s: thread %s, var %d, errno %d\n", what,
+           hd_in == (unsigned long)pthread_self() ? "same" : "another's", hd_var,
+           errno);
+    hd_var++;
+    errno = 99;
+}
+
+static void hd_plain(int sig) {
+    hd_look("handler");
+    if (hd_deep && hd_deep--)
+        raise(sig == SIGUSR1 ? SIGUSR2 : SIGUSR1);
+    if (hd_stop) {
+        hd_stop = 0;
+        raise(SIGSTOP);
+    }
+    if (hd_fork) {
+        hd_fork = 0;
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            hd_look("forked in the handler");
+            _exit(0);
+        }
+        int st;
+        while (waitpid(p, &st, 0) < 0 && errno == EINTR)
+            ;
+        errno = 99;
+    }
+}
+
+static void hd_info(int sig, siginfo_t *si, void *uc) {
+    hd_look(si->si_signo == sig && uc ? "siginfo handler"
+                                      : "siginfo handler, no siginfo");
+}
+
+static void hd_jump(int sig) {
+    (void)sig;
+    hd_var++;
+    siglongjmp(hd_jb, 1);
+}
+
+static void hd_take(int sig, int deep, int dofork, int stop, int info) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    if (info) {
+        sa.sa_flags = SA_SIGINFO;
+        sa.sa_sigaction = hd_info;
+    } else {
+        sa.sa_handler = hd_plain;
+    }
+    sigaction(sig, &sa, 0);
+    if (sig == SIGUSR1)
+        sigaction(SIGUSR2, &sa, 0);
+    hd_var = 10;
+    hd_deep = deep;
+    hd_fork = dofork;
+    hd_stop = stop;
+    errno = 5;
+    syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), sig);
+    printf("  after: thread %s, var %d, errno %d\n",
+           hd_in == (unsigned long)pthread_self() ? "same" : "another's", hd_var,
+           errno);
+}
+
+static void *hd_all(void *arg) {
+    int traced = arg != 0, thread = syscall(SYS_gettid) != getpid();
+    hd_in = (unsigned long)pthread_self();
+    int sigs[] = {SIGSYS, SIGRTMAX, SIGUSR1};
+    for (unsigned k = 0; k < sizeof sigs / sizeof sigs[0]; k++) {
+        printf(" signal %u\n", k);
+        hd_take(sigs[k], 0, 0, 0, 0);
+        hd_take(sigs[k], 0, 0, 0, 1);
+        hd_take(sigs[k], 0, 1, 0, 0);
+        hd_take(sigs[k], 0, 0, traced, 0);
+        /* Out of it by a jump, over and over, and what the thread is after.
+         * Not in a second thread for the two signals the tier takes itself:
+         * their handlers run on its own alternate stack there, which glibc's
+         * checked longjmp, told of none, refuses to leave (native.md). */
+        if (thread && sigs[k] != SIGUSR1)
+            continue;
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = hd_jump;
+        sigaction(sigs[k], &sa, 0);
+        hd_var = 0;
+        for (volatile int i = 0; i < 100; i++)
+            if (!sigsetjmp(hd_jb, 1))
+                syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), sigs[k]);
+        printf("  jumped out of %d\n", hd_var);
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            errno = 5;
+            hd_look("forked after");
+            _exit(0);
+        }
+        int st = -1;
+        while (waitpid(p, &st, 0) < 0 && errno == EINTR)
+            ;
+        printf("  child %#x\n", st);
+    }
+    hd_take(SIGUSR1, 4, 0, 0, 0); /* one inside the other */
+    return 0;
+}
+
+static int sc_handlers(void) {
+    alarm(40);
+    printf("untraced\n");
+    fflush(stdout);
+    hd_all(0);
+    printf("a second thread\n");
+    pthread_t t;
+    if (!pthread_create(&t, 0, hd_all, 0))
+        pthread_join(t, 0);
+    printf("traced\n");
+    fflush(stdout);
+    int fd[2];
+    if (pipe(fd))
+        return 1;
+    pid_t pid = fork();
+    if (!pid) {
+        unsigned long tp = 0;
+#ifdef __aarch64__
+        __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+#endif
+        if (write(fd[1], &tp, sizeof tp) != sizeof tp)
+            _exit(1);
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        hd_all("");
+        _exit(7);
+    }
+    unsigned long own = 1;
+    if (read(fd[0], &own, sizeof own) != sizeof own)
+        printf("no thread pointer\n");
+    int st, stops = 0, same = 0;
+    for (;;) {
+        if (waitpid(pid, &st, 0) < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (!WIFSTOPPED(st))
+            break;
+        int sig = WSTOPSIG(st);
+        if (sig == SIGSTOP) {
+            unsigned long tp = 0;
+#ifdef __aarch64__
+            struct iovec io = {&tp, sizeof tp};
+            ptrace(PTRACE_GETREGSET, pid, (void *)NT_ARM_TLS, &io);
+#endif
+            stops++;
+            same += tp == own;
+            sig = 0;
+        }
+        ptrace(PTRACE_CONT, pid, 0, (void *)(long)sig);
+    }
+    printf("stopped in %d handlers, the thread pointer there its own in %d\n",
+           stops, same);
+    printf("status %#x\n", st);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "hello")) {
@@ -4023,6 +4201,8 @@ int main(int argc, char **argv) {
         return sl_all(0);
     if (!strcmp(s, "sleepcut"))
         return sl_all(1);
+    if (!strcmp(s, "handlers"))
+        return sc_handlers();
     if (!strcmp(s, "clonethr"))
         return sc_clonethr(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(s, "groupexit"))
