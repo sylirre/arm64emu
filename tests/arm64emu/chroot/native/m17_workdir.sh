@@ -62,11 +62,11 @@ check_contains "the non-directory -w path is diagnosed" \
 
 # ...and a directory that stats fine but cannot be entered. The real cwd moves
 # with the guest's, because a relative path the monitor never sees — anything
-# untrapped, and everything when no monitor installs at all — resolves against
-# it; that chdir's failure used to be dropped, so the guest was told it was in
-# one place while its untranslated names resolved from the launch directory,
-# outside the view entirely. Reachable: no search permission is EACCES, and
-# under --fake-id the guest believes it is root where the kernel does not.
+# untrapped — resolves against it; that chdir's failure used to be dropped, so
+# the guest was told it was in one place while its untranslated names resolved
+# from the launch directory, outside the view entirely. Reachable: no search
+# permission is EACCES, and under --fake-id the guest believes it is root where
+# the kernel does not.
 if [ "$(id -u)" = 0 ]; then
     skip "a -w path that cannot be entered is refused: running as root, mode 0000 is still enterable"
 else

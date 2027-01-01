@@ -410,10 +410,24 @@ elif guest_cc_report "$EXG/exeprobe" tests/arm64emu/chroot/native/guests/exeprob
 
     # The identity rootfs takes its cwd from the host, so a relative <program>
     # there resolves against the launch directory rather than the guest root.
-    # -l because an identity view with nothing to emulate installs no monitor.
-    out=$(run -l / "$EXG/exeprobe" 2>/dev/null)
-    check_contains "identity rootfs: a relative <program> reports its host path" \
-        "exe=$(pwd -P)/$EXG/exeprobe" "$out"
+    # With an option and with none: `/` with nothing bound used to install no
+    # monitor, and the program was told that it was arm64emu (M133).
+    for _o in -l ""; do
+        # shellcheck disable=SC2086  # $_o is an option or nothing
+        out=$(run $_o / "$EXG/exeprobe" 2>/dev/null)
+        check_contains "identity rootfs${_o:+ ($_o)}: a relative <program> reports its host path" \
+            "exe=$(pwd -P)/$EXG/exeprobe" "$out"
+        check_contains "...by a descriptor of /proc/self as well" \
+            "at_exe=$(pwd -P)/$EXG/exeprobe" "$out"
+    done
+    # ...and it is the tier's Linux that answers it, as over any other rootfs.
+    if guest_cc_report "$EXG/unameview" tests/arm64emu/chroot/native/guests/unameview.c; then
+        out=$(run / "$EXG/unameview" 2>/dev/null)
+        check_contains "identity rootfs: uname is arm64emu's" \
+            " rel=6.1.0-arm64emu " "$out"
+        check_contains "...and /proc/version's" \
+            "version: Linux version 6.1.0-arm64emu" "$out"
+    fi
 fi
 rm -rf "$EXD"
 

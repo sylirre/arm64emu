@@ -36,9 +36,9 @@ pt_oracle_build() {
 # One scenario, both ways. Each side is given its own binary's path after the
 # scenario name (the exec scenarios re-exec themselves).
 #
-# The guest side runs on the SIGSYS tier, which needs a view with something in
-# it (an identity view installs no monitor): an identity bind of the scratch
-# directory is one.
+# The guest side runs with an identity bind of the scratch directory, which the
+# legs that come back to this view want by its name; the monitor is there over
+# any view.
 PT_TIER="-b $PT_DIR:$PT_DIR"
 PT_TIER_NAME=
 
@@ -376,11 +376,10 @@ for t in waitorder letgo waitid_tracer waitsel; do
     done
 done
 
-# Which options are worth installing a monitor for, over a rootfs that needs no
-# translation at all. An option that turns an emulation of ours OFF is already
-# honoured by there being no monitor; one whose whole effect is a trap of ours is
-# not — --shared-proc has to publish each forked guest process into the shared
-# registry, which hangs off the trapped clone. The monitor shows through
+# The monitor is there whatever the view and the options: over `/` with nothing
+# bound too, and with an option that only turns an emulation off. That view used
+# to go without one, having no path to translate, and its guest ran on the bare
+# host (M133; m7_fidelity.sh has what it is told). The monitor shows through
 # PR_SET_NO_NEW_PRIVS, which installing it sets and /proc/self/status reports.
 # A kernel before 4.10 has no NoNewPrivs line
 # in /proc/self/status to show the bit through (Android 8's 3.18), and the
@@ -389,16 +388,16 @@ done
 if ! guest_cc_report "$PT_DIR/nnprivs" tests/arm64emu/chroot/native/guests/nnprivs.c; then
     :
 elif [ "$(emu_t 30 "$PT_DIR/nnprivs" 2>/dev/null)" = absent ]; then
-    skip "which options install a monitor: /proc/self/status has no NoNewPrivs line on this kernel (4.10+)"
+    skip "the monitor over an identity view: /proc/self/status has no NoNewPrivs line on this kernel (4.10+)"
 else
     out=$(run_t 60 / "$PT_DIR/nnprivs" 2>/dev/null)
-    check_contains "an identity view with nothing to translate installs no monitor" \
-        "nnp=0" "$out"
+    check_contains "an identity view with nothing bound has the monitor too" \
+        "nnp=1" "$out"
     out=$(run_t 60 --no-proc / "$PT_DIR/nnprivs" 2>/dev/null)
-    check_contains "...nor does an option that only turns an emulation off" \
-        "nnp=0" "$out"
+    check_contains "...and so with an option that only turns an emulation off" \
+        "nnp=1" "$out"
     out=$(run_t 60 --shared-proc / "$PT_DIR/nnprivs" 2>/dev/null)
-    check_contains "--shared-proc installs one: forks must reach the registry" \
+    check_contains "...and with --shared-proc: forks must reach the registry" \
         "nnp=1" "$out"
 fi
 

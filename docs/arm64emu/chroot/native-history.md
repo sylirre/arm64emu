@@ -5869,6 +5869,19 @@ kernel 3.18 (Galaxy S7).
   - The suite with M130 to M132: no failure on the Zenfone 10, the Pixel 5 and
     the Galaxy S7.
 
+- [x] **M133 — the monitor over `/` as well**
+  - `arm64emu chroot --native / PROGRAM`, with nothing bound and no `-u`, `-l` or
+    `--shared-proc`, installed no monitor, since that view has no path to
+    translate. Paths are not all that is translated: the program read arm64emu's
+    path in `/proc/self/exe`, and running that again ran the emulator; `uname`,
+    `/proc` and the abstract sockets were the host's; and on the Zenfone 10 a
+    program was killed by `SIGSYS` at the first call the app's own filter refuses,
+    which the monitor answers over any other rootfs.
+  - It is installed always. The price is that of any other view: what is trapped
+    is slower there than on the bare kernel.
+  - Two rows of M18 said that this view has no monitor, and say now that it has
+    one; M7 asks for the program's path and the kernel's name there.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

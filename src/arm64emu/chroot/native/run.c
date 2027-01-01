@@ -619,60 +619,50 @@ int native_run(const struct native_opts *o, char *why, size_t whysz) {
      * the filter, whose install is the last thing that happens here. */
     cng_pt_init();
 
-    /* Install the monitor last, after all of our own path syscalls are done.
-     * Only when it has something to do: an identity view needs no translation.
+    /* Install the monitor last, after all of our own path syscalls are done --
+     * over any rootfs, `/` with nothing bound included. That one used to go
+     * without, for a view that is the host's own needs no path translated. But
+     * paths are not all there is to it: the guest was told that its program was
+     * arm64emu (/proc/self/exe, and a re-exec of it ran the emulator with the
+     * guest's arguments), had the host's uname, processes and abstract sockets
+     * where the emulator gives it its own, and under a filter of the host's --
+     * an Android app's -- died of SIGSYS at the first call that one refuses,
+     * which is the monitor's to answer. A program got another Linux for a bind
+     * more or less on the command line.
      *
-     * One option needs a trap of ours whatever the view is, and was inert
-     * without this: --shared-proc has to publish this invocation's processes into
-     * the shared registry as they fork, and that hook hangs off the trapped
-     * clone; without it a --shared-proc invocation over `/` published its root
-     * process and nothing else, so another invocation's `ps` saw one process
-     * where there were dozens.
-     *
-     * --no-proc, --no-dev and --share-abstract-sockets are the opposite case:
-     * each turns an emulation of ours off, and with no monitor installed there
-     * is none to turn off, so they are already honored by not being here. */
-    int want_xlate = (strcmp(rootfs, "/") != 0) || o->nbinds > 0 ||
-                     cng_g_fake_id || cng_g_l2s || cng_g_shared_proc;
-    if (want_xlate) {
-        int mrc = cng_install_monitor(cng_g_fs);
-        /* The preflight's child installed a filter, so this one failing is a
-         * policy that tells the two apart, or a resource running out -- and
-         * not a warning to print on the way into the guest. Without a monitor
-         * nothing intercepts: a rootfs that is not `/` runs against the host's
-         * own paths, -u reports the real identity, -l makes no hardlink and
-         * --shared-proc publishes nothing -- every one of them the thing the
-         * invocation asked for, and none of them delivered. It stops here
-         * instead, with the errno. */
-        if (mrc < 0) {
-            cng_dprintf(2,
-                        "arm64emu: --native: cannot install the seccomp monitor"
-                        " (errno %d) and nothing else would intercept the"
-                        " guest's syscalls: not entering it\n",
-                        -mrc);
-            return 1;
-        }
-
-        /* A host with no /dev/shm whose temp directories all failed the
-         * stand-in's checks (cng_dev_shm_init) leaves the guest without one,
-         * which it can run without — but its shm_open and sem_open then fail
-         * ENOENT, nowhere near the cause, which is the launcher's: an Android
-         * app that hands over its 0771 files directory as $TMPDIR, say. So
-         * this says which candidates were passed over and why. Only here,
-         * with the monitor in: without it the guest has the host's /dev,
-         * which is what it would have had anyway. */
-        const char *shm_why = cng_dev_shm_missing();
-        if (shm_why)
-            cng_dprintf(2,
-                        "arm64emu: warning: no temp directory can stand in for"
-                        " the /dev/shm this host lacks, so the guest has none"
-                        " (shm_open and sem_open fail)\n"
-                        "          %s%s\n"
-                        "          (point $TMPDIR at a directory nobody else"
-                        " can write: mode 0700, or sticky like 1777)\n",
-                        *shm_why ? "passed over: " : "no candidate is set",
-                        shm_why);
+     * The preflight's child installed a filter, so this one failing is a
+     * policy that tells the two apart, or a resource running out -- and not a
+     * warning to print on the way into the guest. Without a monitor nothing
+     * intercepts: a rootfs that is not `/` runs against the host's own paths,
+     * -u reports the real identity, -l makes no hardlink and --shared-proc
+     * publishes nothing. It stops here instead, with the errno. */
+    int mrc = cng_install_monitor(cng_g_fs);
+    if (mrc < 0) {
+        cng_dprintf(2,
+                    "arm64emu: --native: cannot install the seccomp monitor"
+                    " (errno %d) and nothing else would intercept the"
+                    " guest's syscalls: not entering it\n",
+                    -mrc);
+        return 1;
     }
+
+    /* A host with no /dev/shm whose temp directories all failed the stand-in's
+     * checks (cng_dev_shm_init) leaves the guest without one, which it can run
+     * without -- but its shm_open and sem_open then fail ENOENT, nowhere near
+     * the cause, which is the launcher's: an Android app that hands over its
+     * 0771 files directory as $TMPDIR, say. So this says which candidates were
+     * passed over and why. */
+    const char *shm_why = cng_dev_shm_missing();
+    if (shm_why)
+        cng_dprintf(2,
+                    "arm64emu: warning: no temp directory can stand in for"
+                    " the /dev/shm this host lacks, so the guest has none"
+                    " (shm_open and sem_open fail)\n"
+                    "          %s%s\n"
+                    "          (point $TMPDIR at a directory nobody else"
+                    " can write: mode 0700, or sticky like 1777)\n",
+                    *shm_why ? "passed over: " : "no candidate is set",
+                    shm_why);
 
     cng_enter(sp, entry);
 }

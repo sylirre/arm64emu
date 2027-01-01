@@ -162,6 +162,12 @@ strategies:
   app-data, which forbids `execve` but allows file-backed execute — the actual
   reason the tier is needed there). Doesn't defeat a true `noexec` mount.
 
+The monitor is installed over every rootfs, `/` with nothing bound included.
+That view has no path to translate, and used to go without one: its guest was
+told that its program was arm64emu (`/proc/self/exe`), had the host's `uname` and
+processes, and on Android died at the first call the app's own seccomp filter
+refuses, which is the monitor's to answer (M133).
+
 We probe anon exec memory right after installing the monitor and, if it's been
 revoked, switch to file-backed for subsequent loads (with a per-load fallback as
 a backstop). This single component also:
