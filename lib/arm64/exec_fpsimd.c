@@ -2135,14 +2135,19 @@ static double fop_d_raw(CPU *c, unsigned op, double n, double m, double d) {
             if (n == m) return __builtin_signbit(n) ? n : m;
             return n < m ? n : m;
         case FOP_MAXNM:
-            if (is_snan_d(n) || is_snan_d(m)) c->fpexc |= FPSR_IOC;
-            if (__builtin_isnan(n)) return m;
-            if (__builtin_isnan(m)) return n;
+            /* FPMaxNum: a quiet NaN gives way to the number beside it. Any
+             * other pair with a NaN in it is FMAX's to answer, a signaling
+             * one beside a number included: that NaN, quieted, and IOC. */
+            if (!is_snan_d(n) && !is_snan_d(m)) {
+                if (__builtin_isnan(n)) return m;
+                if (__builtin_isnan(m)) return n;
+            }
             return fop_d_raw(c, FOP_MAX, n, m, d);
         case FOP_MINNM:
-            if (is_snan_d(n) || is_snan_d(m)) c->fpexc |= FPSR_IOC;
-            if (__builtin_isnan(n)) return m;
-            if (__builtin_isnan(m)) return n;
+            if (!is_snan_d(n) && !is_snan_d(m)) {
+                if (__builtin_isnan(n)) return m;
+                if (__builtin_isnan(m)) return n;
+            }
             return fop_d_raw(c, FOP_MIN, n, m, d);
     }
     return 0.0;
@@ -2190,15 +2195,17 @@ static float fop_s_raw(CPU *c, unsigned op, float n, float m, float d) {
             }
             if (n == m) return __builtin_signbit(n) ? n : m;
             return n < m ? n : m;
-        case FOP_MAXNM:
-            if (is_snan_s(n) || is_snan_s(m)) c->fpexc |= FPSR_IOC;
-            if (__builtin_isnan(n)) return m;
-            if (__builtin_isnan(m)) return n;
+        case FOP_MAXNM:                                /* see fop_d_raw */
+            if (!is_snan_s(n) && !is_snan_s(m)) {
+                if (__builtin_isnan(n)) return m;
+                if (__builtin_isnan(m)) return n;
+            }
             return fop_s_raw(c, FOP_MAX, n, m, d);
         case FOP_MINNM:
-            if (is_snan_s(n) || is_snan_s(m)) c->fpexc |= FPSR_IOC;
-            if (__builtin_isnan(n)) return m;
-            if (__builtin_isnan(m)) return n;
+            if (!is_snan_s(n) && !is_snan_s(m)) {
+                if (__builtin_isnan(n)) return m;
+                if (__builtin_isnan(m)) return n;
+            }
             return fop_s_raw(c, FOP_MIN, n, m, d);
     }
     return 0.0f;
@@ -2804,24 +2811,27 @@ static void simd_across(CPU *c, u32 insn) {
     unsigned opc = BITS(16, 12), Rn = BITS(9, 5), Rd = BITS(4, 0);
 
     /* FP across (.4s): FMAXNMV/FMINNMV (opc 0x0c), FMAXV/FMINV (opc 0x0f);
-     * bit23=a selects min. Result is a scalar in s0. */
+     * bit23=a selects min. Result is a scalar in s0. Both halves are reduced
+     * first and then the two results, as the architecture has it: with a NaN
+     * among the lanes the order shows. */
     if (U == 1 && (opc == 0x0c || opc == 0x0f)) {
         unsigned a = BIT(23);
         unsigned fop = (opc == 0x0f) ? (a ? FOP_MIN : FOP_MAX) : (a ? FOP_MINNM : FOP_MAXNM);
-        float acc = vget_s(&c->v[Rn], 0);
-        for (unsigned i = 1; i < 4; i++) acc = fop_s(c, fop, acc, vget_s(&c->v[Rn], i), 0);
-        V128 r; r.d[0] = r.d[1] = 0; vset_s(&r, 0, acc); c->v[Rd] = r;
+        float lo = fop_s(c, fop, vget_s(&c->v[Rn], 0), vget_s(&c->v[Rn], 1), 0);
+        float hi = fop_s(c, fop, vget_s(&c->v[Rn], 2), vget_s(&c->v[Rn], 3), 0);
+        V128 r; r.d[0] = r.d[1] = 0; vset_s(&r, 0, fop_s(c, fop, lo, hi, 0)); c->v[Rd] = r;
         return;
     }
     /* FP across (FP16, .4h/.8h): same ops with U=0, sz(bit22)=0; result in h0. */
     if (U == 0 && BIT(22) == 0 && (opc == 0x0c || opc == 0x0f)) {
         unsigned a = BIT(23);
         unsigned fop = (opc == 0x0f) ? (a ? FOP_MIN : FOP_MAX) : (a ? FOP_MINNM : FOP_MAXNM);
+        double e[8];
         unsigned n = Q ? 8 : 4;
-        double acc = f16_to_f64(c, c->v[Rn].h[0]);
-        for (unsigned i = 1; i < n; i++)
-            acc = fop_d(c, fop, acc, f16_to_f64(c, c->v[Rn].h[i]), 0);
-        V128 r; r.d[0] = r.d[1] = 0; r.h[0] = f64_to_f16(c, acc); c->v[Rd] = r;
+        for (unsigned i = 0; i < n; i++) e[i] = f16_to_f64(c, c->v[Rn].h[i]);
+        while ((n >>= 1) != 0)
+            for (unsigned i = 0; i < n; i++) e[i] = fop_d(c, fop, e[2*i], e[2*i + 1], 0);
+        V128 r; r.d[0] = r.d[1] = 0; r.h[0] = f64_to_f16(c, e[0]); c->v[Rd] = r;
         return;
     }
 
