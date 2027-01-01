@@ -596,7 +596,14 @@ thread record and TLS from the stack we give them, while bionic carves only the
 record there and maps the rest (its TLS, a shadow call stack, an alternate
 stack), so each thread marks an address inside each of those -- its thread
 pointer, x18, the alternate stack bionic set -- and the sweep keeps the mapping
-a mark lies in with the guards that abut it. bionic also maps the files of
+a mark lies in with the guards that abut it. Everything else the sweep judges by
+the piece and not by the mapping: the kernel merges anonymous memory of one
+kind, whoever asked for it, and a mapping it shows can be the program's on one
+side and the monitor's, or the incoming program's stack, on the other. Such a
+one is given back but for what is not the program's (`cng_monitor_next`), and a
+vfork child's writes are looked for in it the same way; it used to be kept
+whole, and what the program had there was left to the next one, resident.
+bionic also maps the files of
 Android's system properties, each when it first looks up a property that is in
 it, and goes on reading them there: what it does for a thread looks some up now
 and then, when a mutex of its own is held or a line for the system's log is

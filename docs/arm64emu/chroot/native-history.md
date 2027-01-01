@@ -5865,7 +5865,8 @@ kernel 3.18 (Galaxy S7).
     thread does (`exec_leave`).
   - Fixture `execthr`, under both tiers as well.
   - Still so: a mapping of the program's that the kernel has merged with one of
-    the monitor's is kept whole, into the next program or for longer.
+    the monitor's is kept whole, into the next program or for longer (until
+    M134).
   - The suite with M130 to M132: no failure on the Zenfone 10, the Pixel 5 and
     the Galaxy S7.
 
@@ -5881,6 +5882,16 @@ kernel 3.18 (Galaxy S7).
     is slower there than on the bare kernel.
   - Two rows of M18 said that this view has no monitor, and say now that it has
     one; M7 asks for the program's path and the kernel's name there.
+
+- [x] **M134 — an exec that gives back merged memory**
+  - The exec sweep went by the mapping, and the kernel merges anonymous memory of
+    one kind: what a program had next to the exec's own copy of its arguments
+    went on into the next program, resident, and no-access reservations came to
+    some 250 MB of address space in a chain of thirty programs of bionic's. It
+    goes by the piece now (`cng_monitor_next`). So does a vfork child's look for
+    what it wrote: of memory that was merged with the monitor's, nothing came to
+    its parent.
+  - Test: `execmerge` (M6).
 
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 

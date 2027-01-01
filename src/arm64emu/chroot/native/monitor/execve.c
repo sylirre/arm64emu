@@ -1457,18 +1457,33 @@ void cng_exec_reap(void) {
 
 #define PROPS_MAX 64 /* property files per pass (sweep_props) */
 
-/* The host's libc's memory for a thread of ours is not the program's either
+/* What a walk shows as one mapping can be two owners'. The kernel merges
+ * anonymous memory of one kind with its neighbour's, and the monitor's tables,
+ * its scratch stacks, the incoming program's stack and heap are of the kind
+ * any program maps. A mapping with anything of ours in it used to be kept
+ * whole: what the outgoing program had next to it went on into the next
+ * program, and stayed for as long as the piece of ours did -- of a chain of
+ * bionic's programs every third found 8 MB resident that were another's, and
+ * the reservations of 30 came to 300 MB. So a mapping is given back piece by
+ * piece, all but what is ours (cng_monitor_next) or a generation's.
+ *
+ * The host's libc's memory for a thread of ours is not the program's either
  * (thread.c: bionic's thread mapping, shadow call stack and alternate stack),
- * and the thread marks an address inside each. The mapping a mark lies in is
- * kept, and so are the two either side of it when they abut, which is what
- * the libc's guard pages do: the libc unmaps all of it in one call when the
- * thread ends, and a guard given back meanwhile could be the next program's
- * by then. So a victim is held until the walk has seen what follows it. */
+ * and the thread marks an address inside each. How far it goes from there
+ * nobody says, so the mapping a mark lies in is kept whole, and of one either
+ * side that abuts it and allows no access, which is what the libc's guard pages
+ * are, as much as the widest of them (MARK_GUARD): the libc unmaps all of it in
+ * one call when the thread ends, and a guard given back meanwhile could be the
+ * next program's by then. So a victim is held until the walk has seen what
+ * follows it. */
+#define MARK_GUARD (16UL << 20) /* bionic's, around a shadow call stack */
+
 struct sweep_ctx {
     unsigned long sp;
     struct exec_range hit[SWEEP_MAX];
     int n;
     struct exec_range held; /* the last victim, until the next is seen */
+    int held_guard;         /* ...which allows no access */
     unsigned long mark_hi;  /* the end of a mapping kept for a mark, or 0 */
     struct exec_range prop[PROPS_MAX]; /* property files, by address */
     int nprop;
@@ -1500,43 +1515,85 @@ static int sweep_kernel_vma(const char *p) {
 }
 
 int cng_guest_mapping(unsigned long lo, unsigned long hi, const char *path) {
-    return !cng_thread_host_mark(lo, hi) && !sweep_kernel_vma(path) &&
-           !cng_hits_monitor(lo, hi - lo);
+    return !cng_thread_host_mark(lo, hi) && !sweep_kernel_vma(path);
 }
 
-static int sweep_seen(unsigned long lo, unsigned long hi, const char *path,
-                      void *ctx) {
+/* The held victim settled: 1 when the table has no room for it. */
+static int sweep_put(struct sweep_ctx *s) {
+    if (s->held.len && s->n == SWEEP_MAX)
+        return 1;
+    if (s->held.len)
+        s->hit[s->n++] = s->held;
+    s->held.len = 0;
+    return 0;
+}
+
+/* The first piece from `at` up that is to stay of the mapping [lo, hi): the
+ * monitor's, the incoming generation's, or one the reap still owes. */
+static int sweep_keeps(unsigned long lo, unsigned long hi, unsigned long at,
+                       unsigned long *from, unsigned long *to) {
+    int any = cng_monitor_next(lo, hi, at, from, to);
+    for (int i = 0; i < 2 * EXEC_GEN_MAX; i++) {
+        const struct exec_range *g =
+            i < EXEC_GEN_MAX ? &g_gen_live[i] : &g_gen_dead[i - EXEC_GEN_MAX];
+        unsigned long a = cng_page_down(g->lo), b = cng_page_up(g->lo + g->len);
+        if (!g->len || b <= at || a >= hi || (any && a >= *from))
+            continue;
+        *from = a;
+        *to = b;
+        any = 1;
+    }
+    return any;
+}
+
+static int sweep_seen(unsigned long lo, unsigned long hi, const char *perms,
+                      const char *path, void *ctx) {
     struct sweep_ctx *s = ctx;
     int mark = cng_thread_host_mark(lo, hi);
-    if (s->held.len) {
-        if (!mark || s->held.lo + s->held.len != lo) {
-            if (s->n == SWEEP_MAX)
-                return 1; /* full: unmap these and walk again */
-            s->hit[s->n++] = s->held;
-        }
-        s->held.len = 0; /* taken, or the guard below a mark */
-    }
-    int above = s->mark_hi == lo;
+    int guard = !strncmp(perms, "---p", 4);
+    if (mark && s->held.len && s->held_guard && s->held.lo + s->held.len == lo)
+        /* the guard below a mark */
+        s->held.len = s->held.len > MARK_GUARD ? s->held.len - MARK_GUARD : 0;
+    if (sweep_put(s))
+        return 1; /* full: unmap these and walk again */
+    int above = s->mark_hi == lo && guard;
     s->mark_hi = mark ? hi : 0;
-    if (mark || above)
-        return 0; /* a mark's mapping, or the guard above one */
-    if (s->sp >= lo && s->sp < hi)
-        return 0; /* the stack this call is standing on */
+    if (mark)
+        return 0;
+    if (above) { /* the guard above one */
+        if (hi - lo <= MARK_GUARD)
+            return 0;
+        lo += MARK_GUARD;
+    }
     if (sweep_kernel_vma(path))
         return 0;
-    if (cng_hits_monitor(lo, hi - lo))
+    unsigned long a, b;
+    /* The stack this call is standing on: ours as a rule, and then a piece
+     * like any other of ours. */
+    if (s->sp >= lo && s->sp < hi &&
+        !(cng_monitor_next(lo, hi, s->sp, &a, &b) && a <= s->sp))
         return 0;
-    struct exec_range r = {lo, hi - lo};
-    for (int i = 0; i < EXEC_GEN_MAX; i++)
-        if (range_overlap(&r, &g_gen_live[i]) || range_overlap(&r, &g_gen_dead[i]))
-            return 0; /* the incoming generation, or one the reap still owes */
     if (!strncmp(path, CNG_PROPS_DIR, sizeof CNG_PROPS_DIR - 1)) {
+        if (sweep_keeps(lo, hi, lo, &a, &b))
+            return 0;
         if (s->nprop == PROPS_MAX)
             return 1;
-        s->prop[s->nprop++] = r; /* the program's, or the libc's */
+        s->prop[s->nprop].lo = lo; /* the program's, or the libc's */
+        s->prop[s->nprop++].len = hi - lo;
         return 0;
     }
-    s->held = r;
+    for (unsigned long at = lo; at < hi;) {
+        int keeps = sweep_keeps(lo, hi, at, &a, &b);
+        unsigned long to = keeps ? a : hi;
+        if (to > at) {
+            if (sweep_put(s))
+                return 1;
+            s->held.lo = at;
+            s->held.len = to - at;
+            s->held_guard = guard;
+        }
+        at = keeps ? b : hi;
+    }
     return 0;
 }
 
@@ -1609,7 +1666,7 @@ static void exec_sweep(void) {
         s.n = s.nprop = 0;
         s.held.len = 0;
         s.mark_hi = 0;
-        int full = cng_maps_walk(sweep_seen, &s);
+        int full = cng_maps_walk_perms(sweep_seen, &s);
         if (full < 0)
             break; /* no maps: nothing is known, so nothing is unmapped */
         /* The last victim, which nothing followed; with the table full, the

@@ -559,6 +559,40 @@ else
 fi
 rm -rf "$ECM"
 
+# ...and memory of the program's that the kernel merged with some of the
+# monitor's, the exec's own copy of its arguments among them: a mapping with
+# anything of the monitor's in it was kept whole, and the program's part of it
+# was in the next one's address space, resident. The same mapping is where a
+# vfork child's writes did not reach its parent. Compared with a kernel, which
+# has nothing left and nothing missing.
+EMG=$(mktemp -d)
+if ! guest_xlate_ready "memory beside the monitor's"; then
+    :
+elif ! guest_cc_report "$EMG/execmerge" tests/arm64emu/chroot/native/guests/execmerge.c; then
+    :
+else
+    cng_dyn_binds
+    elf_has_interp "$EMG/execmerge" || GUEST_DYN_BINDS=
+    eg_k='of a vfork child'\''s: 0 missing|after the exec: 0 left|of a vfork child'\''s: 0 missing|'
+    # Where the merges fall is the host's address space layout's to say.
+    eg_bad=
+    for _ in 1 2 3 4; do
+        # shellcheck disable=SC2086  # $GUEST_DYN_BINDS is a deliberately split arg list
+        eg_g=$(ARM64EMU_EXEC_RECLAIM_FORCE=1 run_t 60 $GUEST_DYN_BINDS "$EMG" \
+            /execmerge 2>/dev/null | tr '\n' '|')
+        [ "$eg_g" = "$eg_k" ] || eg_bad=$eg_g.
+    done
+    if [ -z "$eg_bad" ]; then
+        pass=$((pass + 1))
+        printf '  ok   memory beside the monitor'\''s is the program'\''s: gone after an exec, shared with a vfork child\n'
+    else
+        fail=$((fail + 1))
+        printf '  FAIL memory of the program'\''s beside the monitor'\''s\n       kernel: %s\n       guest : %s\n' \
+            "$eg_k" "$eg_bad"
+    fi
+fi
+rm -rf "$EMG"
+
 # ...and the same chain with a guest whose OWN ld.so maps its libraries. That
 # memory is not the loader's and no recorded extent describes it, so it is the
 # half the sweep exists for — and the half that used to hurt. Measured on an

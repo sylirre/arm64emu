@@ -889,6 +889,42 @@ int cng_scr_hit(unsigned long lo, unsigned long hi) {
     return 0;
 }
 
+/* What is ours around a signal frame, whose own extent is the kernel's. One on
+ * an alternate stack has that stack, which the frame tells. Of any other it is
+ * as much as these of the mapping it is in: its siginfo and the entry's own use
+ * of the stack are below the ucontext, and the register state of a vector unit
+ * can be some 100 KB above it. */
+#define FRAME_BELOW (64UL * 1024)
+#define FRAME_ABOVE (256UL * 1024)
+
+int cng_scr_range(int i, unsigned long mlo, unsigned long mhi,
+                  unsigned long *lo, unsigned long *hi) {
+    if (i >= 2 * CNG_SCR_N)
+        return -1;
+    int k = i / 2;
+    if (!__atomic_load_n(&cng_scr[k].hi, __ATOMIC_ACQUIRE))
+        return 0;
+    if (!(i & 1)) {
+        *lo = cng_scr[k].lo - cng_page_size;
+        *hi = cng_scr[k].lo + CNG_SCR_SZ + cng_page_size;
+        return *lo < mhi && mlo < *hi;
+    }
+    const struct cng_ucontext *uc =
+        __atomic_load_n(&cng_scr[k].uc, __ATOMIC_ACQUIRE);
+    unsigned long f = (unsigned long)uc;
+    if (!f || f < mlo || f >= mhi)
+        return 0;
+    cng_stack_t alt;
+    *lo = f - mlo > FRAME_BELOW ? f - FRAME_BELOW : mlo;
+    *hi = mhi - f > FRAME_ABOVE ? f + FRAME_ABOVE : mhi;
+    if (cng_user_lookin(&alt, &uc->uc_stack, sizeof alt) == 0 &&
+        f - (unsigned long)alt.ss_sp < alt.ss_size) {
+        *lo = (unsigned long)alt.ss_sp;
+        *hi = *lo + alt.ss_size;
+    }
+    return 1;
+}
+
 /* Is `tid` still a thread of this process? tgkill with signal 0 does the
  * existence check and delivers nothing — one syscall, where a /proc read would
  * be several, and this runs inside the handler. */

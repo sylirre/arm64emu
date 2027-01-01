@@ -842,6 +842,11 @@ int cng_bounce_unwind(struct cng_ucontext *uc, int stop, int *owed, long *rval,
 /* Does [lo, hi) touch a scratch stack? Asked by the exec reclaim, which
  * must not give a slot back as if it were the outgoing program's. */
 int cng_scr_hit(unsigned long lo, unsigned long hi);
+/* The i-th range of theirs, a stack with its guards or the signal frame a
+ * dispatch on one is running for, that the mapping [mlo, mhi) has something of:
+ * 1, 0 where it has nothing, and -1 past the last. */
+int cng_scr_range(int i, unsigned long mlo, unsigned long mhi,
+                  unsigned long *lo, unsigned long *hi);
 
 /* Core SIGSYS logic: given the trapped signal context and
  * info, either translate+dispatch the guest syscall, or — when the trap is

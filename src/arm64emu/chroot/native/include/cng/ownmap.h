@@ -47,6 +47,17 @@ int cng_own_hit(unsigned long lo, unsigned long hi);
  * `len` that wraps the address space reaches its top, as in cng_hits_image. */
 int cng_hits_monitor(unsigned long addr, unsigned long len);
 
+/* The first piece from `at` up that is the monitor's, by the same account, of
+ * the mapping [lo, hi) `at` is in, and in whole pages: 1 with its bounds, which
+ * may reach past `at` and `hi`, or 0 when there is none.
+ *
+ * What /proc/self/maps shows as one mapping need not be one owner's: the
+ * kernel merges a mapping with its neighbour where both are anonymous memory
+ * of the same kind, whoever asked for each. So whoever goes by that file to
+ * tell the guest's memory from ours goes through a mapping piece by piece. */
+int cng_monitor_next(unsigned long lo, unsigned long hi, unsigned long at,
+                     unsigned long *from, unsigned long *to);
+
 /* Take the floor. Called once, from cng_run, immediately before the first guest
  * program is loaded — not merely before it runs, or the floor claims that
  * program's image and stack and goes on claiming those addresses after they are
@@ -86,8 +97,9 @@ int cng_maps_walk_perms(int (*fn)(unsigned long lo, unsigned long hi,
                                   void *ctx),
                         void *ctx);
 
-/* Is a mapping, as a walk reports it, one the running program made for itself:
- * not the monitor's, not the host's libc's, not the kernel's (execve.c)? */
+/* Can a mapping, as a walk reports it, hold memory the running program made for
+ * itself: not if it is the kernel's, or the host's libc's for a thread of ours
+ * (execve.c). What in it is the monitor's cng_monitor_next says. */
 int cng_guest_mapping(unsigned long lo, unsigned long hi, const char *path);
 
 #endif /* CNG_OWNMAP_H */

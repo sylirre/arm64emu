@@ -218,19 +218,13 @@ static int vf_private(unsigned long lo, unsigned long hi, const char *perms,
     return s->gone || hi >= s->b->sp + s->b->snap;
 }
 
-static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
-                   const char *path, void *ctx) {
-    struct vf_scan *s = ctx;
-    if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p')
-        return 0;
+static int vf_range(struct vf_scan *s, unsigned long lo, unsigned long hi) {
     unsigned long bottom = lo;
     if (s->b->sp >= lo && s->b->sp < hi) {
         /* The parent's stack, from its stack pointer: the first page in part. */
         unsigned long next = cng_page_down(s->b->sp) + cng_page_size;
         vf_send(s, s->b->sp, next - s->b->sp);
         lo = next;
-    } else if (!cng_guest_mapping(lo, hi, path)) {
-        return 0;
     }
     unsigned long pg = cng_page_size;
     u64 e[256];
@@ -257,6 +251,28 @@ static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
                 (PM_PRESENT | PM_ALONE))
                 vf_send(s, at + i * pg, pg);
         at += n * pg;
+    }
+    return s->gone;
+}
+
+/* One mapping: all of it but what in it is the monitor's, which the kernel may
+ * have merged with the guest's (ownmap.h, cng_monitor_next). */
+static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
+                   const char *path, void *ctx) {
+    struct vf_scan *s = ctx;
+    if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p')
+        return 0;
+    if (s->b->sp >= lo && s->b->sp < hi)
+        return vf_range(s, lo, hi);
+    if (!cng_guest_mapping(lo, hi, path))
+        return 0;
+    for (unsigned long at = lo; at < hi && !s->gone;) {
+        unsigned long a, b;
+        int ours = cng_monitor_next(lo, hi, at, &a, &b);
+        unsigned long to = ours ? a : hi;
+        if (to > at && vf_range(s, at, to))
+            break;
+        at = ours ? b : hi;
     }
     return s->gone;
 }
