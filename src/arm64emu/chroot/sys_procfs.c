@@ -1469,12 +1469,13 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
     /* The rewritten lines (TracerPid, Seccomp, the signal masks) change over a
      * process's life, so a re-read must go back to the host file. The tid the
      * open resolved names it directly -- /proc/<tid> works for a non-leader
-     * thread too -- so no spelling of the original path has to be kept. */
+     * thread too -- so no spelling of the original path has to be kept. Once
+     * the process is gone every read from the start is ESRCH, as of the
+     * kernel's file, so its row stays. */
     case PF_STATUS: {
         char path[64];
         snprintf(path, sizeof path, "/proc/%d/status", (int)m->pf_fds[i].pid);
-        if (put_status(fd, m, path, m->pf_fds[i].self, NULL) < 0)
-            m->pf_fds[i] = m->pf_fds[--m->pf_fds_count];   /* process is gone */
+        if (put_status(fd, m, path, m->pf_fds[i].self, NULL) == -1) gone = -ESRCH;
         break;
     }
     /* As PF_STATUS: what these say changes as the process runs, the figures
@@ -1497,13 +1498,15 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
             as_meminfo(&m->as, &lm);
             if (lm.rss_ok) mi = &lm;
         } else if (!proctab_mem_get(tgid, &pm)) {
-            break;                       /* gone: so is what it said */
+            /* No process, or one that has published nothing so far. */
+            if (!proctab_has(tgid)) gone = -ESRCH;
+            break;
         }
         int st = m->pf_fds[i].kind == PF_STATM
                      ? put_statm(fd, m, &pm, mi, path)
                      : put_pidstat(fd, m, &pm, mi, self, self ? 0 : tgid,
                                    path, NULL);
-        if (st < 0) m->pf_fds[i] = m->pf_fds[--m->pf_fds_count];
+        if (st == -1) gone = -ESRCH;
         break;
     }
     /* The task's personality now: a personality() since the open shows. */

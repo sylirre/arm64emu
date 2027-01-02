@@ -2203,7 +2203,9 @@ then make the consequences the caller depends on true:
   split every other cross-process `/proc` file makes. What these lines say
   changes as a process runs, so `status` is refreshed on `lseek(0)`+reread like
   the time-varying files above — as are `statm` and `stat`, every number in
-  which moves. `/proc/self/fd/N` open/stat stays
+  which moves. Once the process is gone such a read is `ESRCH`, as of the
+  kernel's own files (it used to come back empty;
+  `tests/arm64emu/chroot/fixtures/statmem.c`). `/proc/self/fd/N` open/stat stays
   host-passthrough deliberately: host fd == guest fd, and reopen semantics
   (including O_TMPFILE publishing) must keep working. When the host *refuses*
   the re-open of one of the process's own fds — Android denies it for memfds,
