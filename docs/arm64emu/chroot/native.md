@@ -981,6 +981,17 @@ frame has state that cannot be put back from user space (ZA, POE, a guarded
 control stack), or the host has no `restart_syscall` -- `arm64emu chroot` is
 one, asked at the start --, the call is made again with its whole time.
 
+A call that is put back at its svc is not being made until the thread gets
+there, and something may come first: an `INTERRUPT` or a signal right behind a
+`SEIZE`, whose tracer is told of the attach while the kick's handler still runs;
+a signal sent in a stop, or behind one that the tracer suppressed. The kernel's
+task is in its call all that while, and the call is cut short. So the thread
+keeps what was put back (`pt_back_set`), until it enters the kernel again, and a
+stop or a signal that finds the frame there settles that call by the kernel's
+rules (`pt_back_cut`): `EINTR` for an `epoll_pwait`, and for a `ppoll` under a
+handler, where the call would have been made, whole, after the stop or the
+handler.
+
 Not as on a kernel: an `epoll_pwait` the guest makes natively under a `SEIZE`
 that asks for no stop starts over with its whole timeout, which no kernel call
 says the rest of; and where that file cannot be read -- under `arm64emu chroot`

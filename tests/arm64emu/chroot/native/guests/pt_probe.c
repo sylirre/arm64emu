@@ -26,6 +26,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <sys/auxv.h>
 #include <sys/epoll.h>
@@ -3815,6 +3816,146 @@ static int sl_all(int tracee) {
     return 0;
 }
 
+/* ---- what comes right behind a SEIZE ----
+ *
+ * A SEIZE leaves the tracee asleep in its call, and what its tracer does next
+ * finds it there, however soon that is. The emulation's attach takes the thread
+ * out of the call for a moment, to be made again, and what came in that moment
+ * found no call to cut short: it was made after that, and slept its whole time
+ * again, or for good.
+ *
+ * The moment is made to last: both are on one CPU, and the tracee has it only
+ * when nobody else wants it (SCHED_IDLE), so the tracer runs from when it is
+ * told of the attach to its next wait. Nothing here goes by time: each call
+ * waits for a byte on a pipe, which is written once what was to cut it short is
+ * over, or (1) before.
+ *
+ * And the same one stop later, of a tracee asleep in its call again: a signal
+ * sent it in the INTERRUPT's stop (6), or behind one that its tracer keeps from
+ * it (7), finds it in the call as well. */
+enum { SN_EPOLL, SN_PPOLL, SN_PSELECT, SN_READ, SN_N };
+static const char *const sn_name[SN_N] = {"epoll_pwait", "ppoll", "pselect6",
+                                          "read"};
+enum { SN_INTR, SN_READY, SN_HANDLER, SN_RESTART, SN_KEPT, SN_BOTH, SN_LATER,
+       SN_TWO, SN_HOWS };
+static const char *const sn_how[SN_HOWS] = {
+    "INTERRUPT", "a byte and INTERRUPT", "a signal",
+    "a signal, SA_RESTART", "a signal its tracer keeps",
+    "INTERRUPT and a signal", "asleep again, INTERRUPT and a signal",
+    "asleep again, a signal its tracer keeps and one more"};
+
+static int sn_call(int c, int fd) {
+    struct epoll_event ev = {.events = EPOLLIN};
+    struct pollfd p = {fd, POLLIN, 0};
+    fd_set rd;
+    char b;
+    int ep = epoll_create1(0);
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+    FD_ZERO(&rd);
+    FD_SET(fd, &rd);
+    switch (c) {
+    case SN_EPOLL:
+        return (int)syscall(SYS_epoll_pwait, ep, &ev, 1, -1, NULL, 8);
+    case SN_PPOLL:
+        return (int)syscall(SYS_ppoll, &p, 1, NULL, NULL, 8);
+    case SN_PSELECT:
+        return (int)syscall(SYS_pselect6, fd + 1, &rd, NULL, NULL, NULL, NULL);
+    default:
+        return (int)syscall(SYS_read, fd, &b, 1);
+    }
+}
+
+/* Asleep, and so in its call: nothing before it sleeps. */
+static void sn_asleep(pid_t pid) {
+    char path[64], b[256];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    for (int i = 0, seen = 0; i < 5000 && seen < 3; i++) {
+        int fd = open(path, O_RDONLY);
+        ssize_t n = read(fd, b, sizeof b - 1);
+        close(fd);
+        b[n > 0 ? n : 0] = 0;
+        char *p = strrchr(b, ')');
+        seen = p && p[1] == ' ' && p[2] == 'S' ? seen + 1 : 0;
+        usleep(2000);
+    }
+}
+
+static void sn_leg(int c, int how) {
+    int in[2], said[2], st = 0;
+    char b[64];
+    if (pipe(in) != 0 || pipe(said) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction sa;
+        struct sched_param sp = {0};
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = sl_usr1;
+        sa.sa_flags = how == SN_RESTART ? SA_RESTART : 0;
+        sigaction(SIGUSR1, &sa, NULL);
+        sigaction(SIGUSR2, &sa, NULL);
+        sched_setscheduler(0, 5 /*SCHED_IDLE*/, &sp);
+        if (write(said[1], "!", 1) != 1)
+            _exit(1);
+        int r = sn_call(c, in[0]);
+        int n = snprintf(b, sizeof b, "%s", r == 1           ? "its answer"
+                                            : errno == EINTR ? "EINTR"
+                                                             : "another answer");
+        _exit(write(said[1], b, (size_t)n) == n ? 7 : 1);
+    }
+    close(said[1]);
+    if (read(said[0], b, 1) != 1)
+        return;
+    sn_asleep(pid);
+    printf("%s, then %s:", sn_name[c], sn_how[how]);
+    if (ptrace(PTRACE_SEIZE, pid, 0, 0) != 0)
+        printf(" seize failed %d", errno);
+    if (how == SN_READY && write(in[1], "x", 1) != 1)
+        return;
+    if (how >= SN_LATER)
+        sn_asleep(pid);
+    if (how == SN_HANDLER || how == SN_RESTART || how == SN_KEPT ||
+        how == SN_TWO)
+        kill(pid, SIGUSR1);
+    else
+        ptrace(PTRACE_INTERRUPT, pid, 0, 0);
+    for (int i = 0; i < (how >= SN_BOTH ? 2 : 1); i++) {
+        struct uregs r;
+        if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st))
+            break;
+        int sig = WSTOPSIG(st);
+        printf(" stop %d%s,", sig,
+               getregs(pid, &r) == 0 && R_RET(r) == -EINTR ? " past it" : "");
+        if (how >= SN_BOTH && i == 0)
+            kill(pid, SIGUSR2);
+        int keep = sig == SIGTRAP || how == SN_KEPT || (how == SN_TWO && !i);
+        ptrace(PTRACE_CONT, pid, 0, (void *)(long)(keep ? 0 : sig));
+    }
+    if (how != SN_READY && write(in[1], "x", 1) != 1)
+        return;
+    while (waitpid(pid, &st, 0) == pid && WIFSTOPPED(st))
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    ssize_t n = read(said[0], b, sizeof b - 1);
+    b[n > 0 ? n : 0] = 0;
+    printf(" %s, exit %d\n", b, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    close(in[0]);
+    close(in[1]);
+    close(said[0]);
+}
+
+static int sc_seizenext(void) {
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(sched_getcpu(), &one);
+    sched_setaffinity(0, sizeof one, &one);
+    for (int how = 0; how < SN_HOWS; how++)
+        for (int c = 0; c < SN_N; c++) {
+            sn_leg(c, how);
+            fflush(stdout);
+        }
+    return 0;
+}
+
 static int sc_clonethr(const char *self) {
     signal(SIGALRM, ss_alarm);
     alarm(40);
@@ -4201,6 +4342,8 @@ int main(int argc, char **argv) {
         return sl_all(0);
     if (!strcmp(s, "sleepcut"))
         return sl_all(1);
+    if (!strcmp(s, "seizenext"))
+        return sc_seizenext();
     if (!strcmp(s, "handlers"))
         return sc_handlers();
     if (!strcmp(s, "clonethr"))

@@ -161,7 +161,8 @@ struct pt_link {
     /* The call the tracee sat in, natively, when an attach was asked: the
      * tracer reads it from /proc before the kick (pt_attach_blocked), and
      * the tracee's handler of the kick makes it again where the kick cut it
-     * short (cng_pt_attach_rewind). bc_on is written last, released. */
+     * short (cng_pt_attach_rewind). bc_on is written last, released: 1, and 2
+     * once the handler has looked for the call. */
     u32 bc_on;
     s32 bc_nr;
     u64 bc_args[6], bc_sp, bc_pc;
@@ -255,6 +256,11 @@ struct pt_self {
     u64 rs_svc;
     s64 rs_code;
     int rs_live; /* the kernel still has what to restart (pt_again) */
+    /* A call cut short that is at its svc, to be made again, and has not been
+     * yet (pt_back_cut): its number, its arguments, its place. */
+    int back_on;
+    s32 back_nr;
+    u64 back_svc, back_sp, back_args[6];
     /* Signals that reached a dispatch running from guest context, put off
      * until the call is over (cng_pt_signal_frame, cng_pt_dispatch_end):
      * the kernel stops for them on the way back to user space, after the
@@ -2006,6 +2012,7 @@ int cng_pt_syscall_entry(struct cng_uregs *r, long *nr_out) {
     s->traps++;
     s->keep = 0;
     s->rs_on = 0;
+    s->back_on = 0;
     s->in_call = 1;
     s->call_nr = nr;
     s->entry_seen = s->armed;
@@ -2814,6 +2821,9 @@ cut:
 }
 
 static long pt_at_svc_code(long nr, const u64 *a, int rst);
+static int pt_call_back(const struct pt_link *e, const struct cng_uregs *r);
+static void pt_back_set(struct pt_self *s, const struct cng_uregs *r);
+static long pt_back_cut(struct pt_self *s, struct cng_uregs *r, int rst);
 static void pt_again(struct cng_ucontext *uc, u64 svc, int how);
 
 /* Take the stops, with the thread wherever the kick found it (see above). */
@@ -2840,6 +2850,7 @@ static void pt_kick_stops(struct pt_self *s, struct cng_ucontext *uc,
     int owed = 0;
     long rval = 0, nr = 0;
     unsigned long long ox = 0;
+    u64 svc = 0;
     int how = cng_bounce_unwind(uc, 1, &owed, &rval, &nr, &ox);
     if (how == CNG_UNWIND_NONE) {
         struct cng_gframe *gf;
@@ -2848,6 +2859,7 @@ static void pt_kick_stops(struct pt_self *s, struct cng_ucontext *uc,
             pt_inflight_stop(s, uc, gf, attach, intr, ss, sd);
             return;
         }
+        pt_back_cut(s, r, 1);
     } else {
         /* A bounced call the kick cut short: undone, or come back EINTR --
          * what the kernel's restart code turns into with a handler (ours),
@@ -2859,11 +2871,11 @@ static void pt_kick_stops(struct pt_self *s, struct cng_ucontext *uc,
          * EINTR. A sleep cut by a stop came back EINTR here, its tracee's
          * program with it. */
         if (how == CNG_UNWIND_UNDONE || rval == -EINTR) {
-            u64 svc = how == CNG_UNWIND_UNDONE ? r->pc : r->pc - 4;
             u64 a[6];
             for (int i = 0; i < 6; i++)
                 a[i] = r->x[i];
             a[0] = ox;
+            svc = how == CNG_UNWIND_UNDONE ? r->pc : r->pc - 4;
             if (how == CNG_UNWIND_UNDONE && rval == -516)
                 pt_again(uc, svc, 0); /* for what is left of it, after */
             long code = how == CNG_UNWIND_UNDONE && rval != -514 && rval != -516
@@ -2888,6 +2900,8 @@ static void pt_kick_stops(struct pt_self *s, struct cng_ucontext *uc,
     s->regs = r;
     s->uc = uc;
     pt_kick_take(s, r, attach, intr, ss, sd);
+    if (how == CNG_UNWIND_UNDONE && s->active && r->pc == svc)
+        pt_back_set(s, r); /* for a signal sent it in the stop, say */
 }
 
 void cng_pt_service_kick(struct cng_ucontext *uc) {
@@ -2938,6 +2952,10 @@ void cng_pt_service_kick(struct cng_ucontext *uc) {
          * reads NT_PRFPREG from each, got EINVAL for all of them. */
         s->regs = r;
         s->uc = uc;
+        s->back_on = 0;
+        if (__atomic_exchange_n(&e->bc_on, 0, __ATOMIC_ACQ_REL) &&
+            pt_call_back(e, r))
+            pt_back_set(s, r);
         cng_pt_arm_tracee();
         pt_traced_inc();
         /* Adopted, our catchers in: the tracer's ptrace() may return
@@ -3194,6 +3212,69 @@ void cng_pt_restart_arm(u64 svc, long code) {
         pt_restart_set(s, svc, code);
 }
 
+/* ---- a call put back, and not made again yet ----
+ *
+ * A call that is cut short and restarted is over for the kernel only once the
+ * task is in user space again, and that is one pass through its signal code: a
+ * signal that is there when a stop ends, or behind one that came to nothing,
+ * still finds the task in the call. And a SEIZE stops nothing: it leaves the
+ * task asleep in its call, for whatever comes next to find it there.
+ *
+ * Here each of these is a handler of its own. Between two of them the call is
+ * at its svc, to be made again, and the second found no call to cut short: it
+ * was made after that one's stop or handler, as if it had come a moment later.
+ * An epoll_pwait that an INTERRUPT right behind the SEIZE was to end with
+ * EINTR slept its whole time again, and a ppoll went on behind the signal that
+ * was sent to end it, for good where it had no time. Right behind a SEIZE that
+ * takes a busy machine: the tracer is told of the attach as the thread leaves
+ * the handler.
+ *
+ * So the thread is taken to be in the call still, from where it is put back
+ * until it enters the kernel again (cng_pt_syscall_entry: a tracee's every
+ * call is trapped), for as long as the frame shows that call. */
+static void pt_back_set(struct pt_self *s, const struct cng_uregs *r) {
+    s->back_on = 1;
+    s->back_nr = (s32)r->x[8];
+    s->back_svc = r->pc;
+    s->back_sp = r->sp;
+    for (int i = 0; i < 6; i++)
+        s->back_args[i] = r->x[i];
+}
+
+/* The call of an attach: the frame is at the svc of the one the tracer read
+ * the task to be blocked in, with its arguments, whether we put it there
+ * (cng_pt_attach_rewind) or the kernel did. The guest's own, that is, and none
+ * of the host's code. */
+static int pt_call_back(const struct pt_link *e, const struct cng_uregs *r) {
+    if (r->pc + 4 != e->bc_pc || r->sp != e->bc_sp ||
+        (s32)r->x[8] != e->bc_nr || cng_seccomp_host_pc((unsigned long)r->pc))
+        return 0;
+    for (int i = 0; i < 6; i++)
+        if (r->x[i] != e->bc_args[i])
+            return 0;
+    return 1;
+}
+
+/* A stop or a signal finds it there: what the kernel's call comes back with,
+ * 0 when there is no such call. One that is not to be made again is over with
+ * EINTR, the frame past it; any other is left at its svc. `rst` as for
+ * pt_at_svc_code. */
+static long pt_back_cut(struct pt_self *s, struct cng_uregs *r, int rst) {
+    if (!s->back_on || r->pc != s->back_svc || r->sp != s->back_sp ||
+        (s32)r->x[8] != s->back_nr)
+        return 0;
+    for (int i = 0; i < 6; i++)
+        if (r->x[i] != s->back_args[i])
+            return 0;
+    long code = pt_at_svc_code(s->back_nr, s->back_args, rst);
+    if (!pt_rcode_restarts(code)) {
+        s->back_on = 0;
+        r->pc += 4;
+        r->x[0] = (u64)(s64)-EINTR;
+    }
+    return code;
+}
+
 /* Held back: pending again, blocked by the frame's mask until it is let go. */
 static void pt_hold(struct cng_gframe *gf, struct cng_ucontext *uc, int sig,
                     const cng_siginfo_t *si) {
@@ -3201,6 +3282,12 @@ static void pt_hold(struct cng_gframe *gf, struct cng_ucontext *uc, int sig,
     unsigned long bit = 1UL << (sig - 1);
     uc->uc_sigmask.sig[0] |= bit;
     gf->held |= bit;
+}
+
+/* A fault of the thread's own, and no signal anybody sent. */
+static int pt_sig_fault(int sig, const cng_siginfo_t *si) {
+    return si->si_code > 0 && (sig == 4 || sig == 5 || sig == 7 || sig == 8 ||
+                               sig == 11);
 }
 
 /* The guest's call cut short: dropped, its result never the guest's, with
@@ -3276,14 +3363,20 @@ int cng_pt_signal_frame(struct cng_ucontext *uc, int sig,
     }
     struct cng_gframe *gf;
     if (r->pc < cng_image_lo() || r->pc >= cng_image_hi() ||
-        !(gf = cng_gframe_cur()))
+        !(gf = cng_gframe_cur())) {
+        /* The guest's own code, which a fault is of; any other signal may
+         * find it in a call that was put back. */
+        long code = pt_sig_fault(sig, si)
+                        ? 0
+                        : pt_back_cut(s, r, cng_pt_sig_sa_restart(sig));
+        if (pt_rcode_restarts(code))
+            pt_restart_set(s, r->pc, code);
         return 0;
+    }
     /* SIGSYS can be neither blocked nor held: a seccomp trap meeting it
      * masked force-kills. Nor can a fault of our own, which would only
      * fault again. Taken where they land, as before. */
-    if (sig == CNG_SIGSYS ||
-        (si->si_code > 0 && (sig == 4 || sig == 5 || sig == 7 || sig == 8 ||
-                             sig == 11)))
+    if (sig == CNG_SIGSYS || pt_sig_fault(sig, si))
         return 0;
     int at_svc = pt_gate_svc(r->pc);
     if (r->pc == (u64)cng_pt_unhold_ret) {
@@ -3387,9 +3480,12 @@ void cng_pt_restart_settle(struct cng_ucontext *uc, int handler,
     if (!restart) {
         r->pc += 4;
         r->x[0] = (u64)(s64)-EINTR;
-    } else if (s->rs_live) {
-        pt_again(uc, r->pc, 0);
+        return;
     }
+    if (!handler)
+        pt_back_set(s, r); /* for the next signal, if there is one */
+    if (s->rs_live)
+        pt_again(uc, r->pc, 0);
 }
 
 /* A stop signal's default action, taken by a traced thread through its
@@ -3565,7 +3661,10 @@ static int pt_cut_at_svc(const struct cng_uregs *r) {
  * blocked in before its kick (pt_attach_blocked): number, arguments, stack and
  * place. Asked once: the record is that attach's. */
 static int pt_blocked_in(struct pt_link *e, const struct cng_uregs *r) {
-    if (!e || !__atomic_exchange_n(&e->bc_on, 0, __ATOMIC_ACQ_REL) ||
+    u32 one = 1;
+    if (!e ||
+        !__atomic_compare_exchange_n(&e->bc_on, &one, 2, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_RELAXED) ||
         r->pc != e->bc_pc || r->sp != e->bc_sp || (s32)r->x[8] != e->bc_nr)
         return 0;
     for (int i = 1; i < 6; i++)
@@ -3621,7 +3720,7 @@ int cng_pt_attach_rewind(struct cng_ucontext *uc) {
         return 0; /* an ATTACH's SIGSTOP ends what is never restarted */
     }
     for (int i = 0; i < 6; i++)
-        r->x[i] = a[i];
+        r->x[i] = e->bc_args[i] = a[i]; /* (for pt_call_back) */
     r->pc -= 4;
     return 1;
 }

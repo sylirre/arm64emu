@@ -6000,6 +6000,26 @@ kernel 3.18 (Galaxy S7).
     under the emulator, which keeps the kernel's rule about tagged addresses; the
     last two bugs show on a kernel only.
 
+- [x] **M138 — a call put back is a call the thread is in**
+  - CI, once: an `epoll_pwait` whose tracer made a `SEIZE` and an `INTERRUPT` at
+    once slept its whole time again, where a kernel's is `EINTR` (`sleepcut`).
+    The attach's kick cuts the call short and puts it back at its svc; the
+    tracer is told of the attach before the handler is over, and on a busy
+    machine the `INTERRUPT` is there before the call is made again. The stop
+    found no call to cut short, and the call was made after it. Since M134.
+  - A signal in that moment was the same, and worse: its handler ran, and the
+    `ppoll`, `pselect6` or `read` it was sent to end went on behind it, for good
+    where it had no time.
+  - So it was without an attach, each time: a signal sent a tracee in the stop
+    of an `INTERRUPT`, or one behind a signal that the tracer suppressed, came
+    after the call, not in it. The kernel takes all of them in one pass through
+    its signal code.
+  - The thread keeps the call that was put back until it enters the kernel
+    again, and what comes first settles it (`pt_back_cut`).
+  - Scenario `seizenext` of `pt_probe` (M18), 32 cases, of which 19 were not the
+    kernel's before. It makes the moment last: both on one CPU, which the tracee
+    has only when the tracer does not want it (`SCHED_IDLE`).
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes
