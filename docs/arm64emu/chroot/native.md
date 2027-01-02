@@ -617,7 +617,10 @@ kind, whoever asked for it, and a mapping it shows can be the program's on one
 side and the monitor's, or the incoming program's stack, on the other. Such a
 one is given back but for what is not the program's (`cng_monitor_next`), and a
 vfork child's writes are looked for in it the same way; it used to be kept
-whole, and what the program had there was left to the next one, resident.
+whole, and what the program had there was left to the next one, resident. All
+of our image is ours, from its first byte to its last, since the gaps the kernel
+leaves between its segments are closed before the first program is loaded
+(`image_close`): the next to ask for as little memory was given it there.
 bionic also maps the files of
 Android's system properties, each when it first looks up a property that is in
 it, and goes on reading them there: what it does for a thread looks some up now

@@ -62,7 +62,8 @@ int cng_monitor_next(unsigned long lo, unsigned long hi, unsigned long at,
  * program is loaded — not merely before it runs, or the floor claims that
  * program's image and stack and goes on claiming those addresses after they are
  * given back. Until it is called the reclaim stays disarmed, which is the safe
- * direction. */
+ * direction. The gaps between our image's segments are closed first, so that
+ * all of [cng_image_lo, cng_image_hi) is ours indeed. */
 void cng_own_floor(void);
 
 /* The files Android keeps its system properties in, which bionic maps

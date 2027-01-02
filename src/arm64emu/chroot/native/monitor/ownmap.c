@@ -335,8 +335,49 @@ static int floor_seen(unsigned long lo, unsigned long hi, const char *perms,
     return 0;
 }
 
+/* [at, at+len) kept from everybody, where it is free: 1 if it was. A kernel
+ * before 4.17 takes the address for a wish, and gives another. */
+static int image_hold(unsigned long at, unsigned long len) {
+    void *p = sys_mmap((void *)at, len, CNG_PROT_NONE,
+                       CNG_MAP_PRIVATE | CNG_MAP_ANONYMOUS |
+                           CNG_MAP_FIXED_NOREPLACE,
+                       -1, 0);
+    if (p == CNG_MAP_FAILED || cng_is_err((long)p))
+        return 0;
+    if ((unsigned long)p == at)
+        return 1;
+    sys_munmap(p, len);
+    return 0;
+}
+
+/* What is between the segments of our image, closed. They are as far apart as
+ * the largest page a host can have, 64 KB, and the kernel, which maps the
+ * program where no loader does, leaves that free and gives it to whoever asks
+ * next for so little. That was the guest: by every account here it had memory
+ * of ours then, of which a vfork child's writes were not carried to its parent
+ * and nothing was given back at an exec. Where the libc has a mapping in there
+ * already, the rest goes page by page. */
+static void image_close(void) {
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)(const void *)__ehdr_start;
+    const Elf64_Phdr *ph =
+        (const Elf64_Phdr *)(const void *)(__ehdr_start + eh->e_phoff);
+    unsigned long bias = 0, end = 0;
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD)
+            continue;
+        if (!end)
+            bias = cng_image_lo() - cng_page_down(ph[i].p_vaddr);
+        unsigned long lo = cng_page_down(bias + ph[i].p_vaddr);
+        if (end && end < lo && !image_hold(end, lo - end))
+            for (unsigned long at = end; at < lo; at += cng_page_size)
+                image_hold(at, cng_page_size);
+        end = cng_page_up(bias + ph[i].p_vaddr + ph[i].p_memsz);
+    }
+}
+
 void cng_own_floor(void) {
     unsigned long last[2] = {0, 0};
+    image_close();
     if (cng_maps_walk_perms(floor_seen, last) != 0) {
         own_lose(); /* an incomplete floor is not a floor */
         return;
