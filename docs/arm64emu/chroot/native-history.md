@@ -5963,6 +5963,43 @@ kernel 3.18 (Galaxy S7).
     `vmreport` has two known differences fewer. `proctitle` told the kernel's
     record from ours by this very field, and goes by `mmap` of the file now.
 
+- [x] **M137 — programs started from a thread with a signal stack**
+  - Termux's gdb under `--native /` died of SIGBUS before its first line, and its
+    clang could start no linker. Both take their alternate signal stack from
+    `malloc`, and the kernel puts the frame of our `SIGSYS` there.
+  - A vfork's parent sleeps in that handler. The child's calls are trapped onto
+    the same stack, and the pages it had written to, its own frames among them,
+    were stored over the parent's: it went on at the child's last call, with the
+    child's registers. The frame was to be left out, but by an address with
+    bionic's tag in it, which is in no mapping of `/proc/self/maps`; and for a
+    signal stack on the thread's own stack nobody asked. Since M125,
+    whose vfork it is. The parent leaves its frame out now, by the byte, as it does the
+    rseq area (`monitor/vfork.c`).
+  - An execve returns through the old program's frame. The sweep gave that memory
+    back, for the same tag, and the kernel takes no frame at a tagged address
+    once the exec has turned the tagged-address ABI off: SIGSEGV before the new
+    program's first instruction, of every program started. The address is
+    compared without the tag, and the handler's exit drops it where the ABI is
+    off (`leave_by_frame`), in the record of an SME matrix behind the frame too.
+  - Found with the test: what a vfork child wrote beside a signal stack, in the
+    pages it begins and ends in, was lost, and so was what it wrote below one
+    whose handler had called `vfork`; and the exec of a thread with no scratch
+    slot (the 257th that lives) gave its own frame back wherever that was.
+  - A vfork of such a thread died on a real kernel, signal stack or none
+    ("stack corruption detected"): its handler is on a stack mapped for the one
+    call, which the child, with one of its own at the same address, took for the
+    program's memory and had stored over the one the parent was storing from.
+    The parent leaves out the stack it is on (`vf_standing`).
+  - And on a real kernel a program had memory in the middle of our image. Its
+    segments are 64 KB apart, and what is between them the kernel gives to
+    whoever asks for so little; by every account of ours it was the monitor's,
+    so a vfork child's writes to it were lost and no exec gave it back. The gaps
+    are closed before the first program is loaded (`monitor/ownmap.c`,
+    `image_close`).
+  - Fixture `altstack` (M8): 49 cases, of which 25 of the first 44 were wrong
+    under the emulator, which keeps the kernel's rule about tagged addresses; the
+    last two bugs show on a kernel only.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

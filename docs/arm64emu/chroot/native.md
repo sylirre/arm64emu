@@ -617,13 +617,19 @@ kind, whoever asked for it, and a mapping it shows can be the program's on one
 side and the monitor's, or the incoming program's stack, on the other. Such a
 one is given back but for what is not the program's (`cng_monitor_next`), and a
 vfork child's writes are looked for in it the same way; it used to be kept
-whole, and what the program had there was left to the next one, resident. All
-of our image is ours, from its first byte to its last, since the gaps the kernel
-leaves between its segments are closed before the first program is loaded
-(`image_close`): the next to ask for as little memory was given it there.
-bionic also maps the files of
-Android's system properties, each when it first looks up a property that is in
-it, and goes on reading them there: what it does for a thread looks some up now
+whole, and what the program had there was left to the next one, resident. The
+frame an exec returns through is in the old program's memory, on its signal
+stack if it has one, and the sweep leaves that (`g_exec_frame` where the thread
+has no scratch slot to tell). Such an address can have a tag in its top byte, as
+all of bionic's heap has, which a mapping's has not, so it is compared without
+(`cng_untag`). The kernel reads a frame at a tagged address for a thread with the
+tagged-address ABI on, and an exec turns that off, so its frame is returned
+through by the address less the tag (`leave_by_frame`). And all of our image is
+ours, from its first byte to its last, since the gaps the kernel leaves between
+its segments are closed before the first program is loaded (`image_close`): the
+next to ask for as little memory was given it there. bionic also maps the files
+of Android's system properties, each when it first looks up a property that is
+in it, and goes on reading them there: what it does for a thread looks some up now
 and then, when a mutex of its own is held or a line for the system's log is
 written. A program of bionic's maps the same files, and `/proc/self/maps` says
 of none whose it is. So the sweep looks for their addresses in the memory the
@@ -1053,6 +1059,13 @@ carry either or both. Those calls are trapped for every guest now.)
   one made in the parent, before the fork, has a neighbour's store between the
   two for the child's. The calling thread's rseq area is left out, since the
   kernel writes there which CPU a thread is on, in the child as in the parent.
+  So is the signal frame the parent is to return through, where that is on an
+  alternate stack of the guest's: the child's calls leave frames of its own in
+  the same place, and one of those was what the parent went on by. Both are left
+  out by the byte, since the program has memory of its own beside them. The
+  parent leaves out the stack its handler is on as well, where that was mapped
+  for the one call (a thread with no scratch slot): nothing the child can look
+  at says whose it is.
   What only a shared address space would show (an mmap or an munmap in the
   child, a page marked `MADV_WIPEONFORK` or `MADV_DONTFORK`) stays the child's.
 - A fork copies the descriptor table, and in it whatever the monitor has open
@@ -1123,7 +1136,8 @@ tier gets: M30 asks the kernel itself.) In short:
   `/proc/<pid>/stat` are the host process's;
 * a synthesized `/proc` file is a memfd to `mmap`, `copy_file_range` and
   `FICLONE`;
-* a `vfork` child's writes below its parent's stack pointer stay its own, and
+* a `vfork` child's writes below its parent's stack pointer (on a signal stack,
+  those on that stack) stay its own, and
   it grows a stack no further than the parent's `RLIMIT_STACK`; and a clone
   child keeps its exit signal over an exec;
 * on Android, what the app filter and SELinux refuse the process is refused the

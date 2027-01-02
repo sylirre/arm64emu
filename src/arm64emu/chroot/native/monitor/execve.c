@@ -1483,7 +1483,7 @@ void cng_exec_reap(void) {
 #define MARK_GUARD (16UL << 20) /* bionic's, around a shadow call stack */
 
 struct sweep_ctx {
-    unsigned long sp;
+    unsigned long on[2]; /* this stack, and the frame the exec leaves by, or 0 */
     struct exec_range hit[SWEEP_MAX];
     int n;
     struct exec_range held; /* the last victim, until the next is seen */
@@ -1536,7 +1536,7 @@ static int sweep_put(struct sweep_ctx *s) {
  * monitor's, the incoming generation's, or one the reap still owes. */
 static int sweep_keeps(unsigned long lo, unsigned long hi, unsigned long at,
                        unsigned long *from, unsigned long *to) {
-    int any = cng_monitor_next(lo, hi, at, from, to);
+    int any = cng_monitor_next(lo, hi, at, 1, from, to);
     for (int i = 0; i < 2 * EXEC_GEN_MAX; i++) {
         const struct exec_range *g =
             i < EXEC_GEN_MAX ? &g_gen_live[i] : &g_gen_dead[i - EXEC_GEN_MAX];
@@ -1572,11 +1572,13 @@ static int sweep_seen(unsigned long lo, unsigned long hi, const char *perms,
     if (sweep_kernel_vma(path))
         return 0;
     unsigned long a, b;
-    /* The stack this call is standing on: ours as a rule, and then a piece
-     * like any other of ours. */
-    if (s->sp >= lo && s->sp < hi &&
-        !(cng_monitor_next(lo, hi, s->sp, &a, &b) && a <= s->sp))
-        return 0;
+    /* The stack this call is standing on and the frame it leaves by: known for
+     * ours as a rule, and then a piece like any other of ours. Not so for a
+     * thread without a scratch slot, or a trap nested in another's handler. */
+    for (int i = 0; i < 2; i++)
+        if (s->on[i] >= lo && s->on[i] < hi &&
+            !(cng_monitor_next(lo, hi, s->on[i], 1, &a, &b) && a <= s->on[i]))
+            return 0;
     if (!strncmp(path, CNG_PROPS_DIR, sizeof CNG_PROPS_DIR - 1)) {
         if (sweep_keeps(lo, hi, lo, &a, &b))
             return 0;
@@ -1656,6 +1658,10 @@ static int sweep_props(struct sweep_ctx *s, unsigned long *bytes) {
     return settled;
 }
 
+/* The signal frame the exec in progress is to leave by, set by the thread that
+ * carries it once there is no other (execve_commit); 0 for a program's first. */
+static const struct cng_ucontext *g_exec_frame;
+
 static void exec_sweep(void) {
     if (!cng_own_ready()) {
         if (cng_g_debug)
@@ -1663,7 +1669,8 @@ static void exec_sweep(void) {
         return;
     }
     struct sweep_ctx s;
-    s.sp = (unsigned long)&s;
+    s.on[0] = cng_untag((unsigned long)&s);
+    s.on[1] = cng_untag((unsigned long)g_exec_frame);
     int total = 0, passes = 0;
     unsigned long bytes = 0;
     for (;;) {
@@ -1811,7 +1818,9 @@ static void cng_robust_release(void) {
  *  - the robust futex list is walked by the kernel on exit, following pointers
  *    the old program owned. (cng_robust_release has done what an exec does with
  *    it.)
- *  - the tagged-address ABI is the old program's choice, off in a new one.
+ *  - the tagged-address ABI is the old program's choice, off in a new one. The
+ *    frame this exec returns through can be at such an address, which the
+ *    kernel refuses from here on (sigsys.c, leave_by_frame).
  *
  * (The heap was the fourth, wound back here. It is a region of the guest's
  * own now (brk.c), memory of the outgoing program the exec sweep gives back,
@@ -2275,10 +2284,11 @@ static long execve_plan(struct exec_job *j, int dirfd, const char *path,
 
 /* The exec from its point of no return: map, build the stack, run the commit.
  * On the thread that carries the exec, which may not be the one that planned
- * it. Returns 0 with the sp and entry set; a failure here is fatal (exec_fatal),
- * since the address space is being taken apart. */
-static long execve_commit(struct exec_job *j, unsigned long *out_sp,
-                          unsigned long *out_entry) {
+ * it, and leaves by the signal frame `uc`. Returns 0 with the sp and entry set;
+ * a failure here is fatal (exec_fatal), since the address space is being taken
+ * apart. */
+static long execve_commit(struct exec_job *j, const struct cng_ucontext *uc,
+                          unsigned long *out_sp, unsigned long *out_entry) {
     char *host = j->host;
     char (*sheb_interp)[SHEB_WORD] = j->sheb_interp;
     char (*sheb_arg)[SHEB_WORD] = j->sheb_arg;
@@ -2469,8 +2479,10 @@ static long execve_commit(struct exec_job *j, unsigned long *out_sp,
     /* ...and the address space itself: the images and stack just mapped are the
      * generation now running, and the one they replace is retired. After the
      * republish above, which is the last reader of the outgoing stack. */
+    g_exec_frame = uc;
     cng_exec_generation(prog, have_interp ? interp : 0, cng_g_stack_lo,
                         cng_g_stack_len);
+    g_exec_frame = 0;
 
     *out_sp = sp;
     *out_entry = entry;
@@ -2594,9 +2606,10 @@ static __attribute__((noinline)) long exec_image_refused(int dirfd,
                                                                     : 0;
 }
 
-static long execve_core(int dirfd, const char *path, char **argv, char **envp,
-                        int flags, unsigned long guest_mask,
-                        unsigned long *out_sp, unsigned long *out_entry) {
+static long execve_core(const struct cng_ucontext *uc, int dirfd,
+                        const char *path, char **argv, char **envp, int flags,
+                        unsigned long guest_mask, unsigned long *out_sp,
+                        unsigned long *out_entry) {
     if (cng_g_debug) {
         char pb[CNG_PATH_MAX];
         cng_dprintf(2, "[cng] execve enter path=%s flags=%x\n",
@@ -2754,7 +2767,7 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
 
     cng_dethread();
     cng_pt_exec_alone(me);
-    rc = execve_commit(&g_job, out_sp, out_entry);
+    rc = execve_commit(&g_job, uc, out_sp, out_entry);
     /* The new stack owns its own copy of everything by now, so the snapshot
      * goes. */
     exec_args_free(&g_job.args);
@@ -2766,8 +2779,8 @@ static long execve_core(int dirfd, const char *path, char **argv, char **envp,
  * onwards, on this thread. 0 with the sp and entry set, or -1 when nothing was
  * pending after all (the request was answered from the leader's own execve
  * before its signal arrived). */
-static long exec_takeover(unsigned long *out_sp, unsigned long *out_entry,
-                          unsigned long *mask_out) {
+static long exec_takeover(const struct cng_ucontext *uc, unsigned long *out_sp,
+                          unsigned long *out_entry, unsigned long *mask_out) {
     /* The claim first, from the requester that holds it, and only then the
      * pending flag: a thread finding the flag down must find the claim held
      * by a LIVE thread, or it would take a claim left by the dead requester
@@ -2804,7 +2817,7 @@ static long exec_takeover(unsigned long *out_sp, unsigned long *out_entry,
             ;
     }
     cng_sig_own_give(g_job.pend, g_job.npend);
-    long rc = execve_commit(&g_job, out_sp, out_entry);
+    long rc = execve_commit(&g_job, uc, out_sp, out_entry);
     exec_args_free(&g_job.args);
     *mask_out = g_job.sigmask & ~(1UL << (CNG_SIGSYS - 1));
     exec_claim_release();
@@ -2882,7 +2895,7 @@ static void exec_frame(struct cng_ucontext *uc, unsigned long sp,
 
 int cng_exec_takeover_frame(struct cng_ucontext *uc) {
     unsigned long sp, entry, mask;
-    if (exec_takeover(&sp, &entry, &mask) != 0)
+    if (exec_takeover(uc, &sp, &entry, &mask) != 0)
         return 0; /* nothing pending: the frame is left exactly as it was */
     exec_frame(uc, sp, entry, &mask);
     /* This thread may have been inside a dispatch of its own when the
@@ -2897,8 +2910,8 @@ void cng_emulate_execve(struct cng_ucontext *uc, int dirfd, const char *path,
                         char **argv, char **envp, int flags) {
     unsigned long long *r = uc->uc_mcontext.regs;
     unsigned long sp, entry;
-    long rc = execve_core(dirfd, path, argv, envp, flags, uc->uc_sigmask.sig[0],
-                          &sp, &entry);
+    long rc = execve_core(uc, dirfd, path, argv, envp, flags,
+                          uc->uc_sigmask.sig[0], &sp, &entry);
     if (rc < 0) {
         r[0] = (unsigned long long)rc;
         return;

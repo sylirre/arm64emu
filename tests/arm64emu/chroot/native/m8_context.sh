@@ -87,6 +87,24 @@ if guest_xlate_ready "vfork leg" &&
     fi
 fi
 
+# What a program starts from a thread whose signals go to an alternate stack:
+# the frame of the trap a vfork's parent sleeps in, and an execve is carried out
+# in, is on that stack then, in the program's memory, which a vfork child's
+# writes are stored to and an exec gives back. In each kind of place a program
+# has such a stack in, an address with a tag among them (Bionic's malloc gives
+# no other), and with a word of its own on either side. The same again with no
+# scratch slot for the thread, which is how the tier knows its frames by.
+if guest_xlate_ready "alternate stack leg" &&
+    guest_cc_report "$ROOT/bin/altstack" tests/arm64emu/chroot/native/guests/altstack.c -lpthread; then
+    want="altstack: 49 cases, 0 wrong"
+    check "a kernel starts programs from a signal stack of any kind" "$want" \
+        "$(emu_t 60 "$ROOT/bin/altstack" 2>/dev/null)"
+    check "and so does the tier, with its frame on that stack" "$want" \
+        "$(m8run "$ROOT" /bin/altstack 2>/dev/null)"
+    check "and with no scratch slot to know it by" "$want" \
+        "$(ARM64EMU_SCRATCH_FORCE_NONE=1 m8run "$ROOT" /bin/altstack 2>/dev/null)"
+fi
+
 rm -rf "$ROOT"
 
 # An exec chain with BOTH programs non-PIE. Two ET_EXEC images share the

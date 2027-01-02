@@ -699,7 +699,7 @@ static int sigsys_syscall(struct cng_ucontext *uc, long nr) {
             cng_pt_report_thread(ur, ev, (long)r[0]);
             return 1;
         }
-        cng_clone_convert(ur);
+        cng_clone_convert(ur, uc);
         return 1;
     }
 
@@ -1024,7 +1024,9 @@ static int scr_map(unsigned i) {
  * an emulated execve by an Android guest returned through a frame the sweep had
  * just unmapped: SIGSEGV on the first exec, measured. The frame is dead one
  * generation later, when the next trap's frame is somewhere else, so keeping
- * the mapping it lies in costs one alternate stack and not a chain of them. */
+ * the mapping it lies in costs one alternate stack and not a chain of them.
+ * Its address is told from that stack's, tag and all (cng_untag): compared as
+ * it was, a frame on a stack from Bionic's malloc was in no mapping at all. */
 int cng_scr_hit(unsigned long lo, unsigned long hi) {
     for (int i = 0; i < CNG_SCR_N; i++) {
         if (!__atomic_load_n(&cng_scr[i].hi, __ATOMIC_ACQUIRE))
@@ -1032,8 +1034,8 @@ int cng_scr_hit(unsigned long lo, unsigned long hi) {
         unsigned long b = cng_scr[i].lo;
         if (lo < b + CNG_SCR_SZ + cng_page_size && b - cng_page_size < hi)
             return 1; /* the guards are ours too: see scr_mmap */
-        unsigned long f = (unsigned long)__atomic_load_n(&cng_scr[i].uc,
-                                                         __ATOMIC_ACQUIRE);
+        unsigned long f = cng_untag((unsigned long)__atomic_load_n(
+            &cng_scr[i].uc, __ATOMIC_ACQUIRE));
         if (f && f >= lo && f < hi)
             return 1;
     }
@@ -1048,31 +1050,45 @@ int cng_scr_hit(unsigned long lo, unsigned long hi) {
 #define FRAME_BELOW (64UL * 1024)
 #define FRAME_ABOVE (256UL * 1024)
 
-int cng_scr_range(int i, unsigned long mlo, unsigned long mhi,
+int cng_scr_range(int i, int frames, unsigned long mlo, unsigned long mhi,
                   unsigned long *lo, unsigned long *hi) {
-    if (i >= 2 * CNG_SCR_N)
+    if (i >= (frames ? 2 : 1) * CNG_SCR_N)
         return -1;
-    int k = i / 2;
+    int k = i % CNG_SCR_N;
     if (!__atomic_load_n(&cng_scr[k].hi, __ATOMIC_ACQUIRE))
         return 0;
-    if (!(i & 1)) {
+    if (i < CNG_SCR_N) {
         *lo = cng_scr[k].lo - cng_page_size;
         *hi = cng_scr[k].lo + CNG_SCR_SZ + cng_page_size;
         return *lo < mhi && mlo < *hi;
     }
-    const struct cng_ucontext *uc =
-        __atomic_load_n(&cng_scr[k].uc, __ATOMIC_ACQUIRE);
-    unsigned long f = (unsigned long)uc;
+    unsigned long f =
+        cng_untag((unsigned long)__atomic_load_n(&cng_scr[k].uc, __ATOMIC_ACQUIRE));
+    const struct cng_ucontext *uc = (const struct cng_ucontext *)f;
     if (!f || f < mlo || f >= mhi)
         return 0;
     cng_stack_t alt;
     *lo = f - mlo > FRAME_BELOW ? f - FRAME_BELOW : mlo;
     *hi = mhi - f > FRAME_ABOVE ? f + FRAME_ABOVE : mhi;
     if (cng_user_lookin(&alt, &uc->uc_stack, sizeof alt) == 0 &&
-        f - (unsigned long)alt.ss_sp < alt.ss_size) {
-        *lo = (unsigned long)alt.ss_sp;
+        f - cng_untag((unsigned long)alt.ss_sp) < alt.ss_size) {
+        *lo = cng_untag((unsigned long)alt.ss_sp);
         *hi = *lo + alt.ss_size;
     }
+    return 1;
+}
+
+int cng_frame_alt(const struct cng_ucontext *uc, unsigned long *lo,
+                  unsigned long *hi) {
+    const cng_stack_t *alt = &uc->uc_stack;
+    unsigned long sp = cng_untag(uc->uc_mcontext.sp);
+    *lo = cng_untag((unsigned long)alt->ss_sp);
+    *hi = *lo + alt->ss_size;
+    if ((alt->ss_flags & CNG_SS_DISABLE) ||
+        cng_untag((unsigned long)uc) - *lo >= alt->ss_size)
+        return 0;
+    if (sp > *lo && sp < *hi)
+        *hi = sp; /* a handler of the guest's is on it: its own from there up */
     return 1;
 }
 
@@ -1565,7 +1581,7 @@ static struct cng_leave again_leave(struct cng_ucontext *uc,
                                     const struct cng_tps *t) {
     struct cng_leave out = {0, 0};
     unsigned long long *r = uc->uc_mcontext.regs;
-    unsigned long end, rec = bounce_rec(uc);
+    unsigned long fp, end, rec = bounce_rec(uc);
     struct cng_bounce b;
     int owed = (t->how & CNG_AGAIN_OWED) != 0;
     if (uc->uc_mcontext.pc != t->again || !cng_sig_can_again(uc))
@@ -1598,12 +1614,43 @@ static struct cng_leave again_leave(struct cng_ucontext *uc,
      * for it: sent once more, to land on the sleep. */
     cng_pt_take_requests(uc, cng_sig_take_deferred());
     /* The FP/SIMD registers in the shape the gate loads, in place. */
-    again_frame(uc, &out.fp, &end);
-    unsigned long long crs = *(const unsigned long long *)(out.fp + 8);
-    memmove((void *)out.fp, (const void *)(out.fp + 16), 512);
-    *(unsigned long long *)(out.fp + 512) = crs;
+    again_frame(uc, &fp, &end);
+    unsigned long long crs = *(const unsigned long long *)(fp + 8);
+    memmove((void *)fp, (const void *)(fp + 16), 512);
+    *(unsigned long long *)(fp + 512) = crs;
     out.rec = rec;
+    out.arg = fp;
     return out;
+}
+
+/* The bits of sp the frame `uc` is not to be returned through with. The kernel
+ * takes a frame at a tagged address (cng_untag) from a thread with the
+ * tagged-address ABI on, and from any other it is a SIGSEGV. An execve turns
+ * that ABI off as a kernel's does, and is itself on its way out through the
+ * frame of the old program's: with a signal stack from Bionic's malloc, every
+ * program such a one started died before its first instruction. It leaves no
+ * alternate stack, by which all but a few frames are told from its own without
+ * a call. The tag stays where the ABI is on: with MTE it is checked. */
+static unsigned long leave_by_frame(struct cng_ucontext *uc) {
+    unsigned long f = (unsigned long)uc, tag = f ^ cng_untag(f);
+    if (!tag || !(uc->uc_stack.ss_flags & CNG_SS_DISABLE))
+        return 0;
+    long abi = sys_prctl(CNG_PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
+    if (abi > 0 && (abi & 1)) /* PR_TAGGED_ADDR_ENABLE */
+        return 0;
+    /* Records with no room in the frame proper are right behind it, which the
+     * kernel checks by the address it left for them. */
+    unsigned long p = (unsigned long)uc->uc_mcontext.__reserved;
+    unsigned long lim = p + sizeof uc->uc_mcontext.__reserved;
+    while (lim - p >= 16) {
+        const unsigned *h = (const unsigned *)p;
+        if (!h[0] || h[1] < 16 || h[1] > lim - p)
+            break;
+        if (h[0] == 0x45585401) /* EXTRA */
+            *(unsigned long *)(p + 8) &= ~tag;
+        p += h[1];
+    }
+    return tag;
 }
 
 /* The slot is published as this thread's innermost for as long as the
@@ -1613,7 +1660,8 @@ static struct cng_leave again_leave(struct cng_ucontext *uc,
  * one of ours finds the host's there, and chains onto the one it
  * interrupted. A table with no slot for this thread publishes nothing, and
  * the slot is then only the frame's own. What is returned says how the entry
- * is to leave: by the frame, or, with a record, for the rest of a sleep. */
+ * is to leave: by the frame, at its address less some bits (leave_by_frame),
+ * or, with a record, for the rest of a sleep. */
 struct cng_leave cng_handler_run(int sig, cng_siginfo_t *si, void *uc,
                                  struct cng_tps *t) {
     struct cng_leave out = {0, 0};
@@ -1638,6 +1686,8 @@ struct cng_leave cng_handler_run(int sig, cng_siginfo_t *si, void *uc,
     }
     if (i >= 0)
         cng_scr[i].tps = t->prev;
+    if (!out.rec)
+        out.arg = leave_by_frame(uc);
     return out;
 }
 

@@ -279,14 +279,15 @@ struct cng_ucontext;
 struct cng_uregs;
 
 /* vfork (vfork.c): the parent makes a box before the fork (the clone's flags,
- * the guest's `sp`, the child's tid word), and waits on it after until the
- * child, `pid`, has execed or exited, storing what the child wrote; 0 for no
- * box is no wait.
+ * the guest's `sp`, the child's tid word, the signal frame it returns through
+ * or 0), and waits on it after until the child, `pid`, has execed or exited,
+ * storing what the child wrote; 0 for no box is no wait.
  * The child of any fork says what it owes (0: nothing), and one with a box
  * hands its writes over: for good with `done`, at its exec or its exit. */
 struct cng_vfbox;
 struct cng_vfbox *cng_vfork_begin(unsigned long flags, unsigned long sp,
-                                  unsigned long tidp);
+                                  unsigned long tidp,
+                                  const struct cng_ucontext *uc);
 void cng_vfork_child(struct cng_vfbox *b);
 void cng_vfork_wait(struct cng_vfbox *b, int pid);
 void cng_vfork_drop(struct cng_vfbox *b);
@@ -435,7 +436,7 @@ struct cng_gframe *cng_gframe_cur(void);
  * frame rather than by return value: CLONE_VM|CLONE_VFORK become a COW fork,
  * the result lands in x0 and — in the child — the caller-supplied child stack
  * in sp, for the handler's exit to install. */
-void cng_clone_convert(struct cng_uregs *ur);
+void cng_clone_convert(struct cng_uregs *ur, const struct cng_ucontext *uc);
 
 /* One-shot-per-number diagnostic for a syscall we emulate away (ARM64EMU_NATIVE_DEBUG). */
 void cng_note_blocked(int nr);
@@ -820,10 +821,11 @@ int cng_sig_again(struct cng_ucontext *uc, unsigned long svc, int how);
 /* The innermost handler holds requests off (ptrace.c, cng_pt_hold_requests), or
  * does not: what its end has to see to. 0 when there is no place to say so. */
 int cng_sig_note_hold(int on);
-/* How a handler of ours is left: by its frame (rec 0), or for the gate, with a
- * record and the FP/SIMD registers (hentry.S). */
+/* How a handler of ours is left (hentry.S): by its frame (rec 0), less the bits
+ * of sp in `arg`, or for the gate, with a record and the FP/SIMD registers,
+ * which `arg` then is the address of. */
 struct cng_leave {
-    unsigned long rec, fp;
+    unsigned long rec, arg;
 };
 /* The innermost handler's slot on this thread (0: none) -- what the frame
  * it returns through resumes with, which an emulated execve sets to 0 -- and
@@ -877,11 +879,15 @@ unsigned long cng_bounce_outer(unsigned long rec);
 /* Does [lo, hi) touch a scratch stack? Asked by the exec reclaim, which
  * must not give a slot back as if it were the outgoing program's. */
 int cng_scr_hit(unsigned long lo, unsigned long hi);
-/* The i-th range of theirs, a stack with its guards or the signal frame a
- * dispatch on one is running for, that the mapping [mlo, mhi) has something of:
- * 1, 0 where it has nothing, and -1 past the last. */
-int cng_scr_range(int i, unsigned long mlo, unsigned long mhi,
+/* The i-th range of theirs, a stack with its guards or, with `frames`, the
+ * signal frame a dispatch on one is running for, that the mapping [mlo, mhi)
+ * has something of: 1, 0 where it has nothing, and -1 past the last. */
+int cng_scr_range(int i, int frames, unsigned long mlo, unsigned long mhi,
                   unsigned long *lo, unsigned long *hi);
+/* Is the signal frame `uc` on an alternate stack of the guest's: 1 with what of
+ * that stack is not the guest's while the frame is in use. */
+int cng_frame_alt(const struct cng_ucontext *uc, unsigned long *lo,
+                  unsigned long *hi);
 
 /* Core SIGSYS logic: given the trapped signal context and
  * info, either translate+dispatch the guest syscall, or — when the trap is

@@ -26,6 +26,8 @@
  *   x18 is the host's for the handler too, Bionic's shadow call stack, and
  *   comes back with the rest of the frame at sigreturn, as do the FP/SIMD
  *   registers, which the C side is free to spend.
+ *   The sp it is made with is the frame's, but for a tag in it that an execve
+ *   leaves the kernel refusing (sigsys.c, leave_by_frame).
  *   One way out is not rt_sigreturn: a sleep the signal cut short, which goes
  *   on from a record on the guest's stack (sigsys.c, "the rest of a sleep").
  *   cng_handler_run returns the record then, every signal blocked.
@@ -67,11 +69,12 @@ cng_hentry:
     mov     x1, x20
     mov     x2, x21
     add     x3, sp, #16
-    bl      cng_handler_run         /* -> {0, }, or {a record, FP/SIMD} */
+    bl      cng_handler_run         /* -> {0, bits of sp}, or {a record, FP/SIMD} */
     ldr     x9, [sp, #16]
     msr     tpidr_el0, x9
     cbnz    x0, 3f
     mov     x30, x22
+    bic     x23, x23, x1            /* a tag the kernel would not take */
     mov     sp, x23
     cbz     x24, 2f
     str     wzr, [x24]              /* off the stack: it is free again */

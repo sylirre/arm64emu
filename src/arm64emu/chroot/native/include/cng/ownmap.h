@@ -49,14 +49,16 @@ int cng_hits_monitor(unsigned long addr, unsigned long len);
 
 /* The first piece from `at` up that is the monitor's, by the same account, of
  * the mapping [lo, hi) `at` is in, and in whole pages: 1 with its bounds, which
- * may reach past `at` and `hi`, or 0 when there is none.
+ * may reach past `at` and `hi`, or 0 when there is none. The signal frames are
+ * in it with `frames`: they are in the guest's memory, and who wants to know
+ * what the guest has there goes by the byte (vfork.c).
  *
  * What /proc/self/maps shows as one mapping need not be one owner's: the
  * kernel merges a mapping with its neighbour where both are anonymous memory
  * of the same kind, whoever asked for each. So whoever goes by that file to
  * tell the guest's memory from ours goes through a mapping piece by piece. */
 int cng_monitor_next(unsigned long lo, unsigned long hi, unsigned long at,
-                     unsigned long *from, unsigned long *to);
+                     int frames, unsigned long *from, unsigned long *to);
 
 /* Take the floor. Called once, from cng_run, immediately before the first guest
  * program is loaded — not merely before it runs, or the floor claims that

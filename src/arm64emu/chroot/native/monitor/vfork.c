@@ -37,11 +37,26 @@
  * what that thread had stored since -- in the stacks of Go's goroutines, which
  * lie side by side. Shared memory in that range is the parent's as it is.
  *
- * Not carried: what lies below the parent's stack pointer, which is nobody's
- * once it returns; a mapping the child makes, unmaps or protects; the
- * monitor's own memory, which each of the two has for itself; and the calling
- * thread's rseq area, where the kernel writes the CPU a thread is on: a
- * kernel's vfork child has none, ours keeps the thread's until it execs. */
+ * Not carried: what lies below the parent's stack pointer, as far as its signal
+ * stack where it is on that, which is nobody's once it returns; a mapping the
+ * child makes, unmaps or protects; the monitor's own memory, which each of the
+ * two has for itself; the calling thread's rseq area, where the kernel writes
+ * the CPU a thread is on: a kernel's vfork child has none, ours keeps the
+ * thread's until it execs; the signal frame the parent is to return through, with what its handler
+ * used below it, where that is on an alternate stack of the guest's; and the
+ * stack the parent's handler is on.
+ *
+ * The child's calls were trapped onto the same alternate stack, so its copy of
+ * that memory has frames of its own: with one of those in the place of its own,
+ * the parent went on at the child's last call, with the child's registers. gdb
+ * and clang, whose signal stack is from malloc, both died of it, as did whoever
+ * had theirs on the stack. And a stack of ours no slot tells of (sigsys.c,
+ * scr_temp) is the guest's for all the child can see, and the one it got for a
+ * call of its own was at the same address: stored, it was the ground the parent
+ * was storing from. The rseq area, the frame and that stack are left out by the
+ * byte, and by the parent, whose they are: the page a frame is in has the
+ * program's own in it as well, and what the child wrote there is the parent's to
+ * see. */
 #include "cng/loader.h"
 #include "cng/monitor.h"
 #include "cng/ownmap.h"
@@ -58,24 +73,26 @@
 /* Whose turn it is with the box. */
 enum { VF_CHILD, VF_PARENT, VF_DONE };
 
+struct vf_rec {
+    unsigned long at, len;
+};
 struct cng_vfbox {
     int turn;
     int parent;         /* its pid, by which the child knows it is there */
     int vm;             /* CLONE_VM: there is something to carry */
     int many;           /* the parent has other threads: the snapshot counts */
     unsigned long sp;   /* the parent's */
+    unsigned long dead; /* where what is below it begins, or 0: at any place */
     unsigned long snap; /* bytes of the snapshot */
-    unsigned long rseq; /* the calling thread's rseq area, and its length */
-    unsigned long rseq_len;
+    struct vf_rec skip[3]; /* not stored to: the calling thread's rseq area, its
+                              signal frame on an alternate stack, and the stack
+                              it is on here where no slot tells of it */
     unsigned long tidp; /* CLONE_CHILD_SETTID's word, or 0, and what it held */
     u32 tidwas;
     unsigned long fill;
     unsigned char own[1UL << 16]; /* the parent's page, for its comparison */
     unsigned char data[VF_DATA];  /* { address, length, bytes } ... */
     unsigned char was[VF_SNAP];
-};
-struct vf_rec {
-    unsigned long at, len;
 };
 
 /* The box this process, a vfork child, owes its writes to. */
@@ -90,8 +107,39 @@ static void vf_turn(struct cng_vfbox *b, int to) {
     CNG_SYS(__NR_futex, &b->turn, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
 }
 
+/* The mapping `at` is in. */
+struct vf_map {
+    unsigned long at, lo, hi;
+};
+static int vf_holds(unsigned long lo, unsigned long hi, const char *perms,
+                    const char *path, void *ctx) {
+    struct vf_map *m = ctx;
+    (void)perms;
+    (void)path;
+    if (m->at < lo || m->at >= hi)
+        return 0;
+    m->lo = lo;
+    m->hi = hi;
+    return 1;
+}
+
+/* The stack this call is on, where it is one mapped for the call, which its
+ * guards make a mapping of its own. One in the guest's memory, with its sp or
+ * the signal frame, is the guest's: there was none to be had, and what is ours
+ * of it is below the one or the other. */
+static void vf_standing(struct cng_vfbox *b, const struct cng_ucontext *uc) {
+    unsigned long f = cng_untag((unsigned long)uc);
+    struct vf_map m = {cng_untag((unsigned long)&m), 0, 0};
+    if (cng_scr_hit(m.at, m.at + 1) || cng_maps_walk_perms(vf_holds, &m) < 0 ||
+        (b->sp >= m.lo && b->sp < m.hi) || (f >= m.lo && f < m.hi))
+        return;
+    b->skip[2].at = m.lo;
+    b->skip[2].len = m.hi - m.lo;
+}
+
 struct cng_vfbox *cng_vfork_begin(unsigned long flags, unsigned long sp,
-                                  unsigned long tidp) {
+                                  unsigned long tidp,
+                                  const struct cng_ucontext *uc) {
     struct cng_vfbox *b =
         sys_mmap(0, sizeof *b, CNG_PROT_READ | CNG_PROT_WRITE,
                  CNG_MAP_SHARED | CNG_MAP_ANONYMOUS, -1, 0);
@@ -99,12 +147,22 @@ struct cng_vfbox *cng_vfork_begin(unsigned long flags, unsigned long sp,
         return 0;
     b->parent = (int)sys_getpid();
     b->vm = (flags & CNG_CLONE_VM) != 0;
-    b->sp = sp;
+    /* Without a tag, as what is carried goes by the mappings' addresses. */
+    b->sp = cng_untag(sp);
     b->many = cng_thread_count() > 1;
-    b->rseq = cng_rseq_area(&b->rseq_len);
+    b->skip[0].at = cng_untag(cng_rseq_area(&b->skip[0].len));
+    unsigned long lo, hi;
+    if (uc && cng_frame_alt(uc, &lo, &hi)) {
+        b->skip[1].at = lo;
+        b->skip[1].len = hi - lo;
+        if (hi == b->sp)
+            b->dead = lo; /* in a handler, on that stack itself */
+    }
+    if (b->vm)
+        vf_standing(b, uc);
     if ((flags & CNG_CLONE_CHILD_SETTID) &&
         cng_user_lookin(&b->tidwas, (void *)tidp, sizeof b->tidwas) == 0)
-        b->tidp = tidp;
+        b->tidp = cng_untag(tidp);
     return b;
 }
 
@@ -117,10 +175,11 @@ void cng_vfork_drop(struct cng_vfbox *b) {
 
 /* As far up as there is memory of the guest's to copy. */
 static void vf_snapshot(struct cng_vfbox *b) {
-    unsigned long pg = cng_page_size;
+    unsigned long pg = cng_page_size, from, to;
     b->snap = VF_SNAP - (b->sp & (pg - 1));
-    while (b->snap && (cng_hits_monitor(b->sp, b->snap) ||
-                       cng_user_lookin(b->was, (void *)b->sp, b->snap) < 0))
+    if (cng_monitor_next(b->sp, b->sp + b->snap, b->sp, 0, &from, &to))
+        b->snap = from > b->sp ? from - b->sp : 0;
+    while (b->snap && cng_user_lookin(b->was, (void *)b->sp, b->snap) < 0)
         b->snap = b->snap > pg ? b->snap - pg : 0;
     /* The kernel has put the child's number in place already, for a parent
      * that shares the memory to read. */
@@ -218,20 +277,10 @@ static int vf_private(unsigned long lo, unsigned long hi, const char *perms,
     return s->gone || hi >= s->b->sp + s->b->snap;
 }
 
-static int vf_range(struct vf_scan *s, unsigned long lo, unsigned long hi) {
-    unsigned long bottom = lo;
-    if (s->b->sp >= lo && s->b->sp < hi) {
-        /* The parent's stack, from its stack pointer: the first page in part. */
-        unsigned long next = cng_page_down(s->b->sp) + cng_page_size;
-        vf_send(s, s->b->sp, next - s->b->sp);
-        lo = next;
-    }
+/* The child's own pages of [lo, hi). */
+static int vf_pages(struct vf_scan *s, unsigned long lo, unsigned long hi) {
     unsigned long pg = cng_page_size;
     u64 e[256];
-    /* The page a stack grew to by a read is there, and nobody's own. */
-    if (s->pm >= 0 && pm_get(s->pm, bottom, e, 1) &&
-        (e[0] & (PM_PRESENT | PM_ALONE | PM_SHARED)) == PM_PRESENT)
-        vf_note(s, bottom);
     if (s->pm < 0) {
         for (unsigned long at = lo;
              at < hi && at - lo < VF_BLIND_ONE && s->left >= pg; at += pg) {
@@ -255,20 +304,38 @@ static int vf_range(struct vf_scan *s, unsigned long lo, unsigned long hi) {
     return s->gone;
 }
 
+static int vf_range(struct vf_scan *s, unsigned long lo, unsigned long hi) {
+    unsigned long sp = s->b->sp, dead = s->b->dead;
+    u64 e;
+    /* The page a stack grew to by a read is there, and nobody's own. */
+    if (s->pm >= 0 && pm_get(s->pm, lo, &e, 1) &&
+        (e & (PM_PRESENT | PM_ALONE | PM_SHARED)) == PM_PRESENT)
+        vf_note(s, lo);
+    if (sp >= lo && sp < hi) {
+        /* The parent's stack, from its stack pointer: the first page in part.
+         * A signal stack has memory of other use below it as well. */
+        unsigned long next = cng_page_down(sp) + cng_page_size;
+        if (dead > lo && vf_pages(s, lo, cng_page_up(dead)))
+            return 1;
+        vf_send(s, sp, next - sp);
+        lo = next;
+    }
+    return vf_pages(s, lo, hi);
+}
+
 /* One mapping: all of it but what in it is the monitor's, which the kernel may
- * have merged with the guest's (ownmap.h, cng_monitor_next). */
+ * have merged with the guest's (ownmap.h, cng_monitor_next). The signal frames
+ * in it go along: what of them the parent is not to have it leaves out. */
 static int vf_seen(unsigned long lo, unsigned long hi, const char *perms,
                    const char *path, void *ctx) {
     struct vf_scan *s = ctx;
     if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p')
         return 0;
-    if (s->b->sp >= lo && s->b->sp < hi)
-        return vf_range(s, lo, hi);
-    if (!cng_guest_mapping(lo, hi, path))
+    if (!(s->b->sp >= lo && s->b->sp < hi) && !cng_guest_mapping(lo, hi, path))
         return 0;
     for (unsigned long at = lo; at < hi && !s->gone;) {
         unsigned long a, b;
-        int ours = cng_monitor_next(lo, hi, at, &a, &b);
+        int ours = cng_monitor_next(lo, hi, at, 0, &a, &b);
         unsigned long to = ours ? a : hi;
         if (to > at && vf_range(s, at, to))
             break;
@@ -323,7 +390,7 @@ void cng_vfork_flush(int done) {
 /* `len` bytes at `at` in the child: stored where they differ from what is here
  * (and, with other threads about, from what was here at the fork). Runs with
  * less than a cache line between them go in one, but not over a byte that may be
- * another thread's, nor over the rseq area. */
+ * another thread's, nor over what the box says to leave (skip). */
 static void vf_store(struct cng_vfbox *b, unsigned long at,
                      const unsigned char *src, unsigned long len) {
     const unsigned char *was = 0;
@@ -332,10 +399,12 @@ static void vf_store(struct cng_vfbox *b, unsigned long at,
         cng_user_copyin(&c, (void *)at, 1); /* vf_note */
         return;
     }
-    unsigned long past = b->rseq + b->rseq_len;
-    if (at < past && b->rseq < at + len) {
-        if (at < b->rseq)
-            vf_store(b, at, src, b->rseq - at);
+    for (int i = 0; i < 3; i++) {
+        unsigned long from = b->skip[i].at, past = from + b->skip[i].len;
+        if (at >= past || from >= at + len)
+            continue;
+        if (at < from)
+            vf_store(b, at, src, from - at);
         if (past < at + len)
             vf_store(b, past, src + (past - at), at + len - past);
         return;

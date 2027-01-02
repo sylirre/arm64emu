@@ -5269,7 +5269,8 @@ static long mmsg_deadline_report(struct mmsg_deadline *d, long tp,
  * natively: the filter tests CLONE_VM/CLONE_VFORK). `ur` is the guest's
  * register frame — the signal context, or the record of a dispatch bounced to
  * guest context — read for the arguments and written with the result, and in
- * the child with its stack.
+ * the child with its stack. `uc` is the signal context where this runs in the
+ * handler, whose frame the thread is still to return through, or 0.
  *
  * A vfork-style clone (CLONE_VM|CLONE_VFORK) shares the parent's address space
  * and suspends the parent until the child execs. Our execve is emulated
@@ -5323,7 +5324,7 @@ static long mmsg_deadline_report(struct mmsg_deadline *d, long tp,
  * before even its scratch slot is its own: there the process's fork mark,
  * the pid that forked (cng_sig_fork_begin), which the child keeps until its
  * hooks have run, tells it it is not yet itself. */
-void cng_clone_convert(struct cng_uregs *ur) {
+void cng_clone_convert(struct cng_uregs *ur, const struct cng_ucontext *uc) {
     unsigned long orig_flags = (unsigned long)ur->x[0];
     unsigned long child_stack = (unsigned long)ur->x[1];
     unsigned long hold = ~0UL & ~(1UL << (CNG_SIGSYS - 1)), mask = 0;
@@ -5370,7 +5371,7 @@ void cng_clone_convert(struct cng_uregs *ur) {
     long ftid = sys_gettid();
     struct cng_vfbox *box =
         (orig_flags & CNG_CLONE_VFORK)
-            ? cng_vfork_begin(orig_flags, ur->sp, (unsigned long)ur->x[4])
+            ? cng_vfork_begin(orig_flags, ur->sp, (unsigned long)ur->x[4], uc)
             : 0;
     unsigned long was = cng_thread_fork_begin(); /* none inside the libc */
     cng_fdwin_fork_begin(); /* nothing of ours in the table but what is listed */
@@ -6594,7 +6595,7 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         fr.x[4] = (u64)a4;
         fr.x[5] = (u64)a5;
         fr.x[8] = __NR_clone;
-        cng_clone_convert(&fr);
+        cng_clone_convert(&fr, 0);
         return (long)fr.x[0];
     }
 
@@ -8842,7 +8843,7 @@ static void gctx_syscall(struct gctx_call *c, long nr) {
             cng_pt_report_thread(r, ev, res); /* followed: its event */
         }
     } else if (nr == __NR_clone) {
-        cng_clone_convert(r);
+        cng_clone_convert(r, 0);
     } else {
         long res = cng_dispatch(nr, (long)r->x[0], (long)r->x[1], (long)r->x[2],
                                 (long)r->x[3], (long)r->x[4], (long)r->x[5],

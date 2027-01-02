@@ -120,8 +120,9 @@ static void next_of(unsigned long at, unsigned long hi, unsigned long lo,
 }
 
 int cng_monitor_next(unsigned long lo, unsigned long hi, unsigned long at,
-                     unsigned long *from, unsigned long *to) {
+                     int frames, unsigned long *from, unsigned long *to) {
     unsigned long best[2] = {~0UL, 0}, a, b;
+    int has;
     next_of(at, hi, cng_image_lo(), cng_image_hi(), best);
     struct cng_tab_iter it;
     for (struct own_range *r = cng_tab_first(&g_own, &it); r;
@@ -130,8 +131,9 @@ int cng_monitor_next(unsigned long lo, unsigned long hi, unsigned long at,
         if (b)
             next_of(at, hi, __atomic_load_n(&r->lo, __ATOMIC_RELAXED), b, best);
     }
-    for (int i = 0; cng_scr_range(i, lo, hi, &a, &b) >= 0; i++)
-        next_of(at, hi, a, b, best);
+    for (int i = 0; (has = cng_scr_range(i, frames, lo, hi, &a, &b)) >= 0; i++)
+        if (has)
+            next_of(at, hi, a, b, best);
     if (!best[1])
         return 0;
     *from = cng_page_down(best[0]);

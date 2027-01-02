@@ -31,6 +31,15 @@ static inline int cng_on_altstack(const cng_stack_t *ss, unsigned long sp) {
            sp - lo <= ss->ss_size;
 }
 
+/* An address as /proc/self/maps has it. A program of Bionic's keeps a tag in the
+ * top byte of its heap's, which the CPU ignores and the kernel, asked to
+ * (PR_SET_TAGGED_ADDR_CTRL), lets through: a signal stack from malloc has one,
+ * and then the sp the kernel delivers on, its frame's address and whatever is
+ * told from them have it too. */
+static inline unsigned long cng_untag(unsigned long a) {
+    return a & (~0UL >> 8);
+}
+
 struct cng_sigcontext {
     unsigned long long fault_address;
     unsigned long long regs[31]; /* x0..x30 */
