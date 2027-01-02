@@ -438,7 +438,8 @@ static void help(void) {
                         "emulated, as on a kernel without one."},
         {"ARM64EMU_MM_MAP_FORCE_DENY", "Take PR_SET_MM_MAP as refused, as "
                         "Android's kernels refuse it, so /proc/<pid>/cmdline "
-                        "and environ are read out of guest memory."},
+                        "and environ are read out of guest memory, and the "
+                        "addresses in stat are put in."},
         {"ARM64EMU_BROKER_FORCE_NO_PEERCRED", "Behave as if the kernel would "
                         "not say who is on the other end of the IPC broker's "
                         "rendezvous socket, which refuses the connection."},

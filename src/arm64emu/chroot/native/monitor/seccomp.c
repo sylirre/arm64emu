@@ -936,7 +936,8 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
     }
 
     /* Synthesized-file refresh: a read on one of the high fds reserved for the
-     * time-varying /proc files (loadavg, uptime, stat) must reach the
+     * time-varying /proc files (loadavg, uptime, stat, and a process's stat
+     * where its addresses are ours to put in) must reach the
      * dispatcher, which regenerates the content when the read starts at offset
      * 0 — otherwise top and vmstat, which lseek(0)+reread a held fd, would show
      * frozen numbers. The whole read family is covered (read, readv, pread64,

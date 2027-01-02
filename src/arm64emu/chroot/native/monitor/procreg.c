@@ -498,10 +498,11 @@ static int open_shared_file(const char *key, unsigned long size) {
      * does (broker.c): a file an older build made is of its size, which
      * file_ours refuses, and the namespace would be lost to it. (v5 the
      * names bound sockets were bound as; v6 the ended main thread, in what was
-     * padding: an older build would leave the last owner's in a slot.) */
+     * padding: an older build would leave the last owner's in a slot; v7 where
+     * a process's code and the start of its stack are.) */
     char path[CNG_PATH_MAX + 64];
     size_t n = cng_snprintf(path, sizeof path,
-                            "%s/arm64emu-native-procreg.v6.%u.%016llx", dir,
+                            "%s/arm64emu-native-procreg.v7.%u.%016llx", dir,
                             (unsigned)sys_getuid(),
                             (unsigned long long)cng_broker_key_hash(key));
     if (n >= sizeof path)

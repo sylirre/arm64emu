@@ -20,14 +20,18 @@
  *
  * Two lines go before them. "mm_map: yes|no" is the first run asking whether
  * the kernel takes PR_SET_MM_MAP, which says how the next line should come
- * out where that run is the kernel itself. "record: kernel|ours" says whether
- * /proc/self/stat's arg_start (field 48) names our argv[0], i.e. whether the
- * kernel's own record describes these strings. */
+ * out where that run is the kernel itself. "record: kernel|ours" says whose
+ * /proc/self/cmdline is, the kernel's, whose record describes these strings
+ * then, or one made for us: of the kernel's nothing can be mapped (ENODEV). The
+ * address in /proc/self/stat does not tell them apart, which is right either
+ * way (statmem.c). */
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -74,26 +78,14 @@ static void verdict(const char *name, const char *path, const char *want,
     putchar('\n');
 }
 
-static unsigned long stat_field(int field) {
-    char b[1024];
-    long n = slurp("/proc/self/stat", b, sizeof b - 1);
-    if (n <= 0)
-        return 0;
-    b[n] = '\0';
-    char *p = strrchr(b, ')');
-    if (!p)
-        return 0;
-    p++;
-    for (int i = 3; i <= field; i++) {
-        if (*p != ' ')
-            return 0; /* the file ends before it: qemu-user's has 44 */
-        p++;
-        if (i == field)
-            return strtoul(p, 0, 10);
-        while (*p && *p != ' ')
-            p++;
-    }
-    return 0;
+static const char *record(void) {
+    int fd = open("/proc/self/cmdline", O_RDONLY);
+    void *m = mmap(0, 1, PROT_READ, MAP_PRIVATE, fd, 0);
+    int kernel = m == MAP_FAILED && errno == ENODEV;
+    if (m != MAP_FAILED)
+        munmap(m, 1);
+    close(fd);
+    return kernel ? "kernel" : "ours";
 }
 
 int main(int argc, char **argv) {
@@ -120,8 +112,7 @@ int main(int argc, char **argv) {
     }
     char *envp0 = environ[0];
     long envlen = environ[envc - 1] + strlen(environ[envc - 1]) + 1 - envp0;
-    printf("record: %s\n",
-           stat_field(48) == (unsigned long)base ? "kernel" : "ours");
+    printf("record: %s\n", record());
 
     static char want[8192];
     char kidpath[64];

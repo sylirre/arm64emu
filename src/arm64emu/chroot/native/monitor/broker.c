@@ -97,7 +97,8 @@ u64 cng_broker_hash(const void *p, unsigned long n) {
  * process publishes, and the argv and environ ranges, which were added
  * without a bump; v6 the rest of its ids, and its groups; v7 the names bound
  * sockets were bound as, past the entries; v8 the ended main thread, in what
- * was padding: a build without it would leave the last owner's in a slot.) */
+ * was padding: a build without it would leave the last owner's in a slot; v9
+ * where a process's code and the start of its stack are.) */
 struct broker_ns {
     struct cng_sockaddr_un addr;
     unsigned alen;
@@ -112,13 +113,13 @@ static void broker_ns(struct broker_ns *ns, const char *rootfs, u64 sess) {
     size_t n;
     if (sess) {
         n = cng_snprintf(a->path + 1, sizeof a->path - 1,
-                         "cng-ipc.v8.%u.s%016llx", (unsigned)sys_getuid(),
+                         "cng-ipc.v9.%u.s%016llx", (unsigned)sys_getuid(),
                          (unsigned long long)sess);
         cng_snprintf(ns->key, sizeof ns->key, "%016llx",
                      (unsigned long long)sess);
     } else {
         n = cng_snprintf(a->path + 1, sizeof a->path - 1,
-                         "cng-ipc.v8.%u.%016llx", (unsigned)sys_getuid(),
+                         "cng-ipc.v9.%u.%016llx", (unsigned)sys_getuid(),
                          (unsigned long long)cng_broker_key_hash(rootfs));
         cng_strlcpy(ns->key, rootfs, sizeof ns->key);
     }

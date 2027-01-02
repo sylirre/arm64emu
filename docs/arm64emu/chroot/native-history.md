@@ -5939,6 +5939,30 @@ kernel 3.18 (Galaxy S7).
     a handler for `SIGSYS` or the kick's number, in a second thread, is on our
     alternate stack, and glibc's checked `longjmp` aborts there.
 
+- [x] **M136 — the guest's addresses in `/proc/<pid>/stat` on Android as well**
+  - Termux's `node -e` under `--native /` ended with "Trap": V8 found itself off
+    the main thread's stack (`Check failed: IsOnCentralStack()`) and aborted. It
+    had asked `pthread_getattr_np`, and bionic's takes the mapping of
+    `/proc/self/maps` that field 28 of `/proc/self/stat` lies in. Android's
+    kernels refuse `PR_SET_MM_MAP`, so the field was arm64emu's own stack, 16 MiB
+    above the guest's. So did every Go program with cgo (`gh`, `fzf`, `rclone`:
+    "bad stack bounds"), and Guile and a deep recursion in Python 3.14 ran off
+    the end. Programs of a musl or glibc rootfs do not ask there.
+  - Where the record is not the guest's, `stat` is synthesized now: the kernel's
+    line with fields 26 to 28 and 48 to 51 put in, for every name the file has,
+    threads' and other guests' included. It is refreshed on a rewind, and reads
+    `ESRCH` once the task is gone. The data segment and the break (45 to 47) stay
+    the host process's, as they do where the kernel takes the call.
+  - What watches processes holds their `stat` files open and reads them again, so
+    one that could not be refreshed is not served at all but for our own (the
+    upper half of `CNG_SYNTH_FD_SLOTS`).
+  - The registry publishes the code span and the start of the stack beside the
+    strings: broker tag `cng-ipc.v9`, file `arm64emu-native-procreg.v7`.
+  - `ps -A` with sixty guest processes takes 77 ms on the Zenfone 10, 64 before.
+  - Fixture `statmem`, under both tiers, and in M11 with the record refused.
+    `vmreport` has two known differences fewer. `proctitle` told the kernel's
+    record from ours by this very field, and goes by `mmap` of the file now.
+
 - [ ] **M10 — (optional) user_notif supervisor tier for kernels >= 5.0**
 
 ## Testing notes

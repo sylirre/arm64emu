@@ -276,6 +276,44 @@ $pt_legs" "$(printf '%s\n' "$pt_got" | pt_cut)"
 fi
 rm -rf "$PT_ROOT"
 
+# The addresses in a process's stat line: its code, its strings and the start of
+# its stack, by which bionic's pthread_getattr_np finds the main thread's. Where
+# the kernel's record stays ours they were arm64emu's own, and node and every Go
+# program with cgo aborted under Termux. M30 runs this as the host is; here the
+# record is refused, and the line is the kernel's with the guest's addresses put
+# in, made again at every read from its start.
+SM_ROOT=$(mktemp -d)
+if guest_xlate_ready "stat addresses leg" &&
+    guest_cc_report "$SM_ROOT/statmem" tests/arm64emu/chroot/fixtures/statmem.c -pthread; then
+    sm_want="the main thread's: ok
+a second thread's: ok
+the libc's idea of the stack: ok
+the mapping it starts in: ok
+our times, read again: ok, offset 0
+a child's: ok
+its times in 20 held open: 20 go on
+the uptime beside them: goes on
+the next program's, in the same: ok
+a zombie's: 52 fields, state Z, stack 0, exit code 700
+once it is gone: 20 say ESRCH, the name ENOENT"
+    # shellcheck disable=SC2086  # $ARM64EMU_NATIVE_GUEST_BINDS is a deliberately split list
+    got=$(ARM64EMU_MM_MAP_FORCE_DENY=1 run_t 60 $ARM64EMU_NATIVE_GUEST_BINDS "$SM_ROOT" /statmem \
+        2>/dev/null)
+    check "the addresses in stat are the guest's where the kernel's record stays ours" \
+        "$sm_want" "$got"
+    # Without the numbers that refresh (a limit too low for the range) our own
+    # line is the one it was opened with, and its addresses are right all the
+    # same.
+    # shellcheck disable=SC2086
+    got=$(ulimit -Sn 100
+        ARM64EMU_MM_MAP_FORCE_DENY=1 run_t 60 $ARM64EMU_NATIVE_GUEST_BINDS "$SM_ROOT" /statmem \
+            2>/dev/null)
+    check "...and with no descriptors to spare" "$(printf '%s\n' "$sm_want" | sed -n 1,4p)
+20" "$(printf '%s\n' "$got" | sed -n 1,4p)
+$(printf '%s\n' "$got" | sed -n 's/^its times in 20 held open: \([0-9]*\) go on$/\1/p')"
+fi
+rm -rf "$SM_ROOT"
+
 # A process that is changing what its /proc says as it is looked at: its
 # directory, or a child's entry that its fork is writing. The registry has an
 # entry a process, and a reader that came in the middle of a write to it waited

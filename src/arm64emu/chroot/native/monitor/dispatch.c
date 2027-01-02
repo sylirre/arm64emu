@@ -6633,13 +6633,16 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     /* The read family is trapped only for fds in the reserved synthesized
      * range (the seccomp filter compares fd against cng_g_synth_fd_base),
      * where a read starting at offset 0 regenerates a time-varying file —
-     * procps opens /proc/loadavg once and lseek(0)+rereads it every cycle.
+     * procps opens /proc/loadavg once and lseek(0)+rereads it every cycle —
+     * or is refused, a stat's whose process is gone.
      * Any other fd that lands in the range just gets re-issued. The p-variants
      * carry their offset in a3 (LP64: the full offset in pos_l; -1 means the
      * current position, which pre_read resolves with an lseek). */
     case __NR_read:
     case __NR_readv: {
-        cng_procfs_pre_read((int)a0, -1);
+        long gone = cng_procfs_pre_read((int)a0, -1);
+        if (gone)
+            return gone;
         /* The guest's call as it stands (reissue_svc: a tracee's signal
          * that interrupts it interrupts the guest's call). */
         long av[6] = {a0, a1, a2, a3, a4, a5};
@@ -6660,7 +6663,9 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
     case __NR_pread64:
     case __NR_preadv:
     case __NR_preadv2: {
-        cng_procfs_pre_read((int)a0, a3);
+        long gone = cng_procfs_pre_read((int)a0, a3);
+        if (gone)
+            return gone;
         long av[6] = {a0, a1, a2, a3, a4, a5};
         return reissue_svc(av, nr);
     }

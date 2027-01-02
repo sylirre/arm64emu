@@ -25,6 +25,7 @@ enum {
     PF_CMDLINE = 1, PF_ENVIRON, PF_AUXV, PF_MAPS,
     PF_MOUNTS, PF_MOUNTINFO, PF_MOUNTSTATS,
     PF_LOADAVG, PF_UPTIME, PF_STAT, PF_STATUS, PF_VERSION, PF_OVERFLOWID,
+    PF_PIDSTAT, /* a process's or a thread's stat, PF_STAT being the system's */
 };
 
 /* put_mounts rendering. */
@@ -652,6 +653,134 @@ static int put_status(int fd, const char *host, int pid) {
 
 static struct cng_procargs g_self_args;
 
+/* ---- /proc/<pid>/stat ---------------------------------------------------- */
+
+/* A process's stat line is the kernel's and true, its figures and its state,
+ * but for what it names of the process's memory where the kernel's record could
+ * not be pointed at the guest's (point_kernel_record): the code span, the start
+ * of the stack and the two string ranges there are the arm64emu invocation's.
+ * The stack's start is no curiosity. Bionic has no other way to find the main
+ * thread's stack: pthread_getattr_np takes the mapping of /proc/self/maps that
+ * field 28 lies in, which was the stack the monitor was started on, 16 MiB
+ * above the guest's. V8 compares its stack pointer with the answer and aborts
+ * (node ended with SIGTRAP before its first line), so does Go's runtime in a
+ * program with cgo ("bad stack bounds"), and Boehm's collector and Python's
+ * recursion guard ran off the stack they were told of.
+ *
+ * So there the line is the kernel's of this moment with those fields put in,
+ * in a file that is made again when it is read again from its start, as the
+ * system's files are (regen): its times move. */
+#define PIDSTAT_IN  1536 /* 52 fields: 50 numbers of 20 digits, and comm */
+#define PIDSTAT_MAX 2048 /* ...with seven of them written anew */
+
+/* Field `f` of the line, as proc(5) counts them, where it is one of those. */
+static int pidstat_field(int f, const struct cng_procargs *a,
+                         unsigned long *v) {
+    switch (f) {
+    case 26: *v = a->start_code; return a->start_code < a->end_code;
+    case 27: *v = a->end_code;   return a->start_code < a->end_code;
+    case 28: *v = a->start_stack; return 1;
+    case 48: *v = a->arg_start;  return 1;
+    case 49: *v = a->arg_end;    return 1;
+    case 50: *v = a->env_start;  return 1;
+    case 51: *v = a->env_end;    return 1;
+    }
+    return 0;
+}
+
+/* Where field `f` of the NUL-terminated line `b` starts; 0 when it has none.
+ * Counted from the last ')': comm may hold spaces and parens. */
+static const char *pidstat_at(const char *b, int f) {
+    const char *p = strrchr(b, ')');
+    for (int i = 2; p && i < f; i++) {
+        p = strchr(p + (i > 2), ' ');
+        if (p && !p[1])
+            p = 0;
+    }
+    return p ? p + 1 : 0;
+}
+
+/* The line of `pid`, or of a thread of its, out of the host's file `host`, as
+ * the guest is to read it: its length in out[PIDSTAT_MAX], or -errno -- -ESRCH
+ * and -ENOENT for a task that is gone, -ENOMSG where the host's own file has to
+ * answer, which the registry knows nothing better for. */
+static long pidstat_line(const char *host, int pid, char *out) {
+    struct cng_procargs a;
+    if (pid == (int)sys_getpid())
+        a = g_self_args;
+    else if (!cng_procreg_args(pid, &a))
+        return -ENOMSG;
+    if (!a.start_stack)
+        return -ENOMSG; /* a stack the loader did not lay out */
+    char b[PIDSTAT_IN];
+    long hf = open_host_ro(host);
+    if (hf < 0)
+        return hf;
+    long n = sys_read((int)hf, b, sizeof b - 1);
+    sys_close((int)hf);
+    if (n <= 0)
+        return n < 0 ? n : -ENOMSG;
+    b[n] = '\0';
+    /* A task that has ended has no memory, and a reader that may not trace the
+     * process is not told where its is. The kernel has 0 for the stack's start
+     * in either case, and the line is right as it stands. */
+    const char *ss = pidstat_at(b, 28);
+    if (!ss || *ss < '1' || *ss > '9') {
+        memcpy(out, b, (size_t)n);
+        return n;
+    }
+    size_t o = 0;
+    const char *p = b;
+    for (int f = 26; f <= 51; f++) {
+        unsigned long v;
+        const char *q = pidstat_at(b, f);
+        if (!q)
+            break; /* 45 onwards arrived in 3.5 */
+        if (!pidstat_field(f, &a, &v))
+            continue;
+        memcpy(out + o, p, (size_t)(q - p));
+        o += (size_t)(q - p);
+        o += cng_snprintf(out + o, PIDSTAT_MAX - o, "%lu", v);
+        for (p = q; *p >= '0' && *p <= '9'; p++)
+            ;
+    }
+    size_t rest = (size_t)(b + n - p);
+    memcpy(out + o, p, rest);
+    return (long)(o + rest);
+}
+
+/* A line for the view behind `fd` once more. The task is the one it was opened
+ * on or none: the file is bound to that, and its number can be another's by
+ * now, which the start time (field 22) tells. An old kernel under hidepid has
+ * no name for a zombie any more (cng_procreg_hidden_zombie), where a file
+ * opened before goes on answering: that is the line there was, a zombie's. */
+static int synth_name_of(int fd, char *out, size_t sz);
+static const char *pid_tail(const char *canon, int *pid);
+static long pidstat_again(int fd, char *out) {
+    char name[CNG_PATH_MAX], was[PIDSTAT_MAX];
+    int pid;
+    if (!synth_name_of(fd, name, sizeof name) || !pid_tail(name, &pid))
+        return -ENOMSG;
+    long n = pidstat_line(name, pid, out);
+    if (n <= 0 && n != -ENOENT)
+        return n;
+    long k = sys_pread64(fd, was, sizeof was - 1, 0);
+    if (k <= 0)
+        return -ENOMSG;
+    was[k] = '\0';
+    if (n == -ENOENT) {
+        const char *state = pidstat_at(was, 3);
+        if (!state || !cng_procreg_hidden_zombie(pid))
+            return n;
+        memcpy(out, was, (size_t)k);
+        out[state - was] = 'Z';
+        return k;
+    }
+    out[n] = '\0';
+    const char *then = pidstat_at(was, 22), *now = pidstat_at(out, 22);
+    return then && now && parse_ul(&then) == parse_ul(&now) ? n : -ESRCH;
+}
+
 /* ---- maps ---------------------------------------------------------------- */
 
 /* The range a maps line starts with. */
@@ -974,10 +1103,14 @@ static void pf_settle(int i, unsigned seq, int fd1, int kind,
     __atomic_store_n(&g_pf[i].seq, seq + 2, __ATOMIC_RELEASE);
 }
 
-static void pf_track(int fd, int kind) {
+/* 1 when `fd` is tracked, 0 when it keeps its open-time snapshot. The stat of a
+ * process takes none of the first half of the table, as it takes none of the
+ * first half of the range (synth_memfd): a program that holds one of each
+ * process it watches leaves room for the system's files. */
+static int pf_track(int fd, int kind) {
     struct pf_id nid;
     if (pf_id_of(fd, &nid) != 0)
-        return;
+        return 0;
     /* The entry this very number had, first: it described the file the
      * number named before this one, so it is stale by the new file's
      * identity, and left beside the new entry it would be the one a read
@@ -994,6 +1127,8 @@ static void pf_track(int fd, int kind) {
             if (!pf_snap(i, &s, &f1, &k, &id))
                 continue;
             int take = pass == 0   ? f1 == fd + 1
+                       : kind == PF_PIDSTAT && i < CNG_SYNTH_FD_SLOTS / 2
+                           ? 0
                        : pass == 1 ? f1 == 0
                                    : f1 > 0 && !pf_is(f1 - 1, &id);
             if (!take || !pf_claim(i, s))
@@ -1003,10 +1138,10 @@ static void pf_track(int fd, int kind) {
                 continue;
             }
             pf_settle(i, s, fd + 1, kind, &nid);
-            return;
+            return 1;
         }
     }
-    /* Table full: the fd simply keeps its open-time snapshot. */
+    return 0; /* table full */
 }
 
 /* A second description of the memfd behind `fd`, opened with `oflags` through
@@ -1021,7 +1156,9 @@ static long synth_reopen(int fd, long oflags) {
     return sys_openat(CNG_AT_FDCWD, link, oflags | CNG_O_CLOEXEC, 0);
 }
 
-static void regen(int fd, int kind, const struct pf_id *id) {
+/* 0, or what the read is to answer instead: -ESRCH for the stat of a task that
+ * is gone, as the kernel's file answers it. */
+static long regen(int fd, int kind, const struct pf_id *id) {
     /* The guest holds a read-only description, so the rewrite goes through a
      * writable one taken for the call. Where that cannot be had, the fd itself
      * is tried: it is writable exactly when the seal below could not be
@@ -1047,7 +1184,7 @@ static void regen(int fd, int kind, const struct pf_id *id) {
     long w = synth_reopen(fd, CNG_O_RDWR);
     if (w >= 0 && !pf_is((int)w, id)) {
         sys_close((int)w);
-        return;
+        return 0;
     }
     for (int t = 0; w >= 0 && t < 256; t++) {
         if (CNG_SYS(__NR_flock, w, 2 /* LOCK_EX */ | 4 /* LOCK_NB */, 0, 0, 0,
@@ -1056,6 +1193,18 @@ static void regen(int fd, int kind, const struct pf_id *id) {
         CNG_SYS(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
     }
     int wfd = w >= 0 ? (int)w : fd;
+    if (kind == PF_PIDSTAT) {
+        /* Over the line that is there, and then cut to length: a sibling that
+         * reads it meanwhile finds a line, never an empty file. */
+        char line[PIDSTAT_MAX];
+        long n = pidstat_again(fd, line);
+        if (n > 0 && (w >= 0 || pf_is(fd, id)) &&
+            sys_pwrite64(wfd, line, (size_t)n, 0) == n)
+            sys_ftruncate(wfd, n);
+        if (w >= 0)
+            sys_close((int)w);
+        return n == -ESRCH || n == -ENOENT ? -ESRCH : 0;
+    }
     if ((w >= 0 || pf_is(fd, id)) && sys_ftruncate(wfd, 0) == 0) {
         sys_lseek(wfd, 0, CNG_SEEK_SET);
         switch (kind) {
@@ -1074,11 +1223,12 @@ static void regen(int fd, int kind, const struct pf_id *id) {
         sys_close((int)w);
     else
         sys_lseek(fd, 0, CNG_SEEK_SET);
+    return 0;
 }
 
-void cng_procfs_pre_read(int fd, long off) {
+long cng_procfs_pre_read(int fd, long off) {
     if (fd < 0)
-        return;
+        return 0;
     for (int i = 0; i < CNG_SYNTH_FD_SLOTS; i++) {
         unsigned s;
         int f1, kind;
@@ -1103,8 +1253,8 @@ void cng_procfs_pre_read(int fd, long off) {
         if (off < 0)
             off = cur;
         if (off != 0)
-            return; /* mid-file: keep the current snapshot */
-        regen(fd, kind, &id);
+            return 0; /* mid-file: keep the current snapshot */
+        long r = regen(fd, kind, &id);
         /* pread(2) is defined never to move the file offset. The rewrite goes
          * through a description of its own and leaves the guest's where it
          * was — unless it had to write through the guest's own, which it then
@@ -1116,13 +1266,15 @@ void cng_procfs_pre_read(int fd, long off) {
          * leaves /proc/uptime's offset at 8 across a pread of the whole file.) */
         if (cur > 0)
             sys_lseek(fd, cur, CNG_SEEK_SET);
-        return;
+        return r;
     }
+    return 0;
 }
 
 /* Anonymous backing for a synthesized view, moved into the reserved high fd
  * range when the file needs refresh-on-rewind (that range is what the seccomp
- * filter traps the read family on). Returns the fd, or -1. Writable at this
+ * filter traps the read family on): to `lowest` or above it, 0 for a file that
+ * needs none. Returns the fd, or -1. Writable at this
  * point — the content still has to go in; synth_seal() makes it the guest's.
  *
  * The memfd is named after the file it stands in for — "cng-proc:/proc/<pid>/
@@ -1139,14 +1291,14 @@ void cng_procfs_pre_read(int fd, long off) {
 #define SYNTH_LINK_HEAD_LEN (7 + SYNTH_TAG_LEN)
 #define SYNTH_LINK_TAIL " (deleted)"
 #define SYNTH_LINK_TAIL_LEN 10
-static long synth_memfd(int refreshable, const char *name) {
+static long synth_memfd(int lowest, const char *name) {
     char tag[SYNTH_TAG_LEN + CNG_PATH_MAX];
     cng_snprintf(tag, sizeof tag, SYNTH_TAG "%s", name);
     long fd = sys_memfd_create(tag, CNG_MFD_CLOEXEC);
     if (fd < 0)
         return -1;
-    if (refreshable && cng_g_synth_fd_base > 0) {
-        long hi = sys_fcntl((int)fd, CNG_F_DUPFD_CLOEXEC, cng_g_synth_fd_base);
+    if (lowest > 0) {
+        long hi = sys_fcntl((int)fd, CNG_F_DUPFD_CLOEXEC, lowest);
         if (hi >= 0) {
             sys_close((int)fd);
             fd = hi;
@@ -1468,6 +1620,8 @@ static int per_pid_kind(const char *leaf) {
         return PF_MOUNTSTATS;
     if (!strcmp(leaf, "status"))
         return PF_STATUS;
+    if (!strcmp(leaf, "stat"))
+        return PF_PIDSTAT;
     return 0;
 }
 
@@ -1485,7 +1639,8 @@ static int task_status(const char *leaf) {
 
 /* "task/<tid>/<leaf>": the rest of a thread's directory, which is its process's
  * — its address space, its mounts, its strings — and describes arm64emu on the
- * host just as the process's own file does. One of the process's threads, or
+ * host just as the process's own file does; in its stat line, only what that
+ * says of the address space. One of the process's threads, or
  * the name is not there. */
 static int task_kind(const char *canon, const char *leaf) {
     if (strncmp(leaf, "task/", 5) || leaf[5] < '1' || leaf[5] > '9')
@@ -1734,8 +1889,8 @@ static int put_live(int fd, int pid, int kind, const struct cng_procargs *a) {
 }
 
 /* Has `pid` pointed the kernel's own record at its strings (see
- * point_kernel_record)? Then the host's cmdline and environ are the guest's,
- * and nothing about them is ours to answer. */
+ * point_kernel_record)? Then the host's cmdline, environ and stat are the
+ * guest's, and nothing about them is ours to answer. */
 static int kernel_record(int pid) {
     if (pid == (int)sys_getpid())
         return g_self_args.kernel != 0;
@@ -1786,13 +1941,15 @@ static int synth_kind(const char *canon, char *host, size_t hsz, int *pid,
          * mounts to describe any more, and the kernel refuses each such file in
          * a way of its own; what the registry still holds is the program that
          * was. Nor has a main thread that has ended while others run on, whose
-         * files the process's own are: theirs are still what they were. */
-        if (kind && kind != PF_STATUS && cng_proc_ended(canon))
+         * files the process's own are: theirs are still what they were. Its
+         * stat is still a line, which says so itself (pidstat_line). */
+        if (kind && kind != PF_STATUS && kind != PF_PIDSTAT &&
+            cng_proc_ended(canon))
             return 0;
         /* Where the kernel's own record was pointed at the guest's strings, its
-         * cmdline and environ are the guest's — read at read time, under its
-         * own rules and permission checks — and nothing synthesized from the
-         * same memory could be closer to them.
+         * cmdline, environ and stat are the guest's — read at read time, under
+         * its own rules and permission checks — and nothing synthesized from
+         * the same memory could be closer to them.
          *
          * Except our own environ. The kernel binds an environ fd to the mm it
          * was opened on, and a real execve leaves that mm behind, so an fd the
@@ -1802,8 +1959,9 @@ static int synth_kind(const char *canon, char *host, size_t hsz, int *pid,
          * record into the next program's environment. A memfd filled at open
          * keeps the opener's instead, which is what this has always answered.
          * cmdline is bound to the task and read at read time, so after an
-         * exec the kernel's is the new program's, as the host file is. */
-        if ((kind == PF_CMDLINE ||
+         * exec the kernel's is the new program's, as the host file is, and so
+         * is stat. */
+        if ((kind == PF_CMDLINE || kind == PF_PIDSTAT ||
              (kind == PF_ENVIRON && *pid != (int)sys_getpid())) &&
             kernel_record(*pid))
             return 0;
@@ -1920,13 +2078,27 @@ int cng_procfs_open(const char *canon, long gflags, long *ret) {
         return 1;
     }
 
-    int refreshable =
-        (kind == PF_LOADAVG || kind == PF_UPTIME || kind == PF_STAT);
+    int lowest = 0; /* of the numbers that refresh, for a file that does */
+    if (cng_g_synth_fd_base > 0) {
+        if (kind == PF_LOADAVG || kind == PF_UPTIME || kind == PF_STAT)
+            lowest = cng_g_synth_fd_base;
+        else if (kind == PF_PIDSTAT)
+            lowest = cng_g_synth_fd_base + CNG_SYNTH_FD_SLOTS / 2;
+    }
     char link[CNG_PATH_MAX];
     synth_link(canon, kind, leaf, pid, link, sizeof link);
-    long fd = synth_memfd(refreshable, link);
+    long fd = synth_memfd(lowest, link);
     if (fd < 0)
         return 0; /* no memfd: degrade to host passthrough */
+    /* Another process's stat is held open and read again and again by what
+     * watches it, and its times are what that is after: one that could not
+     * refresh is the host's file instead, whose addresses are the host's. Our
+     * own is asked for its addresses, by the libc, and is ours regardless. */
+    int must = kind == PF_PIDSTAT && pid != (int)sys_getpid();
+    if (must && (!lowest || fd < lowest)) {
+        sys_close((int)fd);
+        return 0;
+    }
 
     int rc = 0;
     switch (kind) {
@@ -1981,6 +2153,17 @@ int cng_procfs_open(const char *canon, long gflags, long *ret) {
     case PF_MAPS:
         rc = put_maps((int)fd, host, pid);
         break;
+    case PF_PIDSTAT: {
+        char line[PIDSTAT_MAX];
+        long n = pidstat_line(host, pid, line);
+        /* As with cmdline: not a host process's with the guest's addresses, if
+         * the number went to one meanwhile. */
+        if (n <= 0 || (must && !cng_procreg_has(pid)))
+            rc = -1;
+        else
+            cng_write_all((int)fd, line, (size_t)n);
+        break;
+    }
     }
     if (rc < 0) { /* host file unreadable: let the real open answer */
         sys_close((int)fd);
@@ -1994,8 +2177,10 @@ int cng_procfs_open(const char *canon, long gflags, long *ret) {
     /* Track only an fd that actually landed in the trapped range; one that
      * didn't (F_DUPFD failed) keeps its open-time snapshot, and tracking it
      * would waste a slot on reads that never reach us. */
-    if (refreshable && cng_g_synth_fd_base > 0 && fd >= cng_g_synth_fd_base)
-        pf_track((int)fd, kind);
+    if (lowest && fd >= lowest && !pf_track((int)fd, kind) && must) {
+        sys_close((int)fd);
+        return 0;
+    }
     if (cng_g_debug)
         cng_dprintf(2, "[cng] procfs %s -> fd %ld (kind %d)\n", canon, fd, kind);
     *ret = fd;
@@ -2566,8 +2751,9 @@ static int self_stat(unsigned long *f, int nf) {
  *
  * Android's kernels are built without CONFIG_CHECKPOINT_RESTORE, which the
  * call lives under, and answer EPERM (measured on 5.15, Android 15), and
- * qemu-user refuses PR_SET_MM outright. There the record stays ours and procfs
- * reads the guest's memory instead (put_live). Returns 1 if the record now
+ * qemu-user refuses PR_SET_MM outright. There the record stays ours, and procfs
+ * reads the guest's memory instead (put_live) and puts the addresses in the
+ * stat line itself (pidstat_line). Returns 1 if the record now
  * names `a`, and `sp` for the stack the program starts on. */
 static int point_kernel_record(const struct cng_procargs *a, unsigned long sp) {
     int v = __atomic_load_n(&g_mm_map, __ATOMIC_RELAXED);
@@ -2624,6 +2810,9 @@ void cng_procfs_publish_stack(unsigned long guest_sp) {
         args.arg_end = cng_g_arg_end;
         args.env_start = cng_g_env_start;
         args.env_end = cng_g_env_end;
+        args.start_code = cng_g_code_start;
+        args.end_code = cng_g_code_end;
+        args.start_stack = guest_sp;
         args.kernel = (u32)point_kernel_record(&args, guest_sp);
     }
     g_self_args = args;

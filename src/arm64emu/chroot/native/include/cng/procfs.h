@@ -14,7 +14,10 @@
  * and dies without). Like stat they are served only where the host file is
  * unreadable. And under
  * --fake-id the Uid:/Gid:/Groups: lines of status carry the real invoking id,
- * which ps/top read to name the user.
+ * which ps/top read to name the user. A process's stat line names where its
+ * code, its strings and its stack are, which are the invocation's wherever the
+ * kernel does not let its record be pointed at the guest's (Android's do not),
+ * and Bionic finds the main thread's stack by it.
  *
  * An open of one of those names is diverted to an anonymous in-memory file
  * holding the guest view, handed over as a read-only description with the
@@ -34,8 +37,9 @@
  * (readers open and read them).
  *
  * Ported from arm64emu's sys_procfs.c. What differs is what does NOT need
- * synthesizing here: the guest is a real host process, so its status, stat,
- * statm and the /proc/<pid>/maps *addresses* are already true, and /proc/version
+ * synthesizing here: the guest is a real host process, so its status, statm,
+ * the figures of its stat and the /proc/<pid>/maps *addresses* are already
+ * true, and /proc/version
  * is correct because the native tier does not fake uname.
  */
 #ifndef CNG_PROCFS_H
@@ -43,7 +47,9 @@
 
 #include "cng/rt.h"
 
-/* Number of high fds reserved for synthesized files that refresh on rewind. */
+/* Number of high fds reserved for synthesized files that refresh on rewind:
+ * the upper half only is open to the stat files of processes, of which a
+ * program may hold many. */
 #define CNG_SYNTH_FD_SLOTS 16
 
 /* Lowest fd number reserved for refreshable synthesized files, or 0 when the
@@ -62,11 +68,12 @@ extern int cng_g_procstat_synth;
  * even where the host files are readable (Android denies them to apps). */
 extern int cng_g_overflowid_synth;
 
-/* ARM64EMU_MM_MAP_FORCE_DENY=1: take PR_SET_MM_MAP as refused, which Android's kernels do
- * and a desktop one does not, so the kernel's own record of argv and environ
- * stays the arm64emu invocation and cmdline/environ are read out of guest
- * memory by procfs.c instead. This is how that path gets exercised off a
- * device. Settled before the first stack is published, read-only after. */
+/* ARM64EMU_MM_MAP_FORCE_DENY=1: take PR_SET_MM_MAP as refused, which Android's
+ * kernels do and a desktop one does not, so the kernel's own record of argv and
+ * environ stays the arm64emu invocation and cmdline/environ are read out of
+ * guest memory by procfs.c instead, which puts the guest's addresses in stat as
+ * well. This is how that path gets exercised off a device. Settled before the
+ * first stack is published, read-only after. */
 extern int cng_g_mm_map_deny;
 
 /* Bring up the registry and choose the reserved fd range. Called once from
@@ -79,9 +86,9 @@ void cng_procfs_init(void);
  * stack build — the initial run and each emulated execve — because those are
  * the points a real kernel rewrites cmdline, environ and auxv. Also sets the
  * process name (comm), which the kernel would take from the exec'd file, and
- * where the kernel allows it points its record of argv and environ at the
- * guest's strings (PR_SET_MM_MAP), so its own cmdline and environ are the
- * guest's. */
+ * where the kernel allows it points its record of argv, environ, the code and
+ * the stack at the guest's (PR_SET_MM_MAP), so its own cmdline, environ and
+ * stat are the guest's. */
 void cng_procfs_publish_stack(unsigned long guest_sp);
 
 /* The process's comm, from the name its program was exec'd by. */
@@ -92,12 +99,13 @@ void cng_set_comm(const char *execfn);
  * caller fall through to the host. `gflags` are the guest's open flags. */
 int cng_procfs_open(const char *canon, long gflags, long *ret);
 
-/* Regenerate a time-varying file (loadavg, uptime, stat) when a read starts at
- * offset 0: procps opens these once and lseek(0)+rereads every refresh cycle,
- * so an open-time snapshot would freeze top and vmstat. `off` is the read's
- * explicit offset, or -1 to use the description's current one. A no-op for any
- * fd that is not a tracked synthesized file. */
-void cng_procfs_pre_read(int fd, long off);
+/* Regenerate a time-varying file (loadavg, uptime, stat, a process's stat) when
+ * a read starts at offset 0: procps opens these once and lseek(0)+rereads every
+ * refresh cycle, so an open-time snapshot would freeze top and vmstat. `off` is
+ * the read's explicit offset, or -1 to use the description's current one. A
+ * no-op for any fd that is not a tracked synthesized file. 0, or the -errno the
+ * read is to answer instead: -ESRCH for the stat of a task that is gone. */
+long cng_procfs_pre_read(int fd, long off);
 
 /* The fstat family on a synthesized fd. The kernel has just filled `stat` /
  * `statx` — for the memfd behind fd `fd`, or for whatever the name at (dirfd,

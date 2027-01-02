@@ -4483,6 +4483,11 @@ check_fixture forkcwd $'a new child: cwd top, exe itself\nafter its chdir: one\n
 # second row holds every write. Self-checking.
 check_fixture procbusy $'looked at as it changes its directory: 0 wrong of 48\nthree threads changing it at once: 0 wrong of 40\na parent killed as it forks: 0 wrong of 13' \
               ARM64EMU_PROCTAB_WRITE_DELAY=10 "held writes"
+# The addresses in a process's stat line, by which bionic finds the main
+# thread's stack, and its times in a descriptor held open. The native tier had
+# its own program's addresses there (m11_proc.sh, m30_parity.sh).
+# Self-checking.
+check_fixture statmem $'the main thread\'s: ok\na second thread\'s: ok\nthe libc\'s idea of the stack: ok\nthe mapping it starts in: ok\nour times, read again: ok, offset 0\na child\'s: ok\nits times in 20 held open: 20 go on\nthe uptime beside them: goes on\nthe next program\'s, in the same: ok\na zombie\'s: 52 fields, state Z, stack 0, exit code 700\nonce it is gone: 20 say ESRCH, the name ENOENT'
 # A stop is told of by one SIGCHLD, however late it is collected: the native
 # tier sent another every half second (m30_parity.sh runs it there).
 # Self-checking.

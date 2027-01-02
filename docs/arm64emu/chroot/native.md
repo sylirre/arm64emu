@@ -231,6 +231,21 @@ is pointed at the guest's strings, its code and the start of its stack, and
 where it does not (Android) the ranges
 the loader recorded are read out of guest memory under the kernel's rules, so a
 title written over argv shows either way (M100).
+
+The same record is behind the addresses in `/proc/<pid>/stat`, and there is a
+libc that goes by them: bionic's `pthread_getattr_np` takes for the main
+thread's stack the mapping that field 28, the stack's start, lies in. Where the
+kernel keeps its record the line is the host's of that moment with the guest's
+code span, stack and strings put in, a thread's too (M136, `procfs.c`,
+`pidstat_line`). Its times move, so it is made again when it is read again from
+its start, as `uptime` is: for that it is opened on one of the sixteen highest
+descriptors, whose reads are trapped, and no more than eight of them go to
+these. (A copy of one at a low number reads what was there last.) Another
+process's for which none is left is the host's own file, addresses and all,
+rather than one that stands still; our own, which is asked for its addresses,
+is then the line it was opened with. A stat file costs about 0.1 ms more so on a
+Zenfone 10, as `cmdline` does.
+
 See `monitor/procfs.c` (synthesis) and `monitor/procreg.c` (the
 fork-inherited registry that tells a guest pid from a host one). The calls that
 name a process by pid rather than by path follow the same rule: a hidden pid
@@ -1101,9 +1116,8 @@ tier gets: M30 asks the kernel itself.) In short:
   since the kernel lets no process queue another one; a tracee that dies is its
   real parent's to reap at once; and a tracee's death by `SIGKILL` is found by
   its tracer's wait, not announced;
-* `VmSize`, `VmData`, `VmStk` and the addresses in `/proc/self/stat` are the
-  host process's, but for the code span, the stack's start and the strings
-  where the kernel takes `PR_SET_MM_MAP`;
+* `VmSize`, `VmData`, `VmStk` and the data segment and break in
+  `/proc/<pid>/stat` are the host process's;
 * a synthesized `/proc` file is a memfd to `mmap`, `copy_file_range` and
   `FICLONE`;
 * a `vfork` child's writes below its parent's stack pointer stay its own, and

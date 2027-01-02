@@ -15,9 +15,10 @@
  * cmdline and environ are published as
  * where they live, too (struct cng_procargs): the kernel reads both out of the
  * process's memory at read time, so a title written over argv shows, and the
- * copies here are what is left when that memory cannot be read. Where the
- * kernel lets its own record be pointed at the guest's strings, that record
- * answers instead (procfs.c). Membership doubles as the visibility
+ * copies here are what is left when that memory cannot be read. The start of
+ * the stack and the code span, which its stat line names beside them, are there
+ * as well. Where the kernel lets its own record be pointed at the guest's, that
+ * record answers instead (procfs.c). Membership doubles as the visibility
  * rule: a numeric
  * /proc/<pid> that is not registered is not a guest process, so the path layer
  * hides it (see cng_procreg_has), and the calls that name a process by pid —
@@ -62,12 +63,15 @@
 
 /* Where a process's argv and environment strings are in its own memory: the
  * kernel's mm->arg_start..arg_end and env_start..env_end, which its
- * /proc/<pid>/cmdline and environ read at read time. All zero when the stack
+ * /proc/<pid>/cmdline and environ read at read time and its stat line names.
+ * The line names its code and the start of its stack as well (start_code,
+ * end_code and start_stack, which is where argc is). All zero when the stack
  * was not one the loader laid out, which leaves only the copies. `kernel` says
- * the kernel's own record has been pointed at these ranges (PR_SET_MM_MAP), so
+ * the kernel's own record has been pointed at all of these (PR_SET_MM_MAP), so
  * the host's files already are the guest's. */
 struct cng_procargs {
     u64 arg_start, arg_end, env_start, env_end;
+    u64 start_code, end_code, start_stack;
     u32 kernel;
 };
 
@@ -252,9 +256,10 @@ int cng_procreg_pid_at(int i);
 int cng_procreg_get(int pid, struct cng_procsnap *out);
 
 /* Just `pid`'s cng_procargs, without the copy of everything else: asked for
- * every open and stat of a cmdline or environ, to learn whether the host file
- * already answers. No starttime check of its own, so a caller asks
- * cng_procreg_has first. Returns 1 with *out filled, 0 on a miss. */
+ * every open and stat of a cmdline, environ or stat, to learn whether the host
+ * file already answers, and for the addresses in the last. No starttime check
+ * of its own, so a caller asks cng_procreg_has first. Returns 1 with *out
+ * filled, 0 on a miss. */
 int cng_procreg_args(int pid, struct cng_procargs *out);
 
 /* `pid`'s incarnation: its /proc/<pid>/stat starttime, or 0 if it is gone or
